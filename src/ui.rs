@@ -843,6 +843,7 @@ struct UiCtx {
     overlay_shown: bool,
     overlay_text: String,
     overlay_shown_at: Instant,
+    overlay_tick: u32,
     anim_start: Instant,
     hover: Hit,
     pressed: Hit,
@@ -2019,6 +2020,20 @@ unsafe fn paint_history_inner(ctx: &UiCtx, hdc: HDC) {
 // Floating overlay pill (layered, animated)
 // ---------------------------------------------------------------------------
 
+/// Keep the floating pill above fullscreen windows such as Remote Desktop (mstsc.exe)
+/// without activating it or stealing focus from the VM.
+unsafe fn raise_overlay_topmost(hwnd: HWND) {
+    let _ = SetWindowPos(
+        hwnd,
+        HWND_TOPMOST,
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+    );
+}
+
 unsafe fn render_overlay_ctx(ctx: &UiCtx) {
     if !ctx.overlay_shown {
         return;
@@ -2969,12 +2984,16 @@ fn tick(hwnd: HWND) {
                     ctx.overlay_shown = true;
                     ctx.overlay_shown_at = Instant::now();
                     ctx.overlay_text = t;
+                    ctx.overlay_tick = 0;
                     render_overlay_ctx(ctx);
                     let _ = ShowWindow(ctx.h_overlay, SW_SHOWNOACTIVATE);
+                    raise_overlay_topmost(ctx.h_overlay);
                     SetTimer(ctx.hwnd, TIMER_OVERLAY, 33, None);
                 } else if t != ctx.overlay_text {
                     ctx.overlay_text = t;
+                    ctx.overlay_tick = 0;
                     render_overlay_ctx(ctx);
+                    raise_overlay_topmost(ctx.h_overlay);
                 }
             }
             None => {
@@ -3084,6 +3103,10 @@ unsafe extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 let _ = try_with_ui(|ctx| {
                     if ctx.overlay_shown {
                         render_overlay_ctx(ctx);
+                        ctx.overlay_tick = ctx.overlay_tick.wrapping_add(1);
+                        if ctx.overlay_tick % 10 == 0 {
+                            raise_overlay_topmost(ctx.h_overlay);
+                        }
                     }
                 });
             }
@@ -3445,6 +3468,7 @@ pub fn run(state: Arc<Mutex<AppState>>, cmd_tx: Sender<EngineCmd>, start_minimiz
             overlay_shown: false,
             overlay_text: String::new(),
             overlay_shown_at: Instant::now(),
+            overlay_tick: 0,
             anim_start: Instant::now(),
             hover: Hit::None,
             pressed: Hit::None,

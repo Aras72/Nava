@@ -11,9 +11,10 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Mutex;
 use std::thread;
+use std::time::{Duration, Instant};
 
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -214,6 +215,32 @@ fn process_key(vk: u16, down: bool) -> bool {
     false
 }
 
+/// Window class of fullscreen Remote Desktop Connection (mstsc.exe).
+const TSC_SHELL_CLASS: &str = "TscShellContainerClass";
+
+unsafe fn is_tsc_shell_window(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    let mut buf = [0u16; 64];
+    let n = GetClassNameW(hwnd, &mut buf);
+    if n <= 0 {
+        return false;
+    }
+    let want: Vec<u16> = TSC_SHELL_CLASS.encode_utf16().collect();
+    &buf[..n as usize] == want.as_slice()
+}
+
+/// Re-read the physical modifier state so no Ctrl/Shift gets stuck across focus switches.
+unsafe fn resync_modifiers() {
+    if let Ok(mut s) = INNER.lock() {
+        if !s.active {
+            s.ctrl = GetAsyncKeyState(VK_CONTROL.0 as i32) < 0;
+            s.shift = GetAsyncKeyState(VK_SHIFT.0 as i32) < 0;
+        }
+    }
+}
+
 pub fn spawn_hook_thread(tx: Sender<HookEvent>) {
     if let Ok(mut g) = TX.lock() {
         *g = Some(tx);
@@ -223,22 +250,60 @@ pub fn spawn_hook_thread(tx: Sender<HookEvent>) {
             Ok(h) => h,
             Err(_) => return,
         };
-        match SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), hmod, 0) {
-            Ok(_hook) => {
-                HOOK_OK.store(true, Ordering::Relaxed);
-                let mut msg = MSG::default();
-                loop {
-                    let r = GetMessageW(&mut msg, None, 0, 0);
-                    if r.0 <= 0 {
-                        break;
-                    }
-                    let _ = TranslateMessage(&msg);
-                    let _ = DispatchMessageW(&msg);
-                }
-            }
+        let mut hook = match SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), hmod, 0) {
+            Ok(h) => h,
             Err(_) => {
                 HOOK_OK.store(false, Ordering::Relaxed);
+                return;
             }
+        };
+        HOOK_OK.store(true, Ordering::Relaxed);
+
+        // Fullscreen mstsc.exe installs its own WH_KEYBOARD_LL hook after ours and steals
+        // Alt / Ctrl+Space / F8 / Ctrl+Shift+V. A thread timer re-installs ours on top while
+        // Remote Desktop is foreground (never during an active recording).
+        let _ = SetTimer(HWND(std::ptr::null_mut()), 0, 1500, None);
+        let mut last_fg = HWND::default();
+        let mut last_rehook: Option<Instant> = None;
+
+        let mut msg = MSG::default();
+        loop {
+            let r = GetMessageW(&mut msg, None, 0, 0);
+            if r.0 <= 0 {
+                break;
+            }
+            if msg.message == WM_TIMER {
+                let fg = GetForegroundWindow();
+                let fg_changed = fg != last_fg;
+                last_fg = fg;
+
+                if fg_changed {
+                    resync_modifiers();
+                }
+
+                let active = INNER.lock().map(|s| s.active).unwrap_or(false);
+                if !active && is_tsc_shell_window(fg) {
+                    let now = Instant::now();
+                    let due = last_rehook
+                        .map_or(true, |at| now.saturating_duration_since(at) >= Duration::from_secs(3));
+                    if fg_changed || due {
+                        let _ = UnhookWindowsHookEx(hook);
+                        match SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), hmod, 0) {
+                            Ok(h) => {
+                                hook = h;
+                                HOOK_OK.store(true, Ordering::Relaxed);
+                                last_rehook = Some(now);
+                            }
+                            Err(_) => {
+                                HOOK_OK.store(false, Ordering::Relaxed);
+                            }
+                        }
+                        resync_modifiers();
+                    }
+                }
+            }
+            let _ = TranslateMessage(&msg);
+            let _ = DispatchMessageW(&msg);
         }
     });
 }
