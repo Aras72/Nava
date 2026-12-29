@@ -12,7 +12,7 @@
 
 ۱. فایل `Nava.exe` را از بخش Releases دانلود کن:
 
-https://github.com/Aras72/Tinyasr-win/releases/latest
+https://github.com/Aras72/Nava/releases/latest
 
 ۲. فایل را در هر پوشه‌ای که خواستی بگذار و دوبار کلیک کن. نصب‌کننده ندارد.
 اگر بار اول SmartScreen پیام داد: More info → Run anyway.
@@ -87,7 +87,7 @@ target\release\Nava.exe
 
 - بیلد خودکار در GitHub Actions روی `windows-latest` انجام می‌شود و همان فایل در Release قرار می‌گیرد:
 
-https://github.com/Aras72/Tinyasr-win/actions
+https://github.com/Aras72/Nava/actions
 
 - برای گرفتن آخرین نسخهٔ هستهٔ tinyasr از `dkaraush/tinyasr` و ساخت خروجی تازه:
   Actions → Build Windows → Run workflow → گزینهٔ `update_tinyasr` را روشن کن.
