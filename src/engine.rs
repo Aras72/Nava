@@ -693,6 +693,9 @@ pub fn selftest() -> Result<String, String> {
     let (models, lid) = load_models(&state, &dir)?;
     log.push_str(&format!("load_ok langs={:?}\n", models.langs()));
     log.push_str(&format!("tinylid={}\n", lid.is_some()));
+    if lid.is_none() {
+        return Err("tinylid model failed to load (auto language mode unavailable)".into());
+    }
 
     // 1.5 s of low-level noise (so VAD/resampler/model paths execute without being pure digital zero)
     let n = 16000 * 3 / 2;
@@ -711,10 +714,61 @@ pub fn selftest() -> Result<String, String> {
     if let Some(m) = lid.as_ref() {
         let det = m.detect(&pcm, &["en", "fa"]);
         match &det {
-            Some((l, p)) => log.push_str(&format!("lid_ok lang={} p={:.3}\n", l, p)),
-            None => log.push_str("lid_ok lang=none\n"),
+            Some((l, p)) => log.push_str(&format!("lid_silence lang={} p={:.3}\n", l, p)),
+            None => log.push_str("lid_silence lang=none\n"),
         }
     }
+
+    // Real speech check: a public-domain 11 s English clip (whisper.cpp samples/jfk.wav, 16 kHz mono s16).
+    let wav = read_wav_mono16(include_bytes!("../assets/selftest_jfk.wav"))
+        .ok_or_else(|| "embedded selftest wav could not be parsed".to_string())?;
+    log.push_str(&format!("wav_samples={} ({:.1}s)\n", wav.len(), wav.len() as f32 / 16000.0));
+    if let Some(m) = lid.as_ref() {
+        match m.detect(&wav, &["en", "fa"]) {
+            Some((l, p)) => {
+                log.push_str(&format!("lid_speech lang={} p={:.3}\n", l, p));
+                if l != "en" {
+                    return Err(format!("tinylid detected '{l}' instead of 'en' for English speech"));
+                }
+            }
+            None => return Err("tinylid returned no language for English speech".into()),
+        }
+    }
+    let t1 = Instant::now();
+    let (text, _) = transcribe(&models, lid.as_ref(), &wav, LangChoice::En)?;
+    log.push_str(&format!(
+        "transcribe_en ms={} text={:?}\n",
+        t1.elapsed().as_millis(),
+        text
+    ));
+    let low = text.to_lowercase();
+    if !low.contains("country") || !low.contains("american") {
+        return Err(format!("unexpected English transcription: {text:?}"));
+    }
+    let (fa_text, _) = transcribe(&models, lid.as_ref(), &wav, LangChoice::Fa)?;
+    log.push_str(&format!("transcribe_fa_on_en_audio text={:?}\n", fa_text));
     log.push_str("selftest_ok\n");
     Ok(log)
+}
+
+fn read_wav_mono16(bytes: &[u8]) -> Option<Vec<f32>> {
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return None;
+    }
+    let mut i = 12usize;
+    while i + 8 <= bytes.len() {
+        let id = &bytes[i..i + 4];
+        let sz = u32::from_le_bytes([bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7]]) as usize;
+        if id == b"data" {
+            let end = (i + 8 + sz).min(bytes.len());
+            let d = &bytes[i + 8..end];
+            return Some(
+                d.chunks_exact(2)
+                    .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
+                    .collect(),
+            );
+        }
+        i = i.checked_add(8 + sz + (sz & 1))?;
+    }
+    None
 }
