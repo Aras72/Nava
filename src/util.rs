@@ -13,6 +13,7 @@ pub fn wide_nz(s: &str) -> Vec<u16> {
 }
 
 /// Build a `COLORREF` from R, G, B bytes (COLORREF is 0x00BBGGRR).
+#[allow(dead_code)]
 pub const fn rgb(r: u32, g: u32, b: u32) -> COLORREF {
     COLORREF(r | (g << 8) | (b << 16))
 }

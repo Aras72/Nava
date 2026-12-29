@@ -58,10 +58,10 @@ impl HotkeyChoice {
         }
     }
     #[allow(dead_code)]
-    pub fn label_fa(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
-            Self::LeftAlt => "Alt چپ (پیش‌فرض)",
-            Self::RightAlt => "Alt راست",
+            Self::LeftAlt => "Left Alt (default)",
+            Self::RightAlt => "Right Alt",
             Self::CtrlSpace => "Ctrl + Space",
             Self::F8 => "F8",
         }
@@ -70,10 +70,18 @@ impl HotkeyChoice {
 
 pub fn ready_line(hk: HotkeyChoice) -> String {
     match hk {
-        HotkeyChoice::LeftAlt => "آماده — کلید Alt چپ را نگه دار، بگو، رها کن".to_string(),
-        HotkeyChoice::RightAlt => "آماده — کلید Alt راست را نگه دار، بگو، رها کن".to_string(),
-        HotkeyChoice::CtrlSpace => "آماده — کلیدهای Ctrl + Space را نگه دار، بگو، رها کن".to_string(),
-        HotkeyChoice::F8 => "آماده — کلید F8 را نگه دار، بگو، رها کن".to_string(),
+        HotkeyChoice::LeftAlt => "Ready — hold Left Alt, speak, release".to_string(),
+        HotkeyChoice::RightAlt => "Ready — hold Right Alt, speak, release".to_string(),
+        HotkeyChoice::CtrlSpace => "Ready — hold Ctrl + Space, speak, release".to_string(),
+        HotkeyChoice::F8 => "Ready — hold F8, speak, release".to_string(),
+    }
+}
+
+pub fn lang_label(l: LangChoice) -> &'static str {
+    match l {
+        LangChoice::Fa => "Persian",
+        LangChoice::En => "English",
+        LangChoice::Auto => "Auto",
     }
 }
 

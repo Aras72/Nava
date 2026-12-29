@@ -54,7 +54,7 @@ fn worker_main(state: Arc<Mutex<AppState>>, rx: Receiver<EngineCmd>) {
     {
         let mut st = lock(&state);
         st.phase = Phase::Starting;
-        st.status_line = "در حال بررسی فایل‌های مدل…".into();
+        st.status_line = "Checking model files…".into();
         st.bump();
     }
 
@@ -64,7 +64,7 @@ fn worker_main(state: Arc<Mutex<AppState>>, rx: Receiver<EngineCmd>) {
         Err(e) => {
             let mut st = lock(&state);
             st.phase = Phase::Error(e.clone());
-            st.status_line = format!("{e} — برای تلاش دوباره کلید میانبر را نگه دار");
+            st.status_line = format!("{e} — hold the hotkey to try again");
             st.bump();
         }
     }
@@ -74,7 +74,7 @@ fn worker_main(state: Arc<Mutex<AppState>>, rx: Receiver<EngineCmd>) {
         st.model_ready = true;
         st.phase = Phase::Ready;
         st.status_line = ready_line(st.hotkey);
-        st.overlay = Some("✓ نوا آماده است".into());
+        st.overlay = Some("Ready ✓".into());
         st.overlay_until = Some(Instant::now() + Duration::from_millis(1600));
         st.bump();
     }
@@ -106,7 +106,7 @@ fn worker_main(state: Arc<Mutex<AppState>>, rx: Receiver<EngineCmd>) {
                         Err(e) => {
                             let mut st = lock(&state);
                             st.phase = Phase::Error(e.clone());
-                            st.status_line = format!("{e} — برای تلاش دوباره کلید میانبر را نگه دار");
+                            st.status_line = format!("{e} — hold the hotkey to try again");
                             st.bump();
                             continue;
                         }
@@ -125,7 +125,7 @@ fn worker_main(state: Arc<Mutex<AppState>>, rx: Receiver<EngineCmd>) {
                         let mut st = lock(&state);
                         st.phase = Phase::Recording;
                         st.recording_since = Some(Instant::now());
-                        st.status_line = "در حال ضبط… کلید را رها کن تا متن ساخته شود".into();
+                        st.status_line = "Listening…".into();
                         st.overlay = None;
                         st.overlay_until = None;
                         st.bump();
@@ -133,8 +133,8 @@ fn worker_main(state: Arc<Mutex<AppState>>, rx: Receiver<EngineCmd>) {
                     Err(e) => {
                         let mut st = lock(&state);
                         st.phase = Phase::Ready;
-                        st.status_line = format!("خطای میکروفون: {e}");
-                        st.overlay = Some("⚠ میکروفون در دسترس نیست".into());
+                        st.status_line = format!("Microphone error: {e}");
+                        st.overlay = Some("⚠ Microphone unavailable".into());
                         st.overlay_until = Some(Instant::now() + Duration::from_millis(2600));
                         st.bump();
                     }
@@ -162,7 +162,7 @@ fn worker_main(state: Arc<Mutex<AppState>>, rx: Receiver<EngineCmd>) {
                     let mut st = lock(&state);
                     st.phase = Phase::Ready;
                     st.recording_since = None;
-                    st.status_line = "ضبط خیلی کوتاه بود؛ یک‌بار دیگر امتحان کن".into();
+                    st.status_line = "Recording too short — try again".into();
                     st.overlay = None;
                     st.overlay_until = None;
                     st.bump();
@@ -171,8 +171,8 @@ fn worker_main(state: Arc<Mutex<AppState>>, rx: Receiver<EngineCmd>) {
                 {
                     let mut st = lock(&state);
                     st.phase = Phase::Transcribing;
-                    st.status_line = "در حال تبدیل صدا به متن…".into();
-                    st.overlay = Some("… در حال تبدیل صدا به متن".into());
+                    st.status_line = "Transcribing…".into();
+                    st.overlay = Some("Transcribing…".into());
                     st.overlay_until = None;
                     st.bump();
                 }
@@ -201,7 +201,7 @@ fn worker_main(state: Arc<Mutex<AppState>>, rx: Receiver<EngineCmd>) {
                             let mut st = lock(&state);
                             st.phase = Phase::Ready;
                             st.recording_since = None;
-                            st.status_line = "صدایی تشخیص داده نشد".into();
+                            st.status_line = "No speech detected".into();
                             st.overlay = None;
                             st.overlay_until = None;
                             st.bump();
@@ -217,8 +217,8 @@ fn worker_main(state: Arc<Mutex<AppState>>, rx: Receiver<EngineCmd>) {
                             pasted = paste::send_paste();
                         }
                         let lang_note = match detected.as_deref() {
-                            Some("fa") => " — زبان: فارسی",
-                            Some("en") => " — زبان: English",
+                            Some("fa") => " — language: Persian",
+                            Some("en") => " — language: English",
                             _ => "",
                         };
                         let mut st = lock(&state);
@@ -226,16 +226,16 @@ fn worker_main(state: Arc<Mutex<AppState>>, rx: Receiver<EngineCmd>) {
                         st.phase = Phase::Ready;
                         st.recording_since = None;
                         let (line, overlay) = if pasted {
-                            (format!("متن پیست شد ✓{lang_note}"), format!("✓ متن پیست شد{lang_note}"))
+                            (format!("Pasted ✓{lang_note}"), "Pasted ✓".to_string())
                         } else if copied {
                             (
-                                "متن در کلیپ‌بورد کپی شد — برای پیست، Ctrl+Shift+V را بزن".to_string(),
-                                "✓ در کلیپ‌بورد کپی شد".to_string(),
+                                format!("Copied to clipboard{lang_note} — press Ctrl+Shift+V to paste"),
+                                "Copied ✓".to_string(),
                             )
                         } else {
                             (
-                                "کپی در کلیپ‌بورد ناموفق بود".to_string(),
-                                "⚠ کپی در کلیپ‌بورد ناموفق بود".to_string(),
+                                "Clipboard copy failed".to_string(),
+                                "⚠ Copy failed".to_string(),
                             )
                         };
                         st.status_line = line;
@@ -247,8 +247,8 @@ fn worker_main(state: Arc<Mutex<AppState>>, rx: Receiver<EngineCmd>) {
                         let mut st = lock(&state);
                         st.phase = Phase::Ready;
                         st.recording_since = None;
-                        st.status_line = format!("خطا در تشخیص گفتار: {e}");
-                        st.overlay = Some("⚠ خطا در تشخیص گفتار".into());
+                        st.status_line = format!("Transcription failed: {e}");
+                        st.overlay = Some("⚠ Transcription failed".into());
                         st.overlay_until = Some(Instant::now() + Duration::from_millis(2600));
                         st.bump();
                     }
@@ -270,17 +270,17 @@ fn worker_main(state: Arc<Mutex<AppState>>, rx: Receiver<EngineCmd>) {
                 }
                 let mut st = lock(&state);
                 st.status_line = if sent {
-                    "متن دوباره پیست شد ✓".into()
+                    "Pasted again ✓".into()
                 } else if copied {
-                    "متن در کلیپ‌بورد است — Paste را دستی بزن".into()
+                    "Text is on the clipboard — press Paste manually".into()
                 } else {
-                    "کپی در کلیپ‌بورد ناموفق بود".into()
+                    "Clipboard copy failed".into()
                 };
                 st.overlay = Some(
                     if sent {
-                        "✓ دوباره پیست شد"
+                        "Pasted ✓"
                     } else {
-                        "⚠ پیست ممکن نشد"
+                        "⚠ Paste failed"
                     }
                     .into(),
                 );
@@ -298,15 +298,15 @@ fn worker_main(state: Arc<Mutex<AppState>>, rx: Receiver<EngineCmd>) {
                 let copied = paste::set_clipboard_text(&text);
                 let mut st = lock(&state);
                 st.status_line = if copied {
-                    "متن در کلیپ‌بورد کپی شد ✓".into()
+                    "Copied to clipboard ✓".into()
                 } else {
-                    "کپی در کلیپ‌بورد ناموفق بود".into()
+                    "Clipboard copy failed".into()
                 };
                 st.overlay = Some(
                     if copied {
-                        "✓ در کلیپ‌بورد کپی شد"
+                        "Copied ✓"
                     } else {
-                        "⚠ کپی ناموفق بود"
+                        "⚠ Copy failed"
                     }
                     .into(),
                 );
@@ -348,7 +348,7 @@ fn ensure_models(state: &Arc<Mutex<AppState>>, dir: &Path) -> Result<(), String>
             }
         }
         if !ok {
-            return Err(format!("دانلود {} ناموفق بود: {last_err}", f.gz));
+            return Err(format!("Download of {} failed: {last_err}", f.gz));
         }
     }
     Ok(())
@@ -367,7 +367,7 @@ fn download_and_gunzip(
         st.dl_file = format!("{name} ({}/3)", idx + 1);
         st.dl_frac = 0.0;
         st.dl_detail = String::new();
-        st.status_line = "دانلود مدل‌ها (فقط بار اول)…".into();
+        st.status_line = format!("Downloading models… ({}/3)", idx + 1);
         st.bump();
     }
     let (reader, total) = http_open(url)?;
@@ -599,7 +599,7 @@ fn load_models(
     {
         let mut st = lock(state);
         st.phase = Phase::Loading;
-        st.status_line = "در حال بارگذاری مدل در حافظه… (چند ثانیه)".into();
+        st.status_line = "Loading models into memory… (a few seconds)".into();
         st.dl_frac = 1.0;
         st.bump();
     }
@@ -607,7 +607,7 @@ fn load_models(
     let vad = dir.join("silero_vad.onnx");
     let lid_path = dir.join("tinylid.bin");
 
-    let mut models = tinyasr::Models::load_file(&asr, &vad).map_err(|e| format!("خطا در بارگذاری مدل: {e}"))?;
+    let mut models = tinyasr::Models::load_file(&asr, &vad).map_err(|e| format!("Model load error: {e}"))?;
     let threads = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1)
@@ -618,7 +618,7 @@ fn load_models(
     let has_fa = langs.iter().any(|l| l.eq_ignore_ascii_case("fa"));
     let has_en = langs.iter().any(|l| l.eq_ignore_ascii_case("en"));
     if !has_fa || !has_en {
-        return Err(format!("مدل en-fa زبان‌های fa/en را ندارد: {langs:?}"));
+        return Err(format!("en-fa model does not contain fa/en languages: {langs:?}"));
     }
 
     let mut lid: Option<tinyasr::lid::Model> = None;

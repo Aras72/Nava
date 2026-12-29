@@ -24,7 +24,7 @@ pub fn start_capture() -> Result<Capture, String> {
     let host = cpal::default_host();
     let device = host
         .default_input_device()
-        .ok_or_else(|| "هیچ میکروفونی پیدا نشد".to_string())?;
+        .ok_or_else(|| "No microphone found".to_string())?;
     let supported = device
         .default_input_config()
         .map_err(|e| format!("microphone config: {e}"))?;
