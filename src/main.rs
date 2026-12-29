@@ -4,6 +4,7 @@ mod audio;
 mod engine;
 mod history;
 mod hook;
+mod loopback;
 mod paste;
 mod startup;
 mod state;

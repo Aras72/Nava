@@ -4,8 +4,9 @@ use std::ffi::c_void;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, Sender};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 use flate2::read::GzDecoder;
@@ -13,10 +14,11 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Networking::WinHttp::*;
 
 use crate::audio::Capture;
+use crate::loopback::{self, LiveEvent};
 use crate::paste;
 use crate::state::{
-    models_dir, ready_line, translate_hotkey_name, AppState, LangChoice, Phase, TranslateHotkeyChoice,
-    TranslateTo,
+    models_dir, ready_line, translate_hotkey_name, AppState, LangChoice, LiveSubState, Phase,
+    TranslateHotkeyChoice, TranslateTo,
 };
 
 pub enum EngineCmd {
@@ -26,6 +28,10 @@ pub enum EngineCmd {
     StopTranslate,
     /// Make sure the optional Turkish model is downloaded and loaded (lazy, background).
     EnsureTurkish,
+    /// Turn Live System-Audio Subtitles on (start WASAPI loopback) or off (stop it).
+    LiveToggle,
+    /// Stop Live System-Audio Subtitles now (the dock's × button).
+    LiveStop,
     Cancel,
     Repaste,
     CopyLast,
@@ -67,6 +73,36 @@ fn lock(st: &Arc<Mutex<AppState>>) -> MutexGuard<'_, AppState> {
     st.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Shared, read-mostly model set: mic dictation (worker thread) and live subtitles (live
+/// thread) both transcribe concurrently through read locks; tinyasr's Models is read-only
+/// and designed to serve several sessions at once (its parallel pool serializes steps).
+type SharedLoaded = Arc<RwLock<Option<Loaded>>>;
+
+fn rd(l: &SharedLoaded) -> RwLockReadGuard<'_, Option<Loaded>> {
+    l.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn wr(l: &SharedLoaded) -> RwLockWriteGuard<'_, Option<Loaded>> {
+    l.write().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Resets the "mic dictation active" flag when a take finishes (including early returns).
+struct MicFlag(Arc<AtomicBool>);
+impl Drop for MicFlag {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// One running Live System-Audio Subtitles session (WASAPI loopback + live worker thread).
+struct LiveSession {
+    capture: Option<loopback::LiveCapture>,
+    tx: Sender<LiveEvent>,
+    cancel: Arc<AtomicBool>,
+    last_start: Instant,
+    _thread: Option<std::thread::JoinHandle<()>>,
+}
+
 pub fn spawn_worker(state: Arc<Mutex<AppState>>, rx: Receiver<EngineCmd>, tx: Sender<EngineCmd>) {
     std::thread::spawn(move || worker_main(state, rx, tx));
 }
@@ -82,9 +118,9 @@ fn worker_main(state: Arc<Mutex<AppState>>, rx: Receiver<EngineCmd>, tx: Sender<
         st.bump();
     }
 
-    let mut loaded: Option<Loaded> = None;
+    let loaded: SharedLoaded = Arc::new(RwLock::new(None));
     match prepare_models(&state, &dir) {
-        Ok(v) => loaded = Some(v),
+        Ok(v) => *wr(&loaded) = Some(v),
         Err(e) => {
             let mut st = lock(&state);
             st.phase = Phase::Error(e.clone());
@@ -94,22 +130,29 @@ fn worker_main(state: Arc<Mutex<AppState>>, rx: Receiver<EngineCmd>, tx: Sender<
     }
 
     let mut queue_turkish = false;
-    if let Some(l) = loaded.as_mut() {
-        // Saved language needs Turkish: load it right away when it is already on disk,
-        // otherwise queue the lazy download (startup never blocks when offline).
-        let want_tr = {
-            let st = lock(&state);
-            matches!(st.lang, LangChoice::Tr | LangChoice::Auto3)
-        };
-        if want_tr {
-            if tr_file_ready(&dir) {
-                if let Ok(m) = load_tr_models(&state, &dir) {
-                    l.tr = Some(m);
+    let mut did_load = false;
+    {
+        let mut guard = wr(&loaded);
+        if let Some(l) = guard.as_mut() {
+            did_load = true;
+            // Saved language needs Turkish: load it right away when it is already on disk,
+            // otherwise queue the lazy download (startup never blocks when offline).
+            let want_tr = {
+                let st = lock(&state);
+                matches!(st.lang, LangChoice::Tr | LangChoice::Auto3)
+            };
+            if want_tr {
+                if tr_file_ready(&dir) {
+                    if let Ok(m) = load_tr_models(&state, &dir) {
+                        l.tr = Some(m);
+                    }
+                } else {
+                    queue_turkish = true;
                 }
-            } else {
-                queue_turkish = true;
             }
         }
+    }
+    if did_load {
         let mut st = lock(&state);
         st.model_ready = true;
         st.phase = Phase::Ready;
@@ -123,24 +166,58 @@ fn worker_main(state: Arc<Mutex<AppState>>, rx: Receiver<EngineCmd>, tx: Sender<
     }
 
     let mut capture: Option<Take> = None;
+    let mic_active = Arc::new(AtomicBool::new(false));
+    let live_gen = Arc::new(AtomicU64::new(0));
+    let mut live: Option<LiveSession> = None;
 
     loop {
-        let cmd = match rx.recv() {
-            Ok(c) => c,
-            Err(_) => break,
+        // While live subtitles are on, wake up periodically to retry a missing/stopped
+        // loopback stream; otherwise block for the next command exactly as before.
+        let cmd = if live.is_some() {
+            match rx.recv_timeout(Duration::from_millis(300)) {
+                Ok(c) => Some(c),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            match rx.recv() {
+                Ok(c) => Some(c),
+                Err(_) => break,
+            }
+        };
+        let Some(cmd) = cmd else {
+            live_tick(&state, &mut live);
+            continue;
         };
         match cmd {
-            EngineCmd::Quit => break,
+            EngineCmd::Quit => {
+                stop_live(&state, &mut live, &live_gen, false);
+                break;
+            }
+            EngineCmd::LiveToggle => {
+                if live.is_some() {
+                    stop_live(&state, &mut live, &live_gen, true);
+                } else {
+                    start_live(&state, &loaded, &mut live, &mic_active, &live_gen);
+                }
+            }
+            EngineCmd::LiveStop => stop_live(&state, &mut live, &live_gen, true),
             EngineCmd::EnsureTurkish => {
-                let Some(l) = loaded.as_mut() else {
-                    continue;
+                let need = {
+                    let l = rd(&loaded);
+                    match l.as_ref() {
+                        None => continue,
+                        Some(x) => x.tr.is_none(),
+                    }
                 };
-                if l.tr.is_some() {
+                if !need {
                     continue;
                 }
                 match prepare_tr(&state, &dir) {
                     Ok(m) => {
-                        l.tr = Some(m);
+                        if let Some(l) = wr(&loaded).as_mut() {
+                            l.tr = Some(m);
+                        }
                         let mut st = lock(&state);
                         if matches!(st.phase, Phase::Downloading | Phase::Loading) {
                             st.phase = Phase::Ready;
@@ -164,13 +241,30 @@ fn worker_main(state: Arc<Mutex<AppState>>, rx: Receiver<EngineCmd>, tx: Sender<
                 }
             }
             EngineCmd::Start(at) => {
-                handle_start(&state, &dir, &mut loaded, &mut capture, at, false);
+                handle_start(
+                    &state,
+                    &dir,
+                    &loaded,
+                    &mut capture,
+                    &mic_active,
+                    at,
+                    false,
+                );
             }
             EngineCmd::StartTranslate(at) => {
-                handle_start(&state, &dir, &mut loaded, &mut capture, at, true);
+                handle_start(
+                    &state,
+                    &dir,
+                    &loaded,
+                    &mut capture,
+                    &mic_active,
+                    at,
+                    true,
+                );
             }
             EngineCmd::Cancel => {
                 capture = None; // drops the stream
+                mic_active.store(false, Ordering::SeqCst);
                 let mut st = lock(&state);
                 if st.phase == Phase::Recording {
                     st.phase = Phase::Ready;
@@ -182,7 +276,9 @@ fn worker_main(state: Arc<Mutex<AppState>>, rx: Receiver<EngineCmd>, tx: Sender<
                 st.overlay_until = None;
             }
             EngineCmd::Stop | EngineCmd::StopTranslate => {
-                handle_stop(&state, &mut loaded, capture.take());
+                // Keep loopback chunks paused until this take is transcribed and pasted.
+                let _mic = MicFlag(mic_active.clone());
+                handle_stop(&state, &loaded, capture.take());
             }
             EngineCmd::Repaste => {
                 let text = {
@@ -245,13 +341,15 @@ fn worker_main(state: Arc<Mutex<AppState>>, rx: Receiver<EngineCmd>, tx: Sender<
             }
         }
     }
+    stop_live(&state, &mut live, &live_gen, false);
 }
 
 fn handle_start(
     state: &Arc<Mutex<AppState>>,
     dir: &Path,
-    loaded: &mut Option<Loaded>,
+    loaded: &SharedLoaded,
     capture: &mut Option<Take>,
+    mic_active: &Arc<AtomicBool>,
     at: Instant,
     translate: bool,
 ) {
@@ -259,10 +357,10 @@ fn handle_start(
         return; // stale (e.g. pressed while the previous take was transcribing)
     }
     // If a previous model load/download failed, retry it on demand.
-    if loaded.is_none() {
+    if rd(loaded).is_none() {
         match prepare_models(state, dir) {
             Ok(v) => {
-                *loaded = Some(v);
+                *wr(loaded) = Some(v);
                 let mut st = lock(state);
                 st.model_ready = true;
                 st.phase = Phase::Ready;
@@ -283,10 +381,10 @@ fn handle_start(
         let st = lock(state);
         st.lang
     };
-    if choice == LangChoice::Tr && loaded.as_ref().map_or(true, |l| l.tr.is_none()) {
+    if choice == LangChoice::Tr && rd(loaded).as_ref().map_or(true, |l| l.tr.is_none()) {
         match prepare_tr(state, dir) {
             Ok(m) => {
-                if let Some(l) = loaded.as_mut() {
+                if let Some(l) = wr(loaded).as_mut() {
                     l.tr = Some(m);
                 }
                 let mut st = lock(state);
@@ -324,6 +422,7 @@ fn handle_start(
         Ok(cap) => {
             let fell_back = cap.fell_back;
             *capture = Some(Take { cap, translate });
+            mic_active.store(true, Ordering::SeqCst);
             let mut st = lock(state);
             st.phase = Phase::Recording;
             st.recording_since = Some(Instant::now());
@@ -358,7 +457,7 @@ fn handle_start(
     }
 }
 
-fn handle_stop(state: &Arc<Mutex<AppState>>, loaded: &mut Option<Loaded>, take: Option<Take>) {
+fn handle_stop(state: &Arc<Mutex<AppState>>, loaded: &SharedLoaded, take: Option<Take>) {
     let Some(take) = take else {
         return;
     };
@@ -399,10 +498,14 @@ fn handle_stop(state: &Arc<Mutex<AppState>>, loaded: &mut Option<Loaded>, take: 
         (st.lang, st.auto_paste, st.translate_to, st.proxy.clone())
     };
 
-    let Some(loaded_ref) = loaded.as_ref() else {
-        return;
+    let transcribed = {
+        let guard = rd(loaded);
+        match guard.as_ref() {
+            Some(loaded_ref) => transcribe(loaded_ref, &padded, choice),
+            None => return,
+        }
     };
-    match transcribe(loaded_ref, &padded, choice) {
+    match transcribed {
         Ok((text, src)) => {
             if text.is_empty() {
                 let mut st = lock(state);
@@ -442,6 +545,297 @@ fn handle_stop(state: &Arc<Mutex<AppState>>, loaded: &mut Option<Loaded>, take: 
             st.bump();
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Live System-Audio Subtitles (WASAPI loopback → transcribe → translate → dock)
+// ---------------------------------------------------------------------------
+
+/// Turn live subtitles on: start the WASAPI loopback capture and the live worker thread.
+/// Nothing is captured until the user explicitly clicks the toggle.
+fn start_live(
+    state: &Arc<Mutex<AppState>>,
+    loaded: &SharedLoaded,
+    live: &mut Option<LiveSession>,
+    mic_active: &Arc<AtomicBool>,
+    live_gen: &Arc<AtomicU64>,
+) {
+    // Models must be in memory; retry a failed load once when subtitles are turned on.
+    if rd(loaded).is_none() {
+        match prepare_models(state, &models_dir()) {
+            Ok(v) => {
+                *wr(loaded) = Some(v);
+                let mut st = lock(state);
+                st.model_ready = true;
+                if !matches!(st.phase, Phase::Ready | Phase::Recording) {
+                    st.phase = Phase::Ready;
+                    st.status_line = ready_line(st.hotkey);
+                }
+                st.bump();
+            }
+            Err(e) => {
+                let mut st = lock(state);
+                st.status_line = format!("Live subtitles unavailable — {e}");
+                st.bump();
+                return;
+            }
+        }
+    }
+    let gen = live_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    let (tx, rx) = std::sync::mpsc::channel::<LiveEvent>();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let thread = {
+        let state = state.clone();
+        let loaded = loaded.clone();
+        let cancel = cancel.clone();
+        let live_gen = live_gen.clone();
+        let mic_active = mic_active.clone();
+        std::thread::spawn(move || {
+            live_thread(state, loaded, rx, cancel, gen, live_gen, mic_active)
+        })
+    };
+    let mut session = LiveSession {
+        capture: None,
+        tx: tx.clone(),
+        cancel,
+        last_start: Instant::now(),
+        _thread: Some(thread),
+    };
+    let opened = loopback::start(tx);
+    let mut st = lock(state);
+    st.live_on = true;
+    st.live_sub_text.clear();
+    st.live_sub_rtl = false;
+    st.live_sub_offline = false;
+    match opened {
+        Ok(cap) => {
+            session.capture = Some(cap);
+            st.live_sub_state = LiveSubState::Listening;
+            if st.phase == Phase::Ready {
+                st.status_line = "Live subtitles on — listening to system audio".into();
+            }
+        }
+        Err(_) => {
+            st.live_sub_state = LiveSubState::NoAudioDevice;
+            if st.phase == Phase::Ready {
+                st.status_line = "Live subtitles on — no system audio device".into();
+            }
+        }
+    }
+    st.bump();
+    drop(st);
+    *live = Some(session);
+}
+
+/// Turn live subtitles off: the loopback stream is dropped immediately (zero capture while off).
+fn stop_live(
+    state: &Arc<Mutex<AppState>>,
+    live: &mut Option<LiveSession>,
+    live_gen: &Arc<AtomicU64>,
+    announce: bool,
+) {
+    live_gen.fetch_add(1, Ordering::SeqCst);
+    if let Some(mut s) = live.take() {
+        s.cancel.store(true, Ordering::SeqCst);
+        if let Some(c) = s.capture.take() {
+            c.stop(); // drops the WASAPI stream and joins the chunker thread right here
+        }
+        // The live worker exits on its own (cancel flag / closed channel); any in-flight
+        // translation is discarded thanks to the generation check.
+    }
+    let mut st = lock(state);
+    st.live_on = false;
+    st.live_sub_text.clear();
+    st.live_sub_rtl = false;
+    st.live_sub_offline = false;
+    st.live_sub_state = LiveSubState::Listening;
+    if announce && st.phase == Phase::Ready {
+        st.status_line = "Live subtitles off".into();
+    }
+    st.bump();
+}
+
+/// Periodic retry of the loopback stream when no output device was available at start or
+/// the device changed mid-playback (e.g. headset plugged in / Bluetooth switched).
+fn live_tick(state: &Arc<Mutex<AppState>>, live: &mut Option<LiveSession>) {
+    let Some(s) = live.as_mut() else {
+        return;
+    };
+    let stopped = { lock(state).live_sub_state == LiveSubState::StreamStopped };
+    if stopped && s.capture.is_some() {
+        if let Some(c) = s.capture.take() {
+            c.stop();
+        }
+        s.last_start = Instant::now() - Duration::from_secs(10);
+    }
+    if s.capture.is_none() && s.last_start.elapsed() >= Duration::from_millis(2500) {
+        s.last_start = Instant::now();
+        if let Ok(cap) = loopback::start(s.tx.clone()) {
+            s.capture = Some(cap);
+            let mut st = lock(state);
+            if st.live_on {
+                st.live_sub_state = LiveSubState::Listening;
+                if st.phase == Phase::Ready {
+                    st.status_line = "Live subtitles on — listening to system audio".into();
+                }
+                st.bump();
+            }
+        }
+    }
+}
+
+/// Live worker thread: consumes loopback chunks, transcribes and translates them off the
+/// UI thread, the keyboard-hook thread and the mic worker thread.
+fn live_thread(
+    state: Arc<Mutex<AppState>>,
+    loaded: SharedLoaded,
+    rx: Receiver<LiveEvent>,
+    cancel: Arc<AtomicBool>,
+    gen: u64,
+    live_gen: Arc<AtomicU64>,
+    mic_active: Arc<AtomicBool>,
+) {
+    let alive = || live_gen.load(Ordering::SeqCst) == gen && !cancel.load(Ordering::Relaxed);
+    loop {
+        let ev = match rx.recv() {
+            Ok(e) => e,
+            Err(_) => return,
+        };
+        if !alive() {
+            return;
+        }
+        match ev {
+            LiveEvent::Stopped => {
+                let mut st = lock(&state);
+                if st.live_on && live_gen.load(Ordering::SeqCst) == gen {
+                    st.live_sub_state = LiveSubState::StreamStopped;
+                    st.bump();
+                }
+                // Keep waiting: the engine reopens the stream into the same channel.
+            }
+            LiveEvent::Chunk(pcm) => {
+                // If we fell behind (translation can be slow offline), newest chunk wins.
+                let mut pcm = pcm;
+                loop {
+                    match rx.try_recv() {
+                        Ok(LiveEvent::Chunk(next)) => pcm = next,
+                        Ok(LiveEvent::Stopped) => {
+                            let mut st = lock(&state);
+                            if st.live_on && live_gen.load(Ordering::SeqCst) == gen {
+                                st.live_sub_state = LiveSubState::StreamStopped;
+                                st.bump();
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                // Mic dictation has priority: pause loopback processing until it finishes.
+                while mic_active.load(Ordering::SeqCst) {
+                    if !alive() {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(40));
+                }
+                if !alive() {
+                    return;
+                }
+                process_live_chunk(&state, &loaded, &pcm, gen, &live_gen);
+            }
+        }
+    }
+}
+
+/// Transcribe one 16 kHz mono chunk and, when needed, translate it with the existing
+/// translation chain + `TRANSLATE TO` setting + `proxy` setting.
+fn process_live_chunk(
+    state: &Arc<Mutex<AppState>>,
+    loaded: &SharedLoaded,
+    pcm16k: &[f32],
+    gen: u64,
+    live_gen: &Arc<AtomicU64>,
+) {
+    if pcm16k.len() < 1600 {
+        return; // shorter than 100 ms
+    }
+    let mut padded = Vec::with_capacity(pcm16k.len() + 3200);
+    padded.extend(std::iter::repeat(0.0f32).take(800));
+    padded.extend_from_slice(pcm16k);
+    padded.extend(std::iter::repeat(0.0f32).take(2400));
+
+    let (pref, target, proxy) = {
+        let st = lock(state);
+        (st.lang, st.translate_to, st.proxy.clone())
+    };
+    let transcribed = {
+        let guard = rd(loaded);
+        let Some(l) = guard.as_ref() else {
+            return;
+        };
+        // Auto (EN/FA/TR) only when the Turkish model is actually loaded; single-language
+        // choices are respected (falling back to Auto when Turkish is missing).
+        let choice = match pref {
+            LangChoice::Fa => LangChoice::Fa,
+            LangChoice::En => LangChoice::En,
+            LangChoice::Tr => {
+                if l.tr.is_some() {
+                    LangChoice::Tr
+                } else {
+                    LangChoice::Auto
+                }
+            }
+            LangChoice::Auto => LangChoice::Auto,
+            LangChoice::Auto3 => {
+                if l.tr.is_some() {
+                    LangChoice::Auto3
+                } else {
+                    LangChoice::Auto
+                }
+            }
+        };
+        transcribe(l, &padded, choice)
+    };
+    let Ok((text, src)) = transcribed else {
+        return;
+    };
+    let text = text.trim().to_string();
+    if text.is_empty() || live_gen.load(Ordering::SeqCst) != gen {
+        return;
+    }
+    // Show the recognized line right away; the translation (if any) replaces it a moment later.
+    {
+        let mut st = lock(state);
+        if !st.live_on {
+            return;
+        }
+        st.live_sub_rtl = crate::util::has_persian(&text);
+        st.live_sub_text = text.clone();
+        st.live_sub_offline = false;
+        st.bump();
+    }
+    if src.eq_ignore_ascii_case(target.code()) {
+        return; // already in the target language: show the live transcript directly
+    }
+    let res = crate::translate::translate(&text, &src, target.code(), &proxy);
+    if live_gen.load(Ordering::SeqCst) != gen {
+        return;
+    }
+    let mut st = lock(state);
+    if !st.live_on {
+        return;
+    }
+    match res {
+        Ok(t) if !t.text.trim().is_empty() => {
+            let translated = t.text.trim().to_string();
+            st.live_sub_rtl = crate::util::has_persian(&translated);
+            st.live_sub_text = translated;
+            st.live_sub_offline = false;
+        }
+        _ => {
+            // Offline / rate-limited: keep the original line with the subtle `• offline` tag.
+            st.live_sub_offline = true;
+        }
+    }
+    st.bump();
 }
 
 /// Offline dictation result: history + clipboard + auto-paste, exactly as before.
@@ -1020,6 +1414,10 @@ pub fn selftest() -> Result<String, String> {
 
     // Offline checks for the translation fallback chain: proxy parsing + every provider's reply.
     log.push_str(&crate::translate::parser_selftest()?);
+    log.push('\n');
+
+    // Offline check of the live-subtitles VAD chunker (no audio output device needed).
+    log.push_str(&crate::loopback::chunker_selftest()?);
     log.push('\n');
 
     ensure_models(&state, &dir)?;

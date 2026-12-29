@@ -204,6 +204,17 @@ pub enum Phase {
     Error(String),
 }
 
+/// Status of the Live System-Audio Subtitles loopback stream.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LiveSubState {
+    /// The WASAPI loopback stream is open and listening.
+    Listening,
+    /// No audio output device (or the stream could not be opened).
+    NoAudioDevice,
+    /// The stream stopped mid-playback (device removed / format change).
+    StreamStopped,
+}
+
 pub struct AppState {
     pub phase: Phase,
     pub dl_file: String,
@@ -227,6 +238,18 @@ pub struct AppState {
     pub overlay_until: Option<Instant>,
     pub recording_since: Option<Instant>,
     pub model_ready: bool,
+    /// Live System-Audio Subtitles: ALWAYS starts false on every launch (never persisted).
+    pub live_on: bool,
+    /// Current subtitle line shown on the floating dock.
+    pub live_sub_text: String,
+    /// True when `live_sub_text` contains Persian/Arabic script (render RTL with Vazirmatn).
+    pub live_sub_rtl: bool,
+    /// Translation failed (offline / rate-limited): original line is shown with `• offline`.
+    pub live_sub_offline: bool,
+    pub live_sub_state: LiveSubState,
+    /// Saved floating dock position (physical px, top-left of the dock window); None = default.
+    pub sub_x: Option<i32>,
+    pub sub_y: Option<i32>,
     pub rev: u64,
 }
 
@@ -252,6 +275,13 @@ impl AppState {
             overlay_until: None,
             recording_since: None,
             model_ready: false,
+            live_on: false,
+            live_sub_text: String::new(),
+            live_sub_rtl: false,
+            live_sub_offline: false,
+            live_sub_state: LiveSubState::Listening,
+            sub_x: None,
+            sub_y: None,
             rev: 0,
         }
     }
@@ -307,6 +337,16 @@ pub fn load_settings(st: &mut AppState) {
             "autopaste" => st.auto_paste = v.trim() != "0",
             "mic" => st.mic = v.trim().to_string(),
             "proxy" => st.proxy = v.trim().to_string(),
+            "sub_x" => {
+                if let Ok(x) = v.trim().parse::<i32>() {
+                    st.sub_x = Some(x);
+                }
+            }
+            "sub_y" => {
+                if let Ok(y) = v.trim().parse::<i32>() {
+                    st.sub_y = Some(y);
+                }
+            }
             _ => {}
         }
     }
@@ -317,7 +357,7 @@ pub fn save_settings(st: &AppState) {
     let _ = fs::create_dir_all(&dir);
     let mic: String = st.mic.replace(['\r', '\n'], " ").trim().to_string();
     let proxy: String = st.proxy.replace(['\r', '\n'], " ").trim().to_string();
-    let body = format!(
+    let mut body = format!(
         "lang={}\nhotkey={}\ntranslate_hotkey={}\ntranslate_to={}\nautopaste={}\nmic={}\nproxy={}\n",
         st.lang.as_str(),
         st.hotkey.as_str(),
@@ -327,5 +367,9 @@ pub fn save_settings(st: &AppState) {
         mic,
         proxy
     );
+    // Only the floating subtitle dock's position is saved — never whether subtitles were on.
+    if let (Some(x), Some(y)) = (st.sub_x, st.sub_y) {
+        body.push_str(&format!("sub_x={x}\nsub_y={y}\n"));
+    }
     let _ = fs::write(settings_path(), body);
 }

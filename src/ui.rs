@@ -37,7 +37,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::engine::EngineCmd;
 use crate::state::{
     lang_label, ready_line, save_settings, translate_hotkey_name, AppState, HotkeyChoice, LangChoice,
-    Phase, TranslateHotkeyChoice, TranslateTo, UpdateState,
+    LiveSubState, Phase, TranslateHotkeyChoice, TranslateTo, UpdateState,
 };
 use crate::util::{has_persian, wide, wide_nz};
 
@@ -83,6 +83,7 @@ const PROXY_SAVED_NOTE: &str =
 const WM_TRAY: u32 = WM_APP + 1;
 const TIMER_UI: usize = 1;
 const TIMER_OVERLAY: usize = 2;
+const TIMER_SUB: usize = 3;
 const WM_MOUSELEAVE_LOCAL: u32 = 0x02A3;
 
 const POPUP_SHADOW: f32 = 14.0;
@@ -117,6 +118,15 @@ const PX_HISTORY_CHIP: i32 = -7;
 // Header navigation chips (logical px): History + Proxy, right next to each other.
 const CHIP_HISTORY: (f32, f32, f32, f32) = (280.0, 16.0, 342.0, 44.0);
 const CHIP_PROXY: (f32, f32, f32, f32) = (347.0, 16.0, 403.0, 44.0);
+
+// "Live subtitles" toggle row at the top-right of the STATUS card (logical px).
+const LIVE_TOGGLE: (f32, f32, f32, f32) = (396.0, 95.0, 448.0, 125.0);
+
+// Floating live-subtitle dock geometry (logical px): a 680x92 capsule card inside a
+// 16 px shadow margin on every side.
+const SUB_W: f32 = 680.0;
+const SUB_H: f32 = 92.0;
+const SUB_M: f32 = 16.0;
 
 const MIC_DEFAULT_LABEL: &str = "System default";
 
@@ -766,6 +776,11 @@ struct Fonts {
     prev_en: HFONT,
     popup: HFONT,
     popup_sel: HFONT,
+    // Live-subtitle dock
+    sub_label: HFONT,
+    sub_hint: HFONT,
+    sub_en: HFONT,
+    sub_fa: HFONT,
 }
 
 unsafe fn make_font(px: f32, weight: i32, s: f32, face: PCWSTR) -> HFONT {
@@ -808,13 +823,18 @@ unsafe fn make_fonts(s: f32) -> Fonts {
         prev_en: make_font(12.5, FW_NORMAL.0 as i32, s, seg),
         popup: make_font(13.5, FW_NORMAL.0 as i32, s, seg),
         popup_sel: make_font(13.5, FW_SEMIBOLD.0 as i32, s, seg),
+        sub_label: make_font(9.5, FW_SEMIBOLD.0 as i32, s, seg),
+        sub_hint: make_font(10.0, FW_NORMAL.0 as i32, s, seg),
+        sub_en: make_font(17.0, FW_SEMIBOLD.0 as i32, s, seg),
+        sub_fa: make_font(16.0, FW_MEDIUM.0 as i32, s, vaz),
     }
 }
 
 unsafe fn delete_fonts(f: &Fonts) {
     for h in [
         f.title, f.small, f.hint, f.h3, f.h3_semi, f.status, f.btn, f.btn_small, f.pill, f.overlay,
-        f.edit_fa, f.edit_en, f.prev_fa, f.prev_en, f.popup, f.popup_sel,
+        f.edit_fa, f.edit_en, f.prev_fa, f.prev_en, f.popup, f.popup_sel, f.sub_label, f.sub_hint,
+        f.sub_en, f.sub_fa,
     ] {
         let _ = DeleteObject(h);
     }
@@ -852,6 +872,7 @@ enum Hit {
     MicDD,
     TransKeyDD,
     TransToDD,
+    LiveSubToggle,
 }
 
 struct UiCtx {
@@ -864,6 +885,7 @@ struct UiCtx {
     h_proxy_edit: HWND,
     h_overlay: HWND,
     h_popup: HWND,
+    h_subtitle: HWND,
     icon_small: HICON,
     balloon_shown: bool,
     last_rev: u64,
@@ -875,6 +897,14 @@ struct UiCtx {
     overlay_text: String,
     overlay_shown_at: Instant,
     overlay_tick: u32,
+    // Floating live-subtitle dock state (shown while live_on; draggable, always on top)
+    sub_shown: bool,
+    sub_pos: (i32, i32),
+    sub_dragging: bool,
+    sub_grab_dx: i32,
+    sub_grab_dy: i32,
+    sub_hover_close: bool,
+    sub_tick: u32,
     anim_start: Instant,
     hover: Hit,
     pressed: Hit,
@@ -928,6 +958,9 @@ struct Snap {
     overlay: Option<String>,
     overlay_until: Option<Instant>,
     recording_since: Option<Instant>,
+    live_on: bool,
+    sub_x: Option<i32>,
+    sub_y: Option<i32>,
 }
 
 fn snap(state: &Arc<Mutex<AppState>>) -> Snap {
@@ -952,6 +985,9 @@ fn snap(state: &Arc<Mutex<AppState>>) -> Snap {
         overlay: st.overlay.clone(),
         overlay_until: st.overlay_until,
         recording_since: st.recording_since,
+        live_on: st.live_on,
+        sub_x: st.sub_x,
+        sub_y: st.sub_y,
     }
 }
 
@@ -1280,6 +1316,16 @@ fn build_main_canvas(
         }
     }
 
+    // Live subtitles toggle: top-right of the STATUS card. Always OFF on launch.
+    draw_toggle(
+        &mut cv,
+        l.fr(LIVE_TOGGLE.0, LIVE_TOGGLE.1, LIVE_TOGGLE.2, LIVE_TOGGLE.3),
+        sn.live_on,
+        hover == Hit::LiveSubToggle,
+        pressed == Hit::LiveSubToggle,
+        s,
+    );
+
     // --- Card 2: dropdown boxes + toggles ---
     let dd_rects: [(f32, f32, f32, f32, bool, bool, Hit); 5] = [
         (146.0, 244.0, 448.0, 280.0, popup_kind == 1, hover == Hit::LangDD, Hit::LangDD),
@@ -1605,6 +1651,14 @@ unsafe fn paint_main_inner(ctx: &UiCtx, hdc: HDC) {
         f.small,
         C_TEXT_MUTE,
         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+    );
+    draw_text(
+        mem,
+        "Live subtitles",
+        l.rect(236, 95, 388, 125),
+        f.h3,
+        if sn.live_on { C_TEXT } else { C_TEXT_DIM },
+        DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
     );
     let status = display_status(&sn);
     let scol = status_color(&sn);
@@ -2608,6 +2662,471 @@ unsafe extern "system" fn overlay_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, 
 }
 
 // ---------------------------------------------------------------------------
+// Floating live-subtitle dock (layered, always-on-top, draggable capsule)
+// ---------------------------------------------------------------------------
+
+const C_SUB_TEXT: [u8; 3] = [245, 247, 250]; // bone white #F5F7FA
+
+fn sub_canvas_size(s: f32) -> (i32, i32) {
+    (
+        ((SUB_W + 2.0 * SUB_M) * s).round() as i32,
+        ((SUB_H + 2.0 * SUB_M) * s).round() as i32,
+    )
+}
+
+/// Close (×) button hit area in dock client coordinates (physical px).
+fn sub_hit_close(s: f32, x: i32, y: i32) -> bool {
+    let x0 = (SUB_M + SUB_W - 40.0) * s;
+    let x1 = (SUB_M + SUB_W - 8.0) * s;
+    let y0 = (SUB_M + 4.0) * s;
+    let y1 = (SUB_M + 32.0) * s;
+    let (xf, yf) = (x as f32, y as f32);
+    xf >= x0 && xf < x1 && yf >= y0 && yf < y1
+}
+
+unsafe fn raise_sub_topmost(hwnd: HWND) {
+    let _ = SetWindowPos(
+        hwnd,
+        HWND_TOPMOST,
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+    );
+}
+
+unsafe fn measure_text_w_dc(hdc: HDC, text: &str, font: HFONT) -> f32 {
+    let old = SelectObject(hdc, font);
+    let w = wide_nz(text);
+    let mut sz = SIZE::default();
+    let _ = GetTextExtentPoint32W(hdc, &w, &mut sz);
+    SelectObject(hdc, old);
+    sz.cx.max(0) as f32
+}
+
+/// Default spot: bottom-centre of the work area, just above the taskbar.
+unsafe fn sub_default_pos(cw: i32, ch: i32, s: f32) -> (i32, i32) {
+    let mut work = RECT::default();
+    let _ = SystemParametersInfoW(
+        SPI_GETWORKAREA,
+        0,
+        Some(&mut work as *mut RECT as *mut c_void),
+        SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+    );
+    if work.right <= work.left || work.bottom <= work.top {
+        let sw = GetSystemMetrics(SM_CXSCREEN);
+        let sh = GetSystemMetrics(SM_CYSCREEN);
+        return ((sw - cw) / 2, sh - ch - (44.0 * s).round() as i32);
+    }
+    let x = work.left + ((work.right - work.left - cw) / 2).max(0);
+    let y = work.bottom - ch - (24.0 * s).round() as i32;
+    (x, y)
+}
+
+/// Restore a saved position when the dock's centre is still on the virtual desktop; clamp
+/// it so the card stays reachable after a monitor is unplugged or rearranged.
+unsafe fn sub_restore_pos(x: i32, y: i32, cw: i32, ch: i32) -> Option<(i32, i32)> {
+    let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    if vw <= 0 || vh <= 0 {
+        return None;
+    }
+    let cx = x + cw / 2;
+    let cy = y + ch / 2;
+    if cx < vx || cx >= vx + vw || cy < vy || cy >= vy + vh {
+        return None;
+    }
+    let max_x = (vx + vw - cw).max(vx);
+    let max_y = (vy + vh - ch).max(vy);
+    Some((x.clamp(vx, max_x), y.clamp(vy, max_y)))
+}
+
+/// Fit the subtitle to the two-line text area; when it is too long, the newest words win.
+unsafe fn fit_subtitle_text(
+    mem: HDC,
+    text: &str,
+    rect: RECT,
+    font: HFONT,
+    fmt: DRAW_TEXT_FORMAT,
+) -> String {
+    let fits = |candidate: &str| -> bool {
+        let mut probe = rect;
+        let mut w = wide_nz(candidate);
+        let old = SelectObject(mem, font);
+        DrawTextW(mem, &mut w, &mut probe, fmt | DT_CALCRECT);
+        SelectObject(mem, old);
+        probe.bottom <= rect.bottom
+    };
+    if fits(text) {
+        return text.to_string();
+    }
+    let words: Vec<&str> = text.split_whitespace().collect();
+    for start in 1..words.len() {
+        let candidate = words[start..].join(" ");
+        if fits(&candidate) {
+            return candidate;
+        }
+    }
+    words.last().map(|w| w.to_string()).unwrap_or_default()
+}
+
+unsafe fn render_sub_dock(ctx: &UiCtx) {
+    if !ctx.sub_shown {
+        return;
+    }
+    let (live_on, text, rtl, offline, state) = {
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            st.live_on,
+            st.live_sub_text.clone(),
+            st.live_sub_rtl,
+            st.live_sub_offline,
+            st.live_sub_state,
+        )
+    };
+    if !live_on || ctx.h_subtitle.0.is_null() {
+        return;
+    }
+    let s = ctx.layout.s;
+    let l = &ctx.layout;
+    let (cw, ch) = sub_canvas_size(s);
+    let x0 = SUB_M * s;
+    let y0 = SUB_M * s;
+    let x1 = (SUB_M + SUB_W) * s;
+    let y1 = (SUB_M + SUB_H) * s;
+    let rad = 24.0 * s;
+
+    let mut cv = Canvas::new(cw, ch, None);
+    // Soft drop shadow + matte obsidian capsule
+    cv.shadow_round_rect(x0, y0 + 6.0 * s, x1, y1 + 6.0 * s, rad, 16.0 * s, [0, 0, 0], 0.55);
+    cv.round_rect(x0, y0, x1, y1, rad, [19, 23, 32], [12, 15, 22], 1.0);
+    cv.round_rect_stroke(x0, y0, x1, y1, rad, (1.0 * s).max(1.0), [56, 66, 86], 1.0);
+    cv.round_rect_stroke(
+        x0 + 1.2 * s,
+        y0 + 1.2 * s,
+        x1 - 1.2 * s,
+        y1 - 1.2 * s,
+        (rad - 1.2 * s).max(0.0),
+        (1.0 * s).max(1.0),
+        [255, 255, 255],
+        0.05,
+    );
+    cv.hline_fade(x0 + rad, x1 - rad, y0 + 1.5 * s, 1.0 * s, [255, 255, 255], 0.10, 30.0 * s);
+
+    // Live dot on the left edge of the header row (amber while waiting for speech, blue
+    // while showing subtitles, coral on stream errors).
+    let now = ctx.anim_start.elapsed().as_secs_f32();
+    let pulse = 0.5 + 0.5 * (now * std::f32::consts::TAU / 1.4).sin();
+    let has_text = !text.trim().is_empty();
+    let (dot_col, glow_a) = match state {
+        LiveSubState::Listening => {
+            if has_text {
+                ([124, 170, 255], 0.26 + 0.10 * pulse)
+            } else {
+                (C_AMBER, 0.34 + 0.34 * pulse)
+            }
+        }
+        LiveSubState::NoAudioDevice | LiveSubState::StreamStopped => (C_CORAL, 0.30),
+    };
+    let dot_cx = x0 + 28.0 * s;
+    let dot_cy = y0 + 18.0 * s;
+    cv.glow_dot(
+        dot_cx,
+        dot_cy,
+        3.8 * s,
+        (11.0 + 4.0 * pulse) * s,
+        dot_col,
+        glow_a,
+        1.0,
+    );
+
+    // Close button (×) hover circle + glyph
+    let close_cx = x1 - 24.0 * s;
+    let close_cy = y0 + 18.0 * s;
+    if ctx.sub_hover_close {
+        cv.round_rect(
+            close_cx - 13.0 * s,
+            close_cy - 13.0 * s,
+            close_cx + 13.0 * s,
+            close_cy + 13.0 * s,
+            13.0 * s,
+            [255, 255, 255],
+            [255, 255, 255],
+            0.10,
+        );
+    }
+    let xcol = if ctx.sub_hover_close {
+        C_SUB_TEXT
+    } else {
+        C_TEXT_DIM
+    };
+    let xh = 4.4 * s;
+    cv.line(
+        close_cx - xh,
+        close_cy - xh,
+        close_cx + xh,
+        close_cy + xh,
+        1.8 * s,
+        xcol,
+        1.0,
+    );
+    cv.line(
+        close_cx - xh,
+        close_cy + xh,
+        close_cx + xh,
+        close_cy - xh,
+        1.8 * s,
+        xcol,
+        1.0,
+    );
+
+    let Some(buf) = backbuf_new(&cv) else {
+        return;
+    };
+    let mem = buf.mem;
+
+    // Header row: label + status / `• offline` tag, "Drag to move" hint
+    let label_left = l.f(58.0);
+    draw_text(
+        mem,
+        "LIVE SUBTITLES",
+        l.rect(58, 24, 170, 44),
+        ctx.fonts.sub_label,
+        C_TEXT_MUTE,
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+    );
+    let label_w = measure_text_w_dc(mem, "LIVE SUBTITLES", ctx.fonts.sub_label);
+    let (status, scol) = match state {
+        LiveSubState::Listening => {
+            if offline {
+                ("• offline", C_AMBER)
+            } else {
+                ("", C_TEXT_MUTE)
+            }
+        }
+        LiveSubState::NoAudioDevice | LiveSubState::StreamStopped => ("", C_CORAL),
+    };
+    if !status.is_empty() {
+        let status_rect = RECT {
+            left: (label_left + label_w + 10.0 * s).round() as i32,
+            top: (24.0 * s).round() as i32,
+            right: (566.0 * s).round() as i32,
+            bottom: (44.0 * s).round() as i32,
+        };
+        draw_text(
+            mem,
+            status,
+            status_rect,
+            ctx.fonts.sub_label,
+            scol,
+            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+    }
+    draw_text(
+        mem,
+        "Drag to move",
+        l.rect(576, 24, 652, 44),
+        ctx.fonts.sub_hint,
+        [104, 114, 134],
+        DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+    );
+
+    // Subtitle text: two lines max, Right-to-Left Vazirmatn for Persian, LTR Segoe UI otherwise.
+    let area = l.rect(42, 46, 670, 103);
+    if text.trim().is_empty() {
+        let placeholder = match state {
+            LiveSubState::Listening => "Live Subtitles · Listening to system audio…",
+            LiveSubState::NoAudioDevice => "No system audio device",
+            LiveSubState::StreamStopped => "Audio stream stopped — retrying…",
+        };
+        let pcol = if state == LiveSubState::Listening {
+            C_TEXT_DIM
+        } else {
+            C_CORAL
+        };
+        draw_text(
+            mem,
+            placeholder,
+            area,
+            ctx.fonts.sub_en,
+            pcol,
+            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+    } else {
+        let (font, fmt) = if rtl {
+            (
+                ctx.fonts.sub_fa,
+                DT_TOP | DT_RIGHT | DT_RTLREADING | DT_WORDBREAK | DT_NOPREFIX,
+            )
+        } else {
+            (
+                ctx.fonts.sub_en,
+                DT_TOP | DT_LEFT | DT_WORDBREAK | DT_NOPREFIX,
+            )
+        };
+        let fitted = fit_subtitle_text(mem, &text, area, font, fmt);
+        // Subtle dark drop shadow, then the bone-white line itself.
+        let mut sh = area;
+        sh.left += (1.0 * s).round() as i32;
+        sh.right += (1.0 * s).round() as i32;
+        sh.top += (1.5 * s).round() as i32;
+        sh.bottom += (1.5 * s).round() as i32;
+        draw_text(mem, &fitted, sh, font, [0, 0, 0], fmt);
+        draw_text(mem, &fitted, area, font, C_SUB_TEXT, fmt);
+    }
+    fix_opaque_alpha(&buf, &cv);
+    present_layered(ctx.h_subtitle, &buf, ctx.sub_pos.0, ctx.sub_pos.1);
+    backbuf_free(buf);
+}
+
+unsafe fn show_sub_dock(ctx: &mut UiCtx) {
+    let s = ctx.layout.s;
+    let (cw, ch) = sub_canvas_size(s);
+    let sn = snap(&ctx.state);
+    let pos = match (sn.sub_x, sn.sub_y) {
+        (Some(x), Some(y)) => sub_restore_pos(x, y, cw, ch).unwrap_or_else(|| sub_default_pos(cw, ch, s)),
+        _ => sub_default_pos(cw, ch, s),
+    };
+    ctx.sub_pos = pos;
+    ctx.sub_shown = true;
+    ctx.sub_dragging = false;
+    ctx.sub_hover_close = false;
+    ctx.sub_tick = 0;
+    let _ = SetWindowPos(
+        ctx.h_subtitle,
+        HWND_TOPMOST,
+        pos.0,
+        pos.1,
+        cw,
+        ch,
+        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+    );
+    let _ = ShowWindow(ctx.h_subtitle, SW_SHOWNOACTIVATE);
+    SetTimer(ctx.hwnd, TIMER_SUB, 60, None);
+    render_sub_dock(ctx);
+}
+
+unsafe fn hide_sub_dock(ctx: &mut UiCtx) {
+    ctx.sub_shown = false;
+    ctx.sub_dragging = false;
+    ctx.sub_hover_close = false;
+    let h = ctx.h_subtitle;
+    if !h.0.is_null() {
+        if GetCapture() == h {
+            let _ = ReleaseCapture();
+        }
+        let _ = ShowWindow(h, SW_HIDE);
+    }
+    let _ = KillTimer(ctx.hwnd, TIMER_SUB);
+}
+
+unsafe extern "system" fn sub_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_ERASEBKGND => LRESULT(1),
+        WM_LBUTTONDOWN => {
+            let x = (lparam.0 & 0xFFFF) as u16 as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+            let _ = try_with_ui(|ctx| {
+                if !ctx.sub_shown {
+                    return;
+                }
+                if sub_hit_close(ctx.layout.s, x, y) {
+                    // × turns Live Subtitles off and hides the dock right away; the engine
+                    // stops and drops the loopback stream immediately.
+                    let _ = ctx.cmd_tx.send(EngineCmd::LiveStop);
+                    {
+                        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.live_on = false;
+                        st.bump();
+                    }
+                    hide_sub_dock(ctx);
+                } else {
+                    // Start dragging: remember where inside the dock the cursor grabbed it.
+                    let mut pt = POINT::default();
+                    let _ = GetCursorPos(&mut pt);
+                    let mut wr = RECT::default();
+                    let _ = GetWindowRect(hwnd, &mut wr);
+                    ctx.sub_pos = (wr.left, wr.top);
+                    ctx.sub_grab_dx = pt.x - wr.left;
+                    ctx.sub_grab_dy = pt.y - wr.top;
+                    ctx.sub_dragging = true;
+                    ctx.sub_hover_close = false;
+                    SetCapture(hwnd);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            let x = (lparam.0 & 0xFFFF) as u16 as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+            let _ = try_with_ui(|ctx| {
+                if !ctx.sub_shown {
+                    return;
+                }
+                if ctx.sub_dragging {
+                    let mut pt = POINT::default();
+                    let _ = GetCursorPos(&mut pt);
+                    let nx = pt.x - ctx.sub_grab_dx;
+                    let ny = pt.y - ctx.sub_grab_dy;
+                    if (nx, ny) != ctx.sub_pos {
+                        ctx.sub_pos = (nx, ny);
+                        let _ = SetWindowPos(
+                            hwnd,
+                            HWND_TOPMOST,
+                            nx,
+                            ny,
+                            0,
+                            0,
+                            SWP_NOSIZE | SWP_NOACTIVATE,
+                        );
+                    }
+                } else {
+                    let hov = sub_hit_close(ctx.layout.s, x, y);
+                    if hov != ctx.sub_hover_close {
+                        ctx.sub_hover_close = hov;
+                        render_sub_dock(ctx);
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let _ = try_with_ui(|ctx| {
+                if !ctx.sub_dragging {
+                    return;
+                }
+                ctx.sub_dragging = false;
+                if GetCapture() == hwnd {
+                    let _ = ReleaseCapture();
+                }
+                // Persist only the dock position (never whether subtitles were on).
+                let (x, y) = ctx.sub_pos;
+                {
+                    let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.sub_x = Some(x);
+                    st.sub_y = Some(y);
+                    save_settings(&st);
+                    st.bump();
+                }
+                render_sub_dock(ctx);
+            });
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            let _ = try_with_ui(|ctx| {
+                ctx.sub_dragging = false;
+            });
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Custom dropdown popup (layered window)
 // ---------------------------------------------------------------------------
 
@@ -3350,7 +3869,9 @@ fn hit_test(l: &Layout, sn: &Snap, x: i32, y: i32) -> Hit {
     } else if chip == 2 {
         return Hit::ProxyBtn;
     }
-    if l.contains(l.rect(396, 464, 448, 494), x, y) {
+    if l.contains(l.rect(396, 95, 448, 125), x, y) {
+        Hit::LiveSubToggle
+    } else if l.contains(l.rect(396, 464, 448, 494), x, y) {
         Hit::Toggle
     } else if l.contains(l.rect(396, 506, 448, 536), x, y) {
         Hit::ToggleStartup
@@ -3697,6 +4218,9 @@ unsafe fn on_lbutton_up(hwnd: HWND, lparam: LPARAM) {
             Hit::MicDD => open_kind = 3,
             Hit::TransKeyDD => open_kind = 4,
             Hit::TransToDD => open_kind = 5,
+            Hit::LiveSubToggle => {
+                let _ = ctx.cmd_tx.send(EngineCmd::LiveToggle);
+            }
             Hit::None => {}
         }
     });
@@ -3800,6 +4324,16 @@ fn tick(hwnd: HWND) {
             }
         }
 
+        // floating live-subtitle dock (shown only while Live subtitles is on; the toggle
+        // starts OFF on every launch and never persists)
+        if sn.live_on != ctx.sub_shown {
+            if sn.live_on {
+                show_sub_dock(ctx);
+            } else {
+                hide_sub_dock(ctx);
+            }
+        }
+
         if sn.rev != ctx.last_rev {
             ctx.last_rev = sn.rev;
             repaint = true;
@@ -3856,6 +4390,20 @@ unsafe fn rebuild_for_dpi(ctx: &mut UiCtx, dpi: u32) {
     );
     if ctx.overlay_shown {
         render_overlay_ctx(ctx);
+    }
+    if ctx.sub_shown {
+        let (cw, ch) = sub_canvas_size(s);
+        let (x, y) = ctx.sub_pos;
+        let _ = SetWindowPos(
+            ctx.h_subtitle,
+            HWND_TOPMOST,
+            x,
+            y,
+            cw,
+            ch,
+            SWP_NOACTIVATE,
+        );
+        render_sub_dock(ctx);
     }
 }
 
@@ -3919,6 +4467,20 @@ unsafe extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                         ctx.overlay_tick = ctx.overlay_tick.wrapping_add(1);
                         if ctx.overlay_tick % 10 == 0 {
                             raise_overlay_topmost(ctx.h_overlay);
+                        }
+                    }
+                });
+            } else if wparam.0 == TIMER_SUB {
+                let _ = try_with_ui(|ctx| {
+                    if ctx.sub_shown {
+                        if !ctx.sub_dragging {
+                            render_sub_dock(ctx);
+                        }
+                        ctx.sub_tick = ctx.sub_tick.wrapping_add(1);
+                        // Re-assert HWND_TOPMOST periodically so the dock floats above
+                        // fullscreen browsers, media players and Remote Desktop.
+                        if ctx.sub_tick % 5 == 0 {
+                            raise_sub_topmost(ctx.h_subtitle);
                         }
                     }
                 });
@@ -4146,6 +4708,22 @@ pub fn run(state: Arc<Mutex<AppState>>, cmd_tx: Sender<EngineCmd>, start_minimiz
         };
         let _ = RegisterClassW(&wc_pop);
 
+        // Live-subtitle dock class (layered, always-on-top, draggable capsule)
+        let cls_sub = wide("NavaSubDock");
+        let wc_sub = WNDCLASSW {
+            style: WNDCLASS_STYLES(0x0001 | 0x0002),
+            lpfnWndProc: Some(sub_wndproc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinstance,
+            hIcon: icon_small,
+            hCursor: cursor,
+            hbrBackground: HBRUSH(std::ptr::null_mut()),
+            lpszMenuName: PCWSTR::null(),
+            lpszClassName: PCWSTR(cls_sub.as_ptr()),
+        };
+        let _ = RegisterClassW(&wc_sub);
+
         // Main window
         let style = WINDOW_STYLE((WS_OVERLAPPEDWINDOW.0 & !WS_THICKFRAME.0 & !0x0001_0000) | WS_CLIPCHILDREN.0);
         let exstyle = WINDOW_EX_STYLE(0);
@@ -4212,6 +4790,28 @@ pub fn run(state: Arc<Mutex<AppState>>, cmd_tx: Sender<EngineCmd>, start_minimiz
         let h_popup = CreateWindowExW(
             WINDOW_EX_STYLE(WS_EX_LAYERED.0 | WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0),
             PCWSTR(cls_pop.as_ptr()),
+            PCWSTR(wname.as_ptr()),
+            WINDOW_STYLE(WS_POPUP.0),
+            0,
+            0,
+            10,
+            10,
+            None,
+            None,
+            hinstance,
+            None,
+        )
+        .unwrap_or_default();
+
+        // Live-subtitle dock (hidden until the user clicks the Subtitles toggle)
+        let h_subtitle = CreateWindowExW(
+            WINDOW_EX_STYLE(
+                WS_EX_LAYERED.0
+                    | WS_EX_TOPMOST.0
+                    | WS_EX_TOOLWINDOW.0
+                    | WS_EX_NOACTIVATE.0,
+            ),
+            PCWSTR(cls_sub.as_ptr()),
             PCWSTR(wname.as_ptr()),
             WINDOW_STYLE(WS_POPUP.0),
             0,
@@ -4314,6 +4914,7 @@ pub fn run(state: Arc<Mutex<AppState>>, cmd_tx: Sender<EngineCmd>, start_minimiz
             h_proxy_edit,
             h_overlay,
             h_popup,
+            h_subtitle,
             icon_small,
             balloon_shown: start_minimized,
             last_rev: u64::MAX,
@@ -4325,6 +4926,13 @@ pub fn run(state: Arc<Mutex<AppState>>, cmd_tx: Sender<EngineCmd>, start_minimiz
             overlay_text: String::new(),
             overlay_shown_at: Instant::now(),
             overlay_tick: 0,
+            sub_shown: false,
+            sub_pos: (0, 0),
+            sub_dragging: false,
+            sub_grab_dx: 0,
+            sub_grab_dy: 0,
+            sub_hover_close: false,
+            sub_tick: 0,
             anim_start: Instant::now(),
             hover: Hit::None,
             pressed: Hit::None,
