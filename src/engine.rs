@@ -394,9 +394,9 @@ fn handle_stop(state: &Arc<Mutex<AppState>>, loaded: &mut Option<Loaded>, take: 
     padded.extend_from_slice(&pcm);
     padded.extend(std::iter::repeat(0.0f32).take(4800));
 
-    let (choice, auto_paste, target) = {
+    let (choice, auto_paste, target, proxy) = {
         let st = lock(state);
-        (st.lang, st.auto_paste, st.translate_to)
+        (st.lang, st.auto_paste, st.translate_to, st.proxy.clone())
     };
 
     let Some(loaded_ref) = loaded.as_ref() else {
@@ -426,7 +426,7 @@ fn handle_stop(state: &Arc<Mutex<AppState>>, loaded: &mut Option<Loaded>, take: 
                 return;
             }
             if translate && src != target.code() {
-                translate_and_paste(state, &text, &src, target, auto_paste);
+                translate_and_paste(state, &text, &src, target, auto_paste, &proxy);
             } else {
                 // Normal offline dictation (also used when the source already equals the target).
                 finish_dictation(state, &text, &src, auto_paste);
@@ -493,6 +493,7 @@ fn translate_and_paste(
     src: &str,
     target: TranslateTo,
     auto_paste: bool,
+    proxy: &str,
 ) {
     {
         let mut st = lock(state);
@@ -502,11 +503,12 @@ fn translate_and_paste(
         st.overlay_until = None;
         st.bump();
     }
-    let result = crate::translate::translate(text, target.code());
+    // Detected source language + target + optional proxy: Google first, then MyMemory / Lingva.
+    let result = crate::translate::translate(text, src, target.code(), proxy);
     let tag = format!("{src} → {}", target.code());
     match result {
-        Ok(translated) if !translated.trim().is_empty() => {
-            let translated = translated.trim().to_string();
+        Ok(tr) if !tr.text.trim().is_empty() => {
+            let translated = tr.text.trim().to_string();
             crate::history::append(&translated, &tag);
             let copied = paste::set_clipboard_text(&translated);
             let mut pasted = false;
@@ -519,7 +521,10 @@ fn translate_and_paste(
             st.phase = Phase::Ready;
             st.recording_since = None;
             let (line, overlay) = if pasted {
-                (format!("Translated ✓ — {tag}"), "Translated ✓".to_string())
+                (
+                    format!("Translated ✓ — {tag} · via {}", tr.provider),
+                    "Translated ✓".to_string(),
+                )
             } else if copied {
                 (
                     format!("Translated ({tag}) — copied, press Ctrl+Shift+V to paste"),
@@ -536,22 +541,41 @@ fn translate_and_paste(
             st.overlay_until = Some(Instant::now() + Duration::from_millis(1500));
             st.bump();
         }
-        _ => {
-            // Translation failed (no internet / timeout / HTTP error): keep the ORIGINAL
-            // transcript on the clipboard and never paste a wrong-language guess.
+        other => {
+            // Translation failed (no internet / timeout / HTTP error / bad proxy) or came back empty:
+            // keep the ORIGINAL transcript on the clipboard and never paste a wrong-language guess.
+            let proxy_err = matches!(&other, Err(e) if e.starts_with("proxy"));
             crate::history::append(text, src);
             let copied = paste::set_clipboard_text(text);
             let mut st = lock(state);
             st.last_text = text.to_string();
             st.phase = Phase::Ready;
             st.recording_since = None;
-            if copied {
-                st.status_line = "Translation offline — original copied".into();
-                st.overlay = Some("Translation offline — original copied".into());
+            let (line, overlay) = if proxy_err {
+                if copied {
+                    (
+                        "Translation failed — check the proxy setting — original copied".to_string(),
+                        "⚠ Proxy error — original copied".to_string(),
+                    )
+                } else {
+                    (
+                        "Translation failed — check the proxy setting".to_string(),
+                        "⚠ Proxy error".to_string(),
+                    )
+                }
+            } else if copied {
+                (
+                    "Translation offline — original copied".to_string(),
+                    "Translation offline — original copied".to_string(),
+                )
             } else {
-                st.status_line = "Translation offline — clipboard unavailable".into();
-                st.overlay = Some("⚠ Translation offline".into());
-            }
+                (
+                    "Translation offline — clipboard unavailable".to_string(),
+                    "⚠ Translation offline".to_string(),
+                )
+            };
+            st.status_line = line;
+            st.overlay = Some(overlay);
             st.overlay_until = Some(Instant::now() + Duration::from_millis(2600));
             st.bump();
         }
@@ -993,6 +1017,10 @@ pub fn selftest() -> Result<String, String> {
     fs::create_dir_all(&dir).map_err(|e| format!("create models dir: {e}"))?;
     let mut log = String::new();
     log.push_str(&format!("models_dir={}\n", dir.display()));
+
+    // Offline checks for the translation fallback chain: proxy parsing + every provider's reply.
+    log.push_str(&crate::translate::parser_selftest()?);
+    log.push('\n');
 
     ensure_models(&state, &dir)?;
     log.push_str("download_ok\n");

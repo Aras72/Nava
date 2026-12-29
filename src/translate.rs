@@ -1,23 +1,231 @@
-//! Direct Speak-to-Translate: online, text-only translation through Google's public
-//! translate endpoint, using WinHTTP (no new crates).
+//! Direct Speak-to-Translate: online, text-only translation with a multi-provider fallback
+//! chain, using WinHTTP (no new crates).
 //!
-//! Primary request:
-//!   GET https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=<target>&dt=t&q=<text>
-//!   → `[[["translated chunk","source",...],...],...]`
-//! If that endpoint answers with an HTTP error (for example a 429 rate limit) or an
-//! unparseable body, one fallback request is made:
-//!   GET https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=auto&tl=<target>&q=<text>
-//!   → `[["translated","detected"], ...]`
+//! Providers are tried in order until one answers with a usable translation:
+//!   1. Google (gtx)    GET https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=<target>&dt=t&q=<text>
+//!                      → `[[["translated chunk","source",...], ...], ...]`
+//!   2. Google (dict)   GET https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=auto&tl=<target>&q=<text>
+//!                      → `[["translated","detected"], ...]` or a flat `["translated", ...]`
+//!   3. MyMemory        GET https://api.mymemory.translated.net/get?q=<text>&langpair=<src>|<target>
+//!                      → `{"responseData":{"translatedText":"..."},"responseStatus":200, ...}` (no API key)
+//!   4. Lingva          GET https://lingva.ml/api/v1/<src>/<target>/<text>
+//!                      → `{"translation":"..."}` (public instances, no API key)
 //!
-//! Short timeouts (~5 s) and never any audio: only the transcript text leaves the machine,
-//! and only when the user holds the separate Translate hotkey.
+//! The transcript's detected source language (`fa`, `en`, `tr`) is passed in so MyMemory / Lingva
+//! translate accurately instead of guessing. Every provider gets short timeouts (~3.5 s connect /
+//! 4.5 s receive) and the whole chain has a hard budget, so a blocked domain falls through quickly
+//! and a totally offline machine still fails cleanly.
+//!
+//! Optional proxy (`proxy=` in settings.ini; blank = direct connection, system proxy as before):
+//!   `host:port` · `http://[user:pass@]host:port` · `https://[user:pass@]host:port`
+//!       → WinHTTP named proxy (`WINHTTP_ACCESS_TYPE_NAMED_PROXY`, Basic proxy credentials through
+//!         `WinHttpSetCredentials`). HTTPS targets tunnel through the proxy with CONNECT as usual.
+//!   `socks5://[user:pass@]host:port` · `socks5h://…` · `socks://…`
+//!   `tg://socks?server=…&port=…&user=…&pass=…` · `tg://http?server=…&port=…`
+//!       → WinHTTP cannot speak SOCKS5, so these go through the built-in Windows `curl.exe`
+//!         (`%SystemRoot%\System32\curl.exe`, shipped with Windows 10 1803+ / Windows 11) using
+//!         `socks5h://` (remote DNS) and the Windows Schannel TLS stack. No bundled core, no new crate.
+//!
+//! Never any audio: only the transcript text leaves the machine, and only when the user holds the
+//! separate Translate hotkey.
 
 use std::ffi::c_void;
+use std::io::Write;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Networking::WinHttp::*;
 
 const MAX_BODY: usize = 512 * 1024;
+/// Per-provider timeouts (WinHTTP: resolve/connect/send/receive; curl: connect/--max-time).
+const CONNECT_TIMEOUT_MS: i32 = 3500;
+const SEND_TIMEOUT_MS: i32 = 3500;
+const RECEIVE_TIMEOUT_MS: i32 = 4500;
+/// Hard cap for trying the whole provider chain once: translation must never hang dictation.
+const TOTAL_BUDGET: Duration = Duration::from_millis(14000);
+/// CreateProcess flag: never flash a console window when spawning curl.exe.
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+// ---------------------------------------------------------------------------
+// Proxy configuration
+// ---------------------------------------------------------------------------
+
+/// How translation traffic reaches the internet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProxyKind {
+    /// No proxy configured: WinHTTP automatic/system proxy, falling back to WinHTTP defaults.
+    Direct,
+    /// HTTP or HTTPS proxy handled by WinHTTP (`WINHTTP_ACCESS_TYPE_NAMED_PROXY`).
+    Http,
+    /// SOCKS5 proxy handled by the built-in Windows curl.exe (`socks5h://…`).
+    Socks5,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProxyConfig {
+    pub kind: ProxyKind,
+    /// WinHTTP proxy name (`http://host:port` / `https://host:port`) or curl URL (`socks5h://host:port`).
+    pub proxy_url: String,
+    pub user: Option<String>,
+    pub pass: Option<String>,
+}
+
+impl ProxyConfig {
+    fn direct() -> Self {
+        Self {
+            kind: ProxyKind::Direct,
+            proxy_url: String::new(),
+            user: None,
+            pass: None,
+        }
+    }
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            let hi = (b[i + 1] as char).to_digit(16);
+            let lo = (b[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn join_host_port(host: &str, port: &str) -> Result<String, String> {
+    let host = host.trim();
+    let p: u32 = port
+        .trim()
+        .parse()
+        .map_err(|_| "proxy: port must be a number".to_string())?;
+    if host.is_empty() {
+        return Err("proxy: missing host".into());
+    }
+    if host.chars().any(|c| c.is_whitespace() || c == '/' || c == '@') {
+        return Err("proxy: invalid host".into());
+    }
+    if p == 0 || p > 65535 {
+        return Err("proxy: port out of range".into());
+    }
+    Ok(format!("{host}:{p}"))
+}
+
+/// Parse the optional proxy setting the user typed in the window.
+/// Blank → direct connection. Accepts `host:port`, `[user:pass@]host:port`, `http://…`,
+/// `https://…`, `socks5://…`, `socks5h://…`, `socks://…`, `tg://socks?server=…&port=…&user=…&pass=…`
+/// and `tg://http?server=…&port=…`.
+pub fn parse_proxy(raw: &str) -> Result<ProxyConfig, String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Ok(ProxyConfig::direct());
+    }
+    let lower = s.to_ascii_lowercase();
+
+    // Telegram "share proxy" links: tg://socks?server=…&port=…&user=…&pass=…
+    if lower.starts_with("tg://") {
+        let rest = &s[5..];
+        let Some((path, query)) = rest.split_once('?') else {
+            return Err("proxy: tg:// link needs ?server=…&port=…".into());
+        };
+        let path = path.trim_end_matches('/').to_ascii_lowercase();
+        if path != "socks" && path != "http" {
+            return Err("proxy: unsupported tg:// proxy type (use tg://socks or tg://http)".into());
+        }
+        let (mut server, mut port, mut user, mut pass) = (String::new(), String::new(), String::new(), String::new());
+        for pair in query.split('&') {
+            let Some((k, v)) = pair.split_once('=') else {
+                continue;
+            };
+            let v = percent_decode(v.trim());
+            match k.trim().to_ascii_lowercase().as_str() {
+                "server" | "host" => server = v,
+                "port" => port = v,
+                "user" | "username" => user = v,
+                "pass" | "password" | "secret" => pass = v,
+                _ => {}
+            }
+        }
+        if server.trim().is_empty() || port.trim().is_empty() {
+            return Err("proxy: tg:// link is missing server or port".into());
+        }
+        let hostport = join_host_port(&server, &port)?;
+        let kind = if path == "socks" {
+            ProxyKind::Socks5
+        } else {
+            ProxyKind::Http
+        };
+        let proxy_url = if kind == ProxyKind::Socks5 {
+            format!("socks5h://{hostport}")
+        } else {
+            format!("http://{hostport}")
+        };
+        return Ok(ProxyConfig {
+            kind,
+            proxy_url,
+            user: (!user.is_empty()).then_some(user),
+            pass: (!pass.is_empty()).then_some(pass),
+        });
+    }
+
+    // `scheme://rest` or a bare `host:port` (treated as an HTTP proxy).
+    let (scheme, rest) = match s.split_once("://") {
+        Some((sch, rest)) => (sch.to_ascii_lowercase(), rest),
+        None => ("http".to_string(), s),
+    };
+    let kind = match scheme.as_str() {
+        "http" | "https" => ProxyKind::Http,
+        "socks5" | "socks5h" | "socks" => ProxyKind::Socks5,
+        _ => return Err("proxy: unsupported scheme (use http://, https:// or socks5://)".into()),
+    };
+    let rest = rest.trim_end_matches('/');
+    let (creds, hostport_raw) = match rest.rsplit_once('@') {
+        Some((c, h)) => (Some(c), h),
+        None => (None, rest),
+    };
+    // Ignore anything after a path (e.g. http://host:8080/path).
+    let hostport_raw = hostport_raw.split('/').next().unwrap_or("");
+    let Some((host, port)) = hostport_raw.rsplit_once(':') else {
+        return Err("proxy: expected host:port".into());
+    };
+    let hostport = join_host_port(host, port)?;
+    let (user, pass) = match creds {
+        Some(c) => match c.split_once(':') {
+            Some((u, p)) => Some((percent_decode(u), Some(percent_decode(p)))),
+            None => Some((percent_decode(c), None)),
+        }
+        .map(|(u, p)| (Some(u), p))
+        .unwrap_or((None, None)),
+        None => (None, None),
+    };
+    let proxy_url = match (kind, scheme.as_str()) {
+        (ProxyKind::Socks5, _) => format!("socks5h://{hostport}"),
+        (ProxyKind::Http, "https") => format!("https://{hostport}"),
+        _ => format!("http://{hostport}"),
+    };
+    Ok(ProxyConfig {
+        kind,
+        proxy_url,
+        user,
+        pass,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// HTTP
+// ---------------------------------------------------------------------------
 
 fn parse_url(url: &str) -> Result<(&str, &str, bool), String> {
     let (scheme, rest) = url.split_once("://").ok_or_else(|| "bad url".to_string())?;
@@ -28,36 +236,98 @@ fn parse_url(url: &str) -> Result<(&str, &str, bool), String> {
     Ok((host, path, scheme.eq_ignore_ascii_case("https")))
 }
 
-/// Plain HTTPS GET with short timeouts. Returns (status code, body) for any HTTP status;
-/// a network-level failure (offline, DNS, timeout) is an `Err`.
-fn http_get(url: &str, user_agent: &str) -> Result<(u32, Vec<u8>), String> {
+/// One HTTPS GET through the configured route. Returns (status code, body) for any HTTP status;
+/// a network-level failure (offline, DNS, timeout, bad proxy) is an `Err`.
+fn http_get(
+    url: &str,
+    user_agent: &str,
+    proxy: &ProxyConfig,
+    connect_ms: i32,
+    receive_ms: i32,
+) -> Result<(u32, Vec<u8>), String> {
+    match proxy.kind {
+        ProxyKind::Socks5 => curl_get(url, user_agent, proxy, connect_ms, receive_ms),
+        _ => winhttp_get(url, user_agent, proxy, connect_ms, receive_ms),
+    }
+}
+
+fn winhttp_get(
+    url: &str,
+    user_agent: &str,
+    proxy: &ProxyConfig,
+    connect_ms: i32,
+    receive_ms: i32,
+) -> Result<(u32, Vec<u8>), String> {
     let (host, path, tls) = parse_url(url)?;
     let agent = crate::util::wide(user_agent);
     let whost = crate::util::wide(host);
     let wpath = crate::util::wide(path);
+    let wproxy = crate::util::wide(&proxy.proxy_url);
+    let wuser = proxy.user.as_deref().map(crate::util::wide);
+    let wpass = if wuser.is_some() {
+        Some(crate::util::wide(proxy.pass.as_deref().unwrap_or("")))
+    } else {
+        None
+    };
     let headers: Vec<u16> = "Accept: application/json\r\n".encode_utf16().collect();
     unsafe {
-        let mut session = WinHttpOpen(
-            PCWSTR(agent.as_ptr()),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-            PCWSTR::null(),
-            PCWSTR::null(),
-            0,
-        );
-        if session.is_null() {
-            session = WinHttpOpen(
+        let mut session = if proxy.kind == ProxyKind::Http {
+            WinHttpOpen(
                 PCWSTR(agent.as_ptr()),
-                WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                WINHTTP_ACCESS_TYPE_NAMED_PROXY,
+                PCWSTR(wproxy.as_ptr()),
+                PCWSTR::null(),
+                0,
+            )
+        } else {
+            let mut s = WinHttpOpen(
+                PCWSTR(agent.as_ptr()),
+                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                 PCWSTR::null(),
                 PCWSTR::null(),
                 0,
             );
-        }
+            if s.is_null() {
+                s = WinHttpOpen(
+                    PCWSTR(agent.as_ptr()),
+                    WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    0,
+                );
+            }
+            s
+        };
         if session.is_null() {
-            return Err("WinHttpOpen failed".into());
+            return Err(if proxy.kind == ProxyKind::Http {
+                "proxy: WinHttpOpen failed".into()
+            } else {
+                "WinHttpOpen failed".into()
+            });
         }
         // resolve, connect, send, receive — all short: a failed translation must never hang dictation.
-        let _ = WinHttpSetTimeouts(session, 3000, 3000, 4000, 5000);
+        let _ = WinHttpSetTimeouts(
+            session,
+            connect_ms,
+            connect_ms,
+            connect_ms.min(SEND_TIMEOUT_MS),
+            receive_ms,
+        );
+        if proxy.kind == ProxyKind::Http {
+            if let (Some(u), Some(p)) = (wuser.as_ref(), wpass.as_ref()) {
+                if let Err(e) = WinHttpSetCredentials(
+                    session,
+                    WINHTTP_AUTH_TARGET_PROXY,
+                    WINHTTP_AUTH_SCHEME_BASIC.0,
+                    PCWSTR(u.as_ptr()),
+                    PCWSTR(p.as_ptr()),
+                    std::ptr::null_mut(),
+                ) {
+                    let _ = WinHttpCloseHandle(session);
+                    return Err(format!("proxy: WinHttpSetCredentials failed: {e}"));
+                }
+            }
+        }
         let port: u16 = if tls { INTERNET_DEFAULT_HTTPS_PORT } else { 80 };
         let connect = WinHttpConnect(session, PCWSTR(whost.as_ptr()), port, 0);
         if connect.is_null() {
@@ -131,8 +401,110 @@ fn http_get(url: &str, user_agent: &str) -> Result<(u32, Vec<u8>), String> {
             }
         }
         close_all(request, connect, session);
+        let _ = &mut session;
         Ok((status, body))
     }
+}
+
+/// `%SystemRoot%\System32\curl.exe` (built into Windows 10 1803+ / Windows 11); PATH as a fallback.
+fn curl_exe() -> PathBuf {
+    let root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("C:\\Windows"));
+    let p = root.join("System32").join("curl.exe");
+    if p.exists() {
+        p
+    } else {
+        PathBuf::from("curl.exe")
+    }
+}
+
+fn curl_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\r' | '\n' => {}
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// SOCKS5 route: spawn the built-in Windows curl.exe (`socks5h://`, remote DNS, Schannel TLS).
+/// The proxy URL and optional credentials are passed through curl's config on stdin so the
+/// password never appears on the command line.
+fn curl_get(
+    url: &str,
+    user_agent: &str,
+    proxy: &ProxyConfig,
+    connect_ms: i32,
+    receive_ms: i32,
+) -> Result<(u32, Vec<u8>), String> {
+    let mut cmd = Command::new(curl_exe());
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    cmd.arg("-q")
+        .arg("-s")
+        .arg("-S")
+        .arg("-K")
+        .arg("-")
+        .arg("-A")
+        .arg(user_agent)
+        .arg("-H")
+        .arg("Accept: application/json")
+        .arg("--connect-timeout")
+        .arg(format!("{:.2}", connect_ms.max(100) as f64 / 1000.0))
+        .arg("--max-time")
+        .arg(format!("{:.2}", receive_ms.max(100) as f64 / 1000.0))
+        .arg("-w")
+        .arg("\n%{http_code}")
+        .arg("--")
+        .arg(url);
+    let mut cfg = format!("proxy = \"{}\"\n", curl_quote(&proxy.proxy_url));
+    if let Some(u) = &proxy.user {
+        let creds = format!("{}:{}", u, proxy.pass.as_deref().unwrap_or(""));
+        cfg.push_str(&format!("proxy-user = \"{}\"\n", curl_quote(&creds)));
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("proxy: cannot start curl.exe for SOCKS5 ({e})"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(cfg.as_bytes());
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("proxy: curl.exe failed ({e})"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let msg = err.trim();
+        return Err(format!(
+            "proxy: {}",
+            if msg.is_empty() {
+                "curl request failed".to_string()
+            } else {
+                msg.to_string()
+            }
+        ));
+    }
+    let stdout = out.stdout;
+    if stdout.len() > MAX_BODY + 32 {
+        return Err("response too large".into());
+    }
+    let nl = stdout
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .ok_or_else(|| "curl: missing status".to_string())?;
+    let status: u32 = std::str::from_utf8(&stdout[nl + 1..])
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .ok_or_else(|| "curl: bad status".to_string())?;
+    let body = stdout[..nl].to_vec();
+    Ok((status, body))
 }
 
 fn url_encode(s: &str) -> String {
@@ -155,15 +527,32 @@ fn url_encode(s: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Minimal JSON reader (only strings and arrays are kept; numbers/booleans/objects are skipped)
+// Minimal JSON reader (strings, numbers, arrays and objects; booleans are skipped)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, PartialEq)]
 enum Json {
     Str(String),
+    Num(f64),
     Arr(Vec<Json>),
+    Obj(Vec<(String, Json)>),
     Null,
     Other,
+}
+
+impl Json {
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            Json::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+    fn get(&self, key: &str) -> Option<&Json> {
+        match self {
+            Json::Obj(items) => items.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
 }
 
 struct Parser<'a> {
@@ -209,28 +598,37 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn skip_object(&mut self) -> Option<()> {
+    fn parse_number(&mut self) -> Option<Json> {
+        let start = self.i;
+        self.skip_number();
+        let s = std::str::from_utf8(&self.s[start..self.i]).ok()?;
+        Some(Json::Num(s.parse().unwrap_or(0.0)))
+    }
+
+    fn parse_object(&mut self) -> Option<Json> {
         self.i += 1; // '{'
+        let mut items = Vec::new();
         self.skip_ws();
         if self.peek() == Some(b'}') {
             self.i += 1;
-            return Some(());
+            return Some(Json::Obj(items));
         }
         loop {
             self.skip_ws();
-            self.parse_string()?;
+            let key = self.parse_string()?;
             self.skip_ws();
             if self.peek()? != b':' {
                 return None;
             }
             self.i += 1;
-            self.parse_value()?;
+            let val = self.parse_value()?;
+            items.push((key, val));
             self.skip_ws();
             match self.peek()? {
                 b',' => self.i += 1,
                 b'}' => {
                     self.i += 1;
-                    return Some(());
+                    return Some(Json::Obj(items));
                 }
                 _ => return None,
             }
@@ -264,10 +662,7 @@ impl<'a> Parser<'a> {
         match self.peek()? {
             b'"' => self.parse_string().map(Json::Str),
             b'[' => self.parse_array(),
-            b'{' => {
-                self.skip_object()?;
-                Some(Json::Other)
-            }
+            b'{' => self.parse_object(),
             b'n' => {
                 self.literal(b"null")?;
                 Some(Json::Null)
@@ -280,10 +675,7 @@ impl<'a> Parser<'a> {
                 self.literal(b"false")?;
                 Some(Json::Other)
             }
-            b'-' | b'0'..=b'9' => {
-                self.skip_number();
-                Some(Json::Other)
-            }
+            b'-' | b'0'..=b'9' => self.parse_number(),
             _ => None,
         }
     }
@@ -388,17 +780,21 @@ fn extract_primary(json: &Json) -> Option<String> {
     Some(out)
 }
 
-/// Fallback shape `[["translated","detected"], ...]` → first string of each pair.
+/// Google dict fallback: `[["translated","detected"], ...]` pairs or a flat `["translated", ...]`.
 fn extract_fallback(json: &Json) -> Option<String> {
     let Json::Arr(outer) = json else {
         return None;
     };
     let mut out = String::new();
-    for pair in outer {
-        if let Json::Arr(parts) = pair {
-            if let Some(Json::Str(s)) = parts.first() {
-                out.push_str(s);
+    for item in outer {
+        match item {
+            Json::Arr(parts) => {
+                if let Some(Json::Str(s)) = parts.first() {
+                    out.push_str(s);
+                }
             }
+            Json::Str(s) => out.push_str(s),
+            _ => {}
         }
     }
     if out.is_empty() {
@@ -407,13 +803,57 @@ fn extract_fallback(json: &Json) -> Option<String> {
     Some(out)
 }
 
-fn parse_reply(body: &[u8], primary: bool) -> Result<String, String> {
+fn status_is_ok(v: &Json) -> bool {
+    match v {
+        Json::Num(n) => (*n - 200.0).abs() < 0.5,
+        Json::Str(s) => s.trim() == "200",
+        _ => false,
+    }
+}
+
+/// MyMemory: `{"responseData":{"translatedText":"…"},"responseStatus":200, …}`.
+/// Quota / language-pair warnings come back as normal text or a non-200 status; reject both.
+fn extract_mymemory(json: &Json) -> Option<String> {
+    if let Some(st) = json.get("responseStatus") {
+        if !status_is_ok(st) {
+            return None;
+        }
+    }
+    let t = json.get("responseData")?.get("translatedText")?.as_str()?;
+    let up = t.to_ascii_uppercase();
+    if up.contains("MYMEMORY WARNING")
+        || up.contains("PLEASE SELECT TWO DISTINCT")
+        || up.contains("QUERY LENGTH LIMIT")
+    {
+        return None;
+    }
+    Some(t.to_string())
+}
+
+/// Lingva: `{"translation":"…"}` (or `{"error":"…"}`).
+fn extract_lingva(json: &Json) -> Option<String> {
+    if json.get("error").is_some() {
+        return None;
+    }
+    json.get("translation")?.as_str().map(|s| s.to_string())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReplyKind {
+    Primary,
+    Fallback,
+    MyMemory,
+    Lingva,
+}
+
+fn parse_reply_typed(body: &[u8], kind: ReplyKind) -> Result<String, String> {
     let text = std::str::from_utf8(body).map_err(|_| "invalid utf-8".to_string())?;
     let json = parse_json(text).ok_or_else(|| "invalid JSON".to_string())?;
-    let out = if primary {
-        extract_primary(&json)
-    } else {
-        extract_fallback(&json)
+    let out = match kind {
+        ReplyKind::Primary => extract_primary(&json),
+        ReplyKind::Fallback => extract_fallback(&json),
+        ReplyKind::MyMemory => extract_mymemory(&json),
+        ReplyKind::Lingva => extract_lingva(&json),
     }
     .ok_or_else(|| "unexpected translation response".to_string())?;
     let out = out.trim().to_string();
@@ -424,34 +864,275 @@ fn parse_reply(body: &[u8], primary: bool) -> Result<String, String> {
     }
 }
 
-/// Translate `text` into `target` (`"tr"`, `"en"`, `"fa"`). Blocking; call from the worker thread.
-pub fn translate(text: &str, target: &str) -> Result<String, String> {
+// ---------------------------------------------------------------------------
+// Provider chain
+// ---------------------------------------------------------------------------
+
+/// A successful translation plus the provider that produced it (shown subtly in the status line).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Translation {
+    pub text: String,
+    pub provider: &'static str,
+}
+
+fn norm_lang(code: &str) -> Option<&'static str> {
+    match code.trim().to_ascii_lowercase().as_str() {
+        "fa" | "persian" | "farsi" => Some("fa"),
+        "en" | "english" => Some("en"),
+        "tr" | "turkish" => Some("tr"),
+        _ => None,
+    }
+}
+
+fn attempt(
+    url: &str,
+    ua: &str,
+    proxy: &ProxyConfig,
+    deadline: Instant,
+) -> Result<(u32, Vec<u8>), String> {
+    let now = Instant::now();
+    if now >= deadline {
+        return Err("timeout".into());
+    }
+    let left = (deadline - now).as_millis().clamp(100, i32::MAX as u128) as i32;
+    let conn = CONNECT_TIMEOUT_MS.min(left).max(100);
+    let recv = RECEIVE_TIMEOUT_MS.min(left).max(100);
+    let (status, body) = http_get(url, ua, proxy, conn, recv)?;
+    if status == 407 && proxy.kind != ProxyKind::Direct {
+        return Err("proxy: HTTP 407 proxy authentication required".into());
+    }
+    Ok((status, body))
+}
+
+/// Translate `text` into `target_lang` (`"tr"`, `"en"`, `"fa"`), passing the detected source
+/// language `src_lang` (`"fa"`, `"en"`, `"tr"`, or empty if unknown) so non-Google providers
+/// translate accurately. `proxy` is the raw setting text (blank = direct connection).
+/// Blocking; call from the worker thread.
+pub fn translate(
+    text: &str,
+    src_lang: &str,
+    target_lang: &str,
+    proxy: &str,
+) -> Result<Translation, String> {
     let text = text.trim();
     if text.is_empty() {
         return Err("empty text".to_string());
     }
+    let target = target_lang.trim().to_ascii_lowercase();
+    if target.is_empty() {
+        return Err("missing target language".to_string());
+    }
+    let src = norm_lang(src_lang);
+    let proxy = parse_proxy(proxy)?;
     let q = url_encode(text);
     let ua = format!("Nava/{}", env!("CARGO_PKG_VERSION"));
+    let deadline = Instant::now() + TOTAL_BUDGET;
+    let mut errors: Vec<String> = Vec::new();
 
-    let primary = format!(
+    // 1) Google gtx (sl=auto: the endpoint returns translated chunks plus the detected language).
+    let url = format!(
         "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl={target}&dt=t&q={q}"
     );
-    match http_get(&primary, &ua) {
-        Ok((200, body)) => {
-            if let Ok(t) = parse_reply(&body, true) {
-                return Ok(t);
+    match attempt(&url, &ua, &proxy, deadline) {
+        Ok((200, body)) => match parse_reply_typed(&body, ReplyKind::Primary) {
+            Ok(t) => {
+                return Ok(Translation {
+                    text: t,
+                    provider: "Google",
+                })
             }
-        }
-        Ok((_code, _)) => { /* HTTP error (e.g. 429): try the fallback endpoint below */ }
-        Err(e) => return Err(e), // offline / timeout / DNS → fail fast, no second wait
+            Err(_) => errors.push("Google: unexpected response".into()),
+        },
+        Ok((code, _)) => errors.push(format!("Google: HTTP {code}")),
+        Err(e) if e.starts_with("proxy:") => return Err(e),
+        Err(e) => errors.push(format!("Google: {e}")),
     }
 
-    let fallback = format!(
+    // 2) Google dict fallback (sl=auto keeps the ["translated","detected"] pair shape).
+    let url = format!(
         "https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=auto&tl={target}&q={q}"
     );
-    match http_get(&fallback, &ua) {
-        Ok((200, body)) => parse_reply(&body, false),
-        Ok((code, _)) => Err(format!("HTTP {code}")),
-        Err(e) => Err(e),
+    match attempt(&url, &ua, &proxy, deadline) {
+        Ok((200, body)) => match parse_reply_typed(&body, ReplyKind::Fallback) {
+            Ok(t) => {
+                return Ok(Translation {
+                    text: t,
+                    provider: "Google dict",
+                })
+            }
+            Err(_) => errors.push("Google dict: unexpected response".into()),
+        },
+        Ok((code, _)) => errors.push(format!("Google dict: HTTP {code}")),
+        Err(e) if e.starts_with("proxy:") => return Err(e),
+        Err(e) => errors.push(format!("Google dict: {e}")),
     }
+
+    // 3) MyMemory — needs the actual source language (or autodetect when unknown).
+    if src.map_or(true, |s| s != target) {
+        let mm_src = src.unwrap_or("autodetect");
+        let url = format!(
+            "https://api.mymemory.translated.net/get?q={q}&langpair={}",
+            url_encode(&format!("{mm_src}|{target}"))
+        );
+        match attempt(&url, &ua, &proxy, deadline) {
+            Ok((200, body)) => match parse_reply_typed(&body, ReplyKind::MyMemory) {
+                Ok(t) => {
+                    return Ok(Translation {
+                        text: t,
+                        provider: "MyMemory",
+                    })
+                }
+                Err(_) => errors.push("MyMemory: unexpected response".into()),
+            },
+            Ok((code, _)) => errors.push(format!("MyMemory: HTTP {code}")),
+            Err(e) if e.starts_with("proxy:") => return Err(e),
+            Err(e) => errors.push(format!("MyMemory: {e}")),
+        }
+    }
+
+    // 4) Lingva public instances (need the actual source language; "auto" when unknown).
+    let lv_src = src.unwrap_or("auto");
+    if lv_src != target {
+        for (host, label) in [
+            ("lingva.ml", "Lingva"),
+            ("lingva.garudalinux.org", "Lingva (mirror)"),
+            ("translate.plausibility.cloud", "Lingva (mirror)"),
+        ] {
+            let url = format!("https://{host}/api/v1/{lv_src}/{target}/{q}");
+            match attempt(&url, &ua, &proxy, deadline) {
+                Ok((200, body)) => match parse_reply_typed(&body, ReplyKind::Lingva) {
+                    Ok(t) => {
+                        return Ok(Translation {
+                            text: t,
+                            provider: label,
+                        })
+                    }
+                    Err(_) => errors.push(format!("{label}: unexpected response")),
+                },
+                Ok((code, _)) => errors.push(format!("{label}: HTTP {code}")),
+                Err(e) if e.starts_with("proxy:") => return Err(e),
+                Err(e) => errors.push(format!("{label}: {e}")),
+            }
+        }
+    }
+
+    if errors.is_empty() {
+        Err("no translation provider available".to_string())
+    } else {
+        Err(errors.join(" | "))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Offline self-checks (run by `--selftest` in CI; no network needed)
+// ---------------------------------------------------------------------------
+
+/// Verifies proxy-string parsing and every provider's response parsing without touching the
+/// network, so CI catches parser regressions in the Windows binary.
+pub fn parser_selftest() -> Result<String, String> {
+    fn check(cond: bool, what: &str) -> Result<(), String> {
+        if cond {
+            Ok(())
+        } else {
+            Err(format!("translate selftest failed: {what}"))
+        }
+    }
+    let mut count = 0usize;
+    let mut ok = |cond: bool, what: &str| -> Result<(), String> {
+        count += 1;
+        check(cond, what)
+    };
+
+    // --- Proxy parsing ---
+    let p = parse_proxy("").map_err(|e| format!("translate selftest: {e}"))?;
+    ok(p.kind == ProxyKind::Direct && p.proxy_url.is_empty(), "blank proxy = direct")?;
+
+    let p = parse_proxy("127.0.0.1:1080").map_err(|e| format!("translate selftest: {e}"))?;
+    ok(
+        p.kind == ProxyKind::Http && p.proxy_url == "http://127.0.0.1:1080" && p.user.is_none(),
+        "host:port = http proxy",
+    )?;
+
+    let p = parse_proxy("http://user:p%40ss@proxy.local:8080/")
+        .map_err(|e| format!("translate selftest: {e}"))?;
+    ok(
+        p.kind == ProxyKind::Http
+            && p.proxy_url == "http://proxy.local:8080"
+            && p.user.as_deref() == Some("user")
+            && p.pass.as_deref() == Some("p@ss"),
+        "http proxy with credentials",
+    )?;
+
+    let p = parse_proxy("https://proxy.example:8443").map_err(|e| format!("translate selftest: {e}"))?;
+    ok(
+        p.kind == ProxyKind::Http && p.proxy_url == "https://proxy.example:8443",
+        "https proxy",
+    )?;
+
+    let p = parse_proxy("socks5://u:p@127.0.0.1:1080").map_err(|e| format!("translate selftest: {e}"))?;
+    ok(
+        p.kind == ProxyKind::Socks5
+            && p.proxy_url == "socks5h://127.0.0.1:1080"
+            && p.user.as_deref() == Some("u")
+            && p.pass.as_deref() == Some("p"),
+        "socks5 proxy",
+    )?;
+
+    let p = parse_proxy("tg://socks?server=127.0.0.1&port=9050&user=me&pass=secret")
+        .map_err(|e| format!("translate selftest: {e}"))?;
+    ok(
+        p.kind == ProxyKind::Socks5
+            && p.proxy_url == "socks5h://127.0.0.1:9050"
+            && p.user.as_deref() == Some("me")
+            && p.pass.as_deref() == Some("secret"),
+        "tg://socks link",
+    )?;
+
+    let p = parse_proxy("tg://socks?server=1.2.3.4&port=9050").map_err(|e| format!("translate selftest: {e}"))?;
+    ok(
+        p.kind == ProxyKind::Socks5 && p.proxy_url == "socks5h://1.2.3.4:9050" && p.user.is_none(),
+        "tg://socks link without credentials",
+    )?;
+
+    ok(parse_proxy("socks5://noport").is_err(), "missing port rejected")?;
+    ok(parse_proxy("ftp://1.2.3.4:21").is_err(), "unknown scheme rejected")?;
+
+    // --- Response parsing ---
+    let mm = r#"{"responseData":{"translatedText":"Merhaba d\u00fcnya","match":0.85},"responseStatus":200,"matches":[]}"#;
+    ok(
+        parse_reply_typed(mm.as_bytes(), ReplyKind::MyMemory).ok().as_deref() == Some("Merhaba dünya"),
+        "mymemory reply",
+    )?;
+    let mm_warn = r#"{"responseData":{"translatedText":"MYMEMORY WARNING: YOU USED ALL AVAILABLE FREE TRANSLATIONS FOR TODAY."},"responseStatus":429}"#;
+    ok(
+        parse_reply_typed(mm_warn.as_bytes(), ReplyKind::MyMemory).is_err(),
+        "mymemory quota warning rejected",
+    )?;
+    let lv = r#"{"translation":"سلام دنیا"}"#;
+    ok(
+        parse_reply_typed(lv.as_bytes(), ReplyKind::Lingva).ok().as_deref() == Some("سلام دنیا"),
+        "lingva reply",
+    )?;
+    let lv_err = r#"{"error":"An error occurred while retrieving the translation"}"#;
+    ok(
+        parse_reply_typed(lv_err.as_bytes(), ReplyKind::Lingva).is_err(),
+        "lingva error rejected",
+    )?;
+    let g1 = r#"[[["سلام","hello",null,null,10],[" دنیا"," world",null,null,10]],null,"en"]"#;
+    ok(
+        parse_reply_typed(g1.as_bytes(), ReplyKind::Primary).ok().as_deref() == Some("سلام دنیا"),
+        "google primary reply",
+    )?;
+    let g2 = r#"[["Merhaba","en"]]"#;
+    ok(
+        parse_reply_typed(g2.as_bytes(), ReplyKind::Fallback).ok().as_deref() == Some("Merhaba"),
+        "google dict pair reply",
+    )?;
+    let g3 = r#"["Merhaba"]"#;
+    ok(
+        parse_reply_typed(g3.as_bytes(), ReplyKind::Fallback).ok().as_deref() == Some("Merhaba"),
+        "google dict flat reply",
+    )?;
+
+    Ok(format!("translate_parser_ok checks={count}"))
 }

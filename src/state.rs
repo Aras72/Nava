@@ -216,6 +216,8 @@ pub struct AppState {
     pub auto_paste: bool,
     /// Selected microphone device name; empty = system default.
     pub mic: String,
+    /// Optional translation proxy (raw setting text). Empty = direct connection.
+    pub proxy: String,
     /// Mirrors the HKCU Run registry value (the registry itself is the source of truth).
     pub start_with_windows: bool,
     pub update: UpdateState,
@@ -241,6 +243,7 @@ impl AppState {
             translate_to: TranslateTo::Tr,
             auto_paste: true,
             mic: String::new(),
+            proxy: String::new(),
             start_with_windows: false,
             update: UpdateState::Idle,
             last_text: String::new(),
@@ -303,6 +306,7 @@ pub fn load_settings(st: &mut AppState) {
             }
             "autopaste" => st.auto_paste = v.trim() != "0",
             "mic" => st.mic = v.trim().to_string(),
+            "proxy" => st.proxy = v.trim().to_string(),
             _ => {}
         }
     }
@@ -312,14 +316,16 @@ pub fn save_settings(st: &AppState) {
     let dir = data_dir();
     let _ = fs::create_dir_all(&dir);
     let mic: String = st.mic.replace(['\r', '\n'], " ").trim().to_string();
+    let proxy: String = st.proxy.replace(['\r', '\n'], " ").trim().to_string();
     let body = format!(
-        "lang={}\nhotkey={}\ntranslate_hotkey={}\ntranslate_to={}\nautopaste={}\nmic={}\n",
+        "lang={}\nhotkey={}\ntranslate_hotkey={}\ntranslate_to={}\nautopaste={}\nmic={}\nproxy={}\n",
         st.lang.as_str(),
         st.hotkey.as_str(),
         st.translate_hotkey.as_str(),
         st.translate_to.code(),
         if st.auto_paste { 1 } else { 0 },
-        mic
+        mic,
+        proxy
     );
     let _ = fs::write(settings_path(), body);
 }

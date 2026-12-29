@@ -12,6 +12,7 @@
 
 - **کاملاً آفلاین** — تشخیص گفتار روی همان دستگاه انجام می‌شود: فارسی، انگلیسی، ترکی و حالت‌های خودکار `Auto (EN/FA)` و `Auto (EN/FA/TR)` (تشخیص خودکار زبان با `tinylid`).
 - **ترجمهٔ مستقیم گفتار (Speak-to-Translate)** — با نگه‌داشتن کلید جدا (`Left Ctrl + Left Alt` به‌صورت پیش‌فرض؛ یا `Left Ctrl + Left Shift`، `F9`، `Off`) حرف بزن و رها کن تا متن به زبان مقصد (`Turkish` / `English` / `Persian`) ترجمه شود و مستقیم پیست شود. دیکتهٔ معمولی همچنان ۱۰۰٪ آفلاین و بی‌تغییر است؛ ترجمه فقط متن را (نه صدا را) و فقط وقتی این کلید را نگه داری به سرویس ترجمه می‌فرستد. اگر اینترنت نباشد، متن اصلی روی کلیپ‌بورد می‌ماند و چیزی اشتباه پیست نمی‌شود.
+- **زنجیرهٔ چندسرویسی ترجمه (v1.4.1)** — اگر Google در دسترس نبود، نوا خودکار سراغ سرویس‌های جایگزین می‌رود: `translate.googleapis.com` → `clients5.google.com` → **MyMemory** → **Lingva** (عمومی). پروکسی اختیاری `HTTP` / `HTTPS` / `SOCKS5` هم در خود پنجره هست؛ جزئیات پایین‌تر.
 - **تک‌فایل و قابل حمل** — فقط `Nava.exe`؛ نه نصب‌کننده، نه پایتون، نه runtime جدا.
 - **نگه دار، حرف بزن، رها کن** — کلید پیش‌فرض `Alt` چپ است و قابل تغییر به `Alt` راست، `Ctrl+Space` یا `F8`. ترکیب‌های ویندوز مثل `Alt+Tab` و `Alt+F4` دست‌نخورده می‌مانند.
 - **پیست خودکار** — متن در همان کادری که مکان‌نماست پیست می‌شود؛ `Ctrl+Shift+V` همیشه آخرین متن را دوباره پیست می‌کند. برای Remote Desktop حدود ۱۰۰ میلی‌ثانیه صبر می‌شود تا Clipboard Redirection همگام شود.
@@ -48,13 +49,32 @@ https://github.com/Aras72/Nava/releases/latest
 
 ## استفادهٔ روزمره
 
-- **پنجرهٔ کنترل:** انتخاب زبان (`Persian` / `English` / `Turkish` / `Auto (EN/FA)` / `Auto (EN/FA/TR)`)، انتخاب کلید میانبر، انتخاب میکروفون، کلید ترجمه (`Translate`) و زبان مقصد (`Translate To`)، سوییچ‌های `Auto-paste` و `Start with Windows`، نمایش آخرین متن، دکمه‌های `Paste again` و `Copy last text`، و شمارش وضعیت.
+- **پنجرهٔ کنترل:** انتخاب زبان (`Persian` / `English` / `Turkish` / `Auto (EN/FA)` / `Auto (EN/FA/TR)`)، انتخاب کلید میانبر، انتخاب میکروفون، کلید ترجمه (`Translate`) و زبان مقصد (`Translate To`)، فیلد اختیاری `PROXY (OPTIONAL)`، سوییچ‌های `Auto-paste` و `Start with Windows`، نمایش آخرین متن، دکمه‌های `Paste again` و `Copy last text`، و شمارش وضعیت.
 - **ترجمهٔ مستقیم گفتار:** کلید `Translate` (پیش‌فرض `Left Ctrl + Left Alt`) را نگه دار، حرف بزن، رها کن. در حین ضبط پیل شناور `Listening (→ TR)…` و بعد `Translating…` را نشان می‌دهد و متن ترجمه‌شده مستقیم پیست می‌شود. ترتیب نگه‌داشتن `Ctrl` و `Alt` مهم نیست (اول `Ctrl` بعد `Alt` یا برعکس). اگر کلید `Alt` چپ را به‌تنهایی نگه داری، مثل قبل دیکتهٔ آفلاین انجام می‌شود. در صورت تداخل با صفحه‌کلیدهایی که `AltGr` دارند، کلید ترجمه را به `Left Ctrl + Left Shift` یا `F9` یا `Off` تغییر بده.
 - **سینی سیستم:** بستن پنجره یعنی نوا در سینی سیستم می‌ماند. خروج کامل از منوی کلیک راست آیکون سینی است. فقط یک نسخه از نوا هم‌زمان اجرا می‌شود.
 - **تاریخچه (`History`):** دکمهٔ `History` در بالای پنجره، فهرست رونویسی‌های ۵ روز اخیر را با زمان محلی، برچسب زبان، پیش‌نمایش متن و دکمهٔ `Copy` نشان می‌دهد. `Clear history` همهٔ موارد را فوراً پاک می‌کند.
-- **تنظیمات:** در `%APPDATA%\Nava\settings.ini` نگه داشته می‌شود (زبان، کلید میانبر، کلید ترجمه، زبان مقصد ترجمه، پیست خودکار، میکروفون).
+- **تنظیمات:** در `%APPDATA%\Nava\settings.ini` نگه داشته می‌شود (زبان، کلید میانبر، کلید ترجمه، زبان مقصد ترجمه، پیست خودکار، میکروفون، پروکسی اختیاری `proxy=`).
 - **تاریخچه:** در `%APPDATA%\Nava\history.jsonl` نگه داشته می‌شود (حداکثر ۵۰۰ مورد، فقط ۵ روز اخیر).
 - اگر بعداً مدل‌ها را پاک کنی، نوا در اجرای بعدی دوباره دانلودشان می‌کند.
+
+## ترجمهٔ آنلاین: زنجیرهٔ جایگزین و پروکسی (v1.4.1)
+
+- **ترتیب سرویس‌ها:** نوا یکی‌یکی امتحان می‌کند تا یکی جواب بدهد:
+  ۱. Google (`translate.googleapis.com/translate_a/single?client=gtx…`)
+  ۲. Google dict (`clients5.google.com/translate_a/t?client=dict-chrome-ex…`)
+  ۳. **MyMemory** (`api.mymemory.translated.net`، بدون کلید API)
+  ۴. **Lingva** (نمونه‌های عمومی مثل `lingva.ml`، بدون کلید API)
+- **زبان مبدأ:** زبان تشخیص‌داده‌شدهٔ گفتار (`fa` / `en` / `tr`) به سرویس‌های غیر از Google پاس داده می‌شود تا ترجمه دقیق‌تر باشد (اگر زبان مبدأ معلوم نباشد، `autodetect` / `auto`).
+- **تایم‌اوت کوتاه:** هر سرویس حدود ۳٫۵ ثانیه برای اتصال و ۴٫۵ ثانیه برای دریافت وقت دارد و کل زنجیره حداکثر ~۱۴ ثانیه طول می‌کشد؛ اگر همه شکست بخورند، متن اصلی روی کلیپ‌بورد می‌ماند و پیام `Translation offline — original copied` نمایش داده می‌شود.
+- **کدام سرویس جواب داد:** در نوار وضعیت کنار برچسب زبان می‌آید، مثل `Translated ✓ — fa → tr · via MyMemory`؛ پیل شناور سادهٔ `Translated ✓` می‌ماند.
+- **پروکسی اختیاری (`PROXY (OPTIONAL)`):** خالی یعنی اتصال مستقیم (تنظیمات پروکسی سیستم مثل قبل). مقدار در `settings.ini` با کلید `proxy=` ذخیره می‌شود. راهنمای داخل پنجره دقیقاً این است:
+
+  `Supports HTTP / HTTPS / SOCKS5 (e.g. 127.0.0.1:10809). MTProto not supported.`
+
+  - `host:port` یا `http://[user:pass@]host:port` یا `https://[user:pass@]host:port` → **HTTP / HTTPS** از طریق WinHTTP (`WINHTTP_ACCESS_TYPE_NAMED_PROXY`، احراز هویت Basic با `WinHttpSetCredentials`).
+  - `socks5://[user:pass@]host:port` (و `socks5h://…`) و لینک‌های `tg://socks?server=…&port=…&user=…&pass=…` (و `tg://http?…`) → **SOCKS5** از طریق `curl.exe` داخلی ویندوز (`%SystemRoot%\System32\curl.exe`، در ویندوز ۱۰ نسخهٔ ۱۸۰۳ به بعد و ویندوز ۱۱ موجود است) با `socks5h://` (DNS از سمت پروکسی) و TLS ویندوز. اگر `curl.exe` نبود، خطای پروکسی در نوار وضعیت نشان داده می‌شود.
+  - **Telegram MTProto پشتیبانی نمی‌شود.** لینک `tg://proxy?server=…&port=…&secret=…` (MTProto) کار نمی‌کند؛ فقط `tg://socks` (SOCKS5) و `tg://http` (HTTP) قابل استفاده‌اند.
+  - اگر پروکسی تنظیم شده باشد ولی کار نکند (آدرس غلط، خطای احراز هویت، قطع بودن)، متن اصلی کپی می‌شود و پیام `Translation failed — check the proxy setting — original copied` نمایش داده می‌شود.
 
 ## میکروفون و هدست‌های Bluetooth
 
@@ -81,7 +101,7 @@ https://github.com/Aras72/Nava/releases/latest
 - **تنها ارتباط‌های شبکه‌ای:**
   ۱. بار اول، دانلود مدل‌های اصلی از مخزن رسمی HuggingFace در `https://huggingface.co/TelegramMessenger/TinyASR` (و مدل اختیاری `tr-az.tzf` وقتی ترکی انتخاب شود).
   ۲. وقتی دکمه/لینک `Check for updates` را بزنی، یک درخواست HTTPS خواندنی به GitHub Releases API (`api.github.com`) برای مقایسهٔ شمارهٔ نسخه.
-  ۳. فقط وقتی کلید ترجمه را نگه داری: متن رونویسی‌شده (فقط متن، هرگز صدا) به سرویس ترجمهٔ Google (`translate.googleapis.com` و در صورت خطا `clients5.google.com`) ارسال می‌شود تا ترجمه شود. دیکتهٔ معمولی هیچ تماس شبکه‌ای ندارد.
+  ۳. فقط وقتی کلید ترجمه را نگه داری: متن رونویسی‌شده (فقط متن، هرگز صدا) به زنجیرهٔ سرویس‌های ترجمهٔ عمومی ارسال می‌شود تا ترجمه شود: اول `translate.googleapis.com`، بعد `clients5.google.com`، بعد `api.mymemory.translated.net` و در آخر نمونه‌های عمومی Lingva مثل `lingva.ml` (همه HTTPS و بدون کلید API). اگر پروکسی اختیاری تنظیم کرده باشی، همین درخواست‌ها از آن مسیر می‌روند. دیکتهٔ معمولی هیچ تماس شبکه‌ای ندارد.
 - فایل‌های مدل فقط از آدرس‌های رسمی مخزن `TelegramMessenger/TinyASR` دریافت می‌شوند؛ هیچ باینری از پیش ساخته‌شدهٔ دیگری اجرا نمی‌شود.
 - تنها داده‌ای که روی دیسک می‌ماند، تنظیمات و تاریخچهٔ ۵ روزه در `%APPDATA%\Nava\` است. `Clear history` تاریخچه را فوراً پاک می‌کند و موارد قدیمی‌تر از ۵ روز خودکار حذف می‌شوند.
 - **بدون دسترسی Administrator:** نوا هیچ سرویس یا درایوری نصب نمی‌کند. تنها تغییر اختیاری در ویندوز، مقدار `Nava` در `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` است که با سوییچ `Start with Windows` نوشته یا حذف می‌شود.
@@ -112,4 +132,4 @@ target\release\Nava.exe
 
 ## English overview
 
-Nava is a portable Windows dictation app: hold a key, speak, release, and the text is pasted wherever your cursor is. Speech recognition runs entirely on-device with tinyasr (Apache-2.0) in English, Persian and Turkish (plus automatic language detection) — dictation is fully offline and no audio leaves the machine. A separate hold-to-translate hotkey (default Left Ctrl + Left Alt) sends only the transcript text to Google's public translate endpoint and pastes the translation into Turkish, English or Persian; if translation is unavailable the original text stays on the clipboard. The other network calls are the first-run model download from the official HuggingFace repository (`TelegramMessenger/TinyASR`, including the optional Turkish model when selected) and an on-demand GitHub Releases version check. Settings and the 5-day transcript history live in `%APPDATA%\Nava`. No admin rights are required; optional autostart is a per-user `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` value toggled from the UI. MIT licensed.
+Nava is a portable Windows dictation app: hold a key, speak, release, and the text is pasted wherever your cursor is. Speech recognition runs entirely on-device with tinyasr (Apache-2.0) in English, Persian and Turkish (plus automatic language detection) — dictation is fully offline and no audio leaves the machine. A separate hold-to-translate hotkey (default Left Ctrl + Left Alt) sends only the transcript text to a fallback chain of public translation endpoints (Google gtx → Google dict → MyMemory → Lingva) and pastes the translation into Turkish, English or Persian; if all providers fail the original text stays on the clipboard. An optional `PROXY (OPTIONAL)` setting (saved as `proxy=` in settings.ini) routes translation traffic through HTTP / HTTPS proxies (WinHTTP, optional Basic auth) or SOCKS5 proxies (`socks5://…` and `tg://socks?…` links via the built-in Windows `curl.exe`); the UI hint reads exactly: `Supports HTTP / HTTPS / SOCKS5 (e.g. 127.0.0.1:10809). MTProto not supported.` — Telegram MTProto is not supported. The other network calls are the first-run model download from the official HuggingFace repository (`TelegramMessenger/TinyASR`, including the optional Turkish model when selected) and an on-demand GitHub Releases version check. Settings and the 5-day transcript history live in `%APPDATA%\Nava`. No admin rights are required; optional autostart is a per-user `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` value toggled from the UI. MIT licensed.

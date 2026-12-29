@@ -26,7 +26,7 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetCapture, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    GetCapture, GetFocus, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
@@ -73,6 +73,10 @@ const C_OV_RIM: [u8; 3] = [43, 50, 64]; // #2B3240
 const ID_TRAY_SHOW: usize = 2001;
 const ID_TRAY_PASTE: usize = 2002;
 const ID_TRAY_QUIT: usize = 2003;
+const ID_PROXY_EDIT: usize = 3001;
+const PROXY_PLACEHOLDER: &str = "HTTP/SOCKS5 or blank";
+const PROXY_HINT: &str =
+    "Supports HTTP / HTTPS / SOCKS5 (e.g. 127.0.0.1:10809). MTProto not supported.";
 const WM_TRAY: u32 = WM_APP + 1;
 const TIMER_UI: usize = 1;
 const TIMER_OVERLAY: usize = 2;
@@ -109,6 +113,8 @@ static BR_BG: AtomicIsize = AtomicIsize::new(0);
 static BR_CARD: AtomicIsize = AtomicIsize::new(0);
 static BR_EDIT: AtomicIsize = AtomicIsize::new(0);
 static H_EDIT: AtomicIsize = AtomicIsize::new(0);
+static H_PROXY_EDIT: AtomicIsize = AtomicIsize::new(0);
+static PROXY_OLD_PROC: AtomicIsize = AtomicIsize::new(0);
 static H_STATUS: AtomicIsize = AtomicIsize::new(0);
 static H_SUBTITLE: AtomicIsize = AtomicIsize::new(0);
 static H_COMBO_LANG: AtomicIsize = AtomicIsize::new(0);
@@ -130,7 +136,7 @@ impl Layout {
         Self {
             s,
             w: (480.0 * s).round() as i32,
-            h: (822.0 * s).round() as i32,
+            h: (849.0 * s).round() as i32,
         }
     }
     fn f(&self, x: f32) -> f32 {
@@ -728,6 +734,7 @@ unsafe fn present_layered(hwnd: HWND, buf: &BackBuf, x: i32, y: i32) {
 struct Fonts {
     title: HFONT,
     small: HFONT,
+    hint: HFONT,
     h3: HFONT,
     h3_semi: HFONT,
     status: HFONT,
@@ -769,6 +776,7 @@ unsafe fn make_fonts(s: f32) -> Fonts {
     Fonts {
         title: make_font(27.0, FW_SEMIBOLD.0 as i32, s, seg),
         small: make_font(11.5, FW_NORMAL.0 as i32, s, seg),
+        hint: make_font(10.5, FW_NORMAL.0 as i32, s, seg),
         h3: make_font(13.0, FW_NORMAL.0 as i32, s, seg),
         h3_semi: make_font(12.5, FW_SEMIBOLD.0 as i32, s, seg),
         status: make_font(14.5, FW_NORMAL.0 as i32, s, seg),
@@ -787,7 +795,7 @@ unsafe fn make_fonts(s: f32) -> Fonts {
 
 unsafe fn delete_fonts(f: &Fonts) {
     for h in [
-        f.title, f.small, f.h3, f.h3_semi, f.status, f.btn, f.btn_small, f.pill, f.overlay,
+        f.title, f.small, f.hint, f.h3, f.h3_semi, f.status, f.btn, f.btn_small, f.pill, f.overlay,
         f.edit_fa, f.edit_en, f.prev_fa, f.prev_en, f.popup, f.popup_sel,
     ] {
         let _ = DeleteObject(h);
@@ -834,6 +842,7 @@ struct UiCtx {
     fonts: Fonts,
     hwnd: HWND,
     h_edit: HWND,
+    h_proxy_edit: HWND,
     h_overlay: HWND,
     h_popup: HWND,
     icon_small: HICON,
@@ -1177,6 +1186,7 @@ fn build_main_canvas(
     pressed: Hit,
     popup_kind: u8,
     edit_visible: bool,
+    proxy_focused: bool,
     now: f32,
 ) -> Canvas {
     let mut cv = Canvas::new(cw, ch, Some(C_BG_TOP));
@@ -1193,8 +1203,8 @@ fn build_main_canvas(
     // Cards with soft shadows + hairline borders + top highlight
     let cards: [((f32, f32, f32, f32), f32); 3] = [
         ((16.0, 88.0, 464.0, 220.0), 14.0),
-        ((16.0, 232.0, 464.0, 548.0), 14.0),
-        ((16.0, 560.0, 464.0, 696.0), 14.0),
+        ((16.0, 232.0, 464.0, 575.0), 14.0),
+        ((16.0, 587.0, 464.0, 723.0), 14.0),
     ];
     for ((cx0, cy0, cx1, cy1), rad) in cards {
         let (x0, y0, x1, y1) = l.fr(cx0, cy0, cx1, cy1);
@@ -1246,13 +1256,13 @@ fn build_main_canvas(
         }
     }
 
-    // --- Card 2: dropdown boxes + toggles ---
+    // --- Card 2: dropdown boxes + proxy input + toggles ---
     let dd_rects: [(f32, f32, f32, f32, bool, bool, Hit); 5] = [
-        (146.0, 244.0, 448.0, 280.0, popup_kind == 1, hover == Hit::LangDD, Hit::LangDD),
-        (146.0, 286.0, 448.0, 322.0, popup_kind == 2, hover == Hit::HotkeyDD, Hit::HotkeyDD),
-        (146.0, 328.0, 448.0, 364.0, popup_kind == 3, hover == Hit::MicDD, Hit::MicDD),
-        (146.0, 370.0, 448.0, 406.0, popup_kind == 4, hover == Hit::TransKeyDD, Hit::TransKeyDD),
-        (146.0, 412.0, 448.0, 448.0, popup_kind == 5, hover == Hit::TransToDD, Hit::TransToDD),
+        (146.0, 244.0, 448.0, 278.0, popup_kind == 1, hover == Hit::LangDD, Hit::LangDD),
+        (146.0, 282.0, 448.0, 316.0, popup_kind == 2, hover == Hit::HotkeyDD, Hit::HotkeyDD),
+        (146.0, 320.0, 448.0, 354.0, popup_kind == 3, hover == Hit::MicDD, Hit::MicDD),
+        (146.0, 358.0, 448.0, 392.0, popup_kind == 4, hover == Hit::TransKeyDD, Hit::TransKeyDD),
+        (146.0, 396.0, 448.0, 430.0, popup_kind == 5, hover == Hit::TransToDD, Hit::TransToDD),
     ];
     for (dx0, dy0, dx1, dy1, open, hov, hit) in dd_rects {
         let (x0, y0, x1, y1) = l.fr(dx0, dy0, dx1, dy1);
@@ -1282,10 +1292,34 @@ fn build_main_canvas(
         cv.chevron(chx, chy, 4.5 * s, 2.2 * s, 1.7 * s, C_TEXT_DIM, 1.0);
     }
 
+    // --- PROXY input: recessed box (the child EDIT control sits inside it) ---
+    {
+        let (x0, y0, x1, y1) = l.fr(146.0, 438.0, 448.0, 472.0);
+        let r = 10.0 * s;
+        cv.shadow_round_rect(x0, y0 + 2.0 * s, x1, y1 + 2.0 * s, r, 8.0 * s, [0, 0, 0], 0.30);
+        cv.round_rect(x0, y0, x1, y1, r, C_EDIT_BG, C_EDIT_BG, 1.0);
+        let border = if proxy_focused {
+            [70, 108, 170]
+        } else {
+            C_EDIT_BORDER
+        };
+        cv.round_rect_stroke(
+            x0,
+            y0,
+            x1,
+            y1,
+            r,
+            ((if proxy_focused { 1.6 } else { 1.0 }) * s).max(1.0),
+            border,
+            1.0,
+        );
+        cv.hline_fade(x0 + r, x1 - r, y0 + 1.6 * s, 2.0 * s, [0, 0, 0], 0.45, 16.0 * s);
+    }
+
     // Toggles: Auto-paste + Start with Windows
     draw_toggle(
         &mut cv,
-        l.fr(396.0, 464.0, 448.0, 494.0),
+        l.fr(396.0, 493.0, 448.0, 523.0),
         sn.auto_paste,
         hover == Hit::Toggle,
         pressed == Hit::Toggle,
@@ -1293,7 +1327,7 @@ fn build_main_canvas(
     );
     draw_toggle(
         &mut cv,
-        l.fr(396.0, 506.0, 448.0, 536.0),
+        l.fr(396.0, 533.0, 448.0, 563.0),
         sn.start_with_windows,
         hover == Hit::ToggleStartup,
         pressed == Hit::ToggleStartup,
@@ -1302,7 +1336,7 @@ fn build_main_canvas(
 
     // --- Card 3: recessed transcript box ---
     {
-        let (x0, y0, x1, y1) = l.fr(28.0, 600.0, 452.0, 684.0);
+        let (x0, y0, x1, y1) = l.fr(28.0, 627.0, 452.0, 711.0);
         let r = 10.0 * s;
         cv.round_rect(x0, y0, x1, y1, r, C_EDIT_BG, C_EDIT_BG, 1.0);
         cv.round_rect_stroke(x0, y0, x1, y1, r, (1.0 * s).max(1.0), C_EDIT_BORDER, 1.0);
@@ -1311,7 +1345,7 @@ fn build_main_canvas(
         let _ = edit_visible;
 
         // Copy pill
-        let (px0, py0, px1, py1) = l.fr(368.0, 568.0, 448.0, 596.0);
+        let (px0, py0, px1, py1) = l.fr(368.0, 595.0, 448.0, 623.0);
         let pr = (py1 - py0) * 0.5;
         draw_secondary_button(
             &mut cv,
@@ -1329,7 +1363,7 @@ fn build_main_canvas(
 
     // --- Bottom action buttons ---
     {
-        let (x0, y0, x1, y1) = l.fr(16.0, 708.0, 236.0, 750.0);
+        let (x0, y0, x1, y1) = l.fr(16.0, 735.0, 236.0, 777.0);
         let r = (y1 - y0) * 0.5;
         let hov = hover == Hit::BtnPaste;
         let btn_pressed = pressed == Hit::BtnPaste;
@@ -1347,7 +1381,7 @@ fn build_main_canvas(
         cv.round_rect_stroke(x0, y0, x1, y1, r, (1.0 * s).max(1.0), [255, 255, 255], 0.14);
         cv.hline_fade(x0 + r, x1 - r, y0 + 1.6 * s, 1.2 * s, [255, 255, 255], 0.40, 30.0 * s);
 
-        let (sx0, sy0, sx1, sy1) = l.fr(244.0, 708.0, 464.0, 750.0);
+        let (sx0, sy0, sx1, sy1) = l.fr(244.0, 735.0, 464.0, 777.0);
         draw_secondary_button(
             &mut cv,
             sx0,
@@ -1495,6 +1529,7 @@ unsafe fn paint_main_inner(ctx: &UiCtx, hdc: HDC) {
     let sn = snap(&ctx.state);
     let l = ctx.layout;
     let now = ctx.anim_start.elapsed().as_secs_f32();
+    let proxy_focused = GetFocus() == ctx.h_proxy_edit;
     let cv = build_main_canvas(
         cw,
         ch,
@@ -1504,6 +1539,7 @@ unsafe fn paint_main_inner(ctx: &UiCtx, hdc: HDC) {
         ctx.pressed,
         ctx.popup_kind,
         ctx.edit_visible,
+        proxy_focused,
         now,
     );
     let Some(buf) = backbuf_new(&cv) else {
@@ -1550,7 +1586,7 @@ unsafe fn paint_main_inner(ctx: &UiCtx, hdc: HDC) {
     draw_text(
         mem,
         "LANGUAGE",
-        l.rect(32, 253, 140, 271),
+        l.rect(32, 252, 140, 270),
         f.small,
         C_TEXT_MUTE,
         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
@@ -1558,7 +1594,7 @@ unsafe fn paint_main_inner(ctx: &UiCtx, hdc: HDC) {
     draw_text(
         mem,
         "HOTKEY",
-        l.rect(32, 295, 140, 313),
+        l.rect(32, 290, 140, 308),
         f.small,
         C_TEXT_MUTE,
         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
@@ -1566,7 +1602,7 @@ unsafe fn paint_main_inner(ctx: &UiCtx, hdc: HDC) {
     draw_text(
         mem,
         "MICROPHONE",
-        l.rect(32, 337, 144, 355),
+        l.rect(32, 328, 144, 346),
         f.small,
         C_TEXT_MUTE,
         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
@@ -1574,7 +1610,7 @@ unsafe fn paint_main_inner(ctx: &UiCtx, hdc: HDC) {
     draw_text(
         mem,
         "TRANSLATE",
-        l.rect(32, 379, 140, 397),
+        l.rect(32, 366, 140, 384),
         f.small,
         C_TEXT_MUTE,
         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
@@ -1582,10 +1618,26 @@ unsafe fn paint_main_inner(ctx: &UiCtx, hdc: HDC) {
     draw_text(
         mem,
         "TRANSLATE TO",
-        l.rect(32, 421, 140, 439),
+        l.rect(32, 404, 140, 422),
         f.small,
         C_TEXT_MUTE,
         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+    );
+    draw_text(
+        mem,
+        "PROXY (OPTIONAL)",
+        l.rect(32, 446, 145, 464),
+        f.small,
+        C_TEXT_MUTE,
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+    );
+    draw_text(
+        mem,
+        PROXY_HINT,
+        l.rect(32, 474, 448, 489),
+        f.hint,
+        C_TEXT_MUTE,
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
     );
     let mic_text = if sn.mic.trim().is_empty() {
         MIC_DEFAULT_LABEL.to_string()
@@ -1595,7 +1647,7 @@ unsafe fn paint_main_inner(ctx: &UiCtx, hdc: HDC) {
     draw_text(
         mem,
         &mic_text,
-        l.rect(162, 328, 422, 364),
+        l.rect(162, 320, 422, 354),
         f.h3,
         C_TEXT,
         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
@@ -1612,7 +1664,7 @@ unsafe fn paint_main_inner(ctx: &UiCtx, hdc: HDC) {
     draw_text(
         mem,
         lang_text,
-        l.rect(162, 244, 422, 280),
+        l.rect(162, 244, 422, 278),
         f.h3,
         C_TEXT,
         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
@@ -1620,7 +1672,7 @@ unsafe fn paint_main_inner(ctx: &UiCtx, hdc: HDC) {
     draw_text(
         mem,
         hotkey_text,
-        l.rect(162, 286, 422, 322),
+        l.rect(162, 282, 422, 316),
         f.h3,
         C_TEXT,
         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
@@ -1628,7 +1680,7 @@ unsafe fn paint_main_inner(ctx: &UiCtx, hdc: HDC) {
     draw_text(
         mem,
         tr_hotkey_text,
-        l.rect(162, 370, 422, 406),
+        l.rect(162, 358, 422, 392),
         f.h3,
         C_TEXT,
         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
@@ -1636,7 +1688,7 @@ unsafe fn paint_main_inner(ctx: &UiCtx, hdc: HDC) {
     draw_text(
         mem,
         tr_to_text,
-        l.rect(162, 412, 422, 448),
+        l.rect(162, 396, 422, 430),
         f.h3,
         C_TEXT,
         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
@@ -1644,7 +1696,7 @@ unsafe fn paint_main_inner(ctx: &UiCtx, hdc: HDC) {
     draw_text(
         mem,
         "Auto-paste (Ctrl+V) after transcription",
-        l.rect(32, 462, 388, 496),
+        l.rect(32, 491, 388, 525),
         f.h3,
         C_TEXT_DIM,
         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
@@ -1652,7 +1704,7 @@ unsafe fn paint_main_inner(ctx: &UiCtx, hdc: HDC) {
     draw_text(
         mem,
         "Start with Windows",
-        l.rect(32, 504, 388, 538),
+        l.rect(32, 531, 388, 565),
         f.h3,
         C_TEXT_DIM,
         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
@@ -1662,7 +1714,7 @@ unsafe fn paint_main_inner(ctx: &UiCtx, hdc: HDC) {
     draw_text(
         mem,
         "LAST TRANSCRIPT",
-        l.rect(32, 570, 320, 588),
+        l.rect(32, 597, 320, 615),
         f.small,
         C_TEXT_MUTE,
         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
@@ -1671,7 +1723,7 @@ unsafe fn paint_main_inner(ctx: &UiCtx, hdc: HDC) {
     draw_text(
         mem,
         "Copy",
-        l.rect(368, 568, 448, 596),
+        l.rect(368, 595, 448, 623),
         f.h3_semi,
         if copy_enabled { C_TEXT } else { C_TEXT_MUTE },
         DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
@@ -1680,7 +1732,7 @@ unsafe fn paint_main_inner(ctx: &UiCtx, hdc: HDC) {
         draw_text(
             mem,
             "Your transcript appears here…",
-            l.rect(36, 600, 444, 684),
+            l.rect(36, 627, 444, 711),
             f.h3,
             C_TEXT_MUTE,
             DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
@@ -1691,7 +1743,7 @@ unsafe fn paint_main_inner(ctx: &UiCtx, hdc: HDC) {
     draw_text(
         mem,
         "Paste again  ·  Ctrl+Shift+V",
-        l.rect(16, 708, 236, 750),
+        l.rect(16, 735, 236, 777),
         f.btn,
         [255, 255, 255],
         DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
@@ -1699,7 +1751,7 @@ unsafe fn paint_main_inner(ctx: &UiCtx, hdc: HDC) {
     draw_text(
         mem,
         "Copy last text",
-        l.rect(244, 708, 464, 750),
+        l.rect(244, 735, 464, 777),
         f.btn,
         C_TEXT,
         DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
@@ -1779,7 +1831,7 @@ unsafe fn draw_footer_text(mem: HDC, sn: &Snap, l: &Layout, f: &Fonts, update_ho
     draw_text(
         mem,
         "Closing this window keeps Nava in the tray  ·  Quit from the tray icon",
-        l.rect(16, 762, 464, 784),
+        l.rect(16, 789, 464, 811),
         f.small,
         C_TEXT_MUTE,
         DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
@@ -1793,7 +1845,7 @@ unsafe fn draw_footer_text(mem: HDC, sn: &Snap, l: &Layout, f: &Fonts, update_ho
     draw_text(
         mem,
         &label,
-        l.rect(16, 788, 464, 810),
+        l.rect(16, 815, 464, 837),
         f.small,
         col,
         DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
@@ -2448,11 +2500,11 @@ unsafe fn open_popup(kind: u8) {
         let n = popup_count(ctx, kind);
         let (pw, ph) = popup_win_size(n, s);
         let anchor_y = match kind {
-            1 => 280.0,
-            2 => 322.0,
-            4 => 406.0,
-            5 => 448.0,
-            _ => 364.0,
+            1 => 278.0,
+            2 => 316.0,
+            4 => 392.0,
+            5 => 430.0,
+            _ => 354.0,
         };
         let mut origin = POINT {
             x: ctx.layout.i(146.0),
@@ -2817,8 +2869,14 @@ fn quit_app() {
     });
 }
 
-unsafe fn on_command(wparam: WPARAM) {
+unsafe fn on_command(wparam: WPARAM, lparam: LPARAM) {
     let id = (wparam.0 & 0xFFFF) as usize;
+    let note = ((wparam.0 >> 16) & 0xFFFF) as u32;
+    let _ = lparam;
+    if id == ID_PROXY_EDIT {
+        on_proxy_edit_command(note);
+        return;
+    }
     match id {
         ID_TRAY_SHOW => {
             if let Some(hwnd) = try_with_ui(|ctx| ctx.hwnd) {
@@ -2835,35 +2893,119 @@ unsafe fn on_command(wparam: WPARAM) {
     }
 }
 
+fn read_edit_text(h: HWND) -> String {
+    unsafe {
+        let n = GetWindowTextLengthW(h);
+        if n <= 0 {
+            return String::new();
+        }
+        let mut buf = vec![0u16; n as usize + 2];
+        let got = GetWindowTextW(h, &mut buf);
+        if got <= 0 {
+            return String::new();
+        }
+        String::from_utf16_lossy(&buf[..got as usize])
+    }
+}
+
+/// Notifications from the child PROXY EDIT box (LOWORD(wParam) == ID_PROXY_EDIT).
+/// EN_CHANGE updates + persists the proxy setting; focus changes repaint the focus ring.
+unsafe fn on_proxy_edit_command(note: u32) {
+    match note {
+        EN_CHANGE => {
+            let _ = try_with_ui(|ctx| {
+                let text = read_edit_text(ctx.h_proxy_edit);
+                let trimmed = text.trim().to_string();
+                let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                if st.proxy != trimmed {
+                    st.proxy = trimmed;
+                    save_settings(&st);
+                }
+            });
+        }
+        EN_SETFOCUS | EN_KILLFOCUS => {
+            let _ = try_with_ui(|ctx| {
+                let _ = InvalidateRect(ctx.hwnd, None, false);
+            });
+        }
+        _ => {}
+    }
+}
+
+/// Subclass for the proxy EDIT box: paints the faint placeholder while the field is empty.
+/// (A classic EDIT control shows no cue banner without ComCtl32 v6, so we draw it ourselves.)
+unsafe extern "system" fn proxy_edit_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let old = PROXY_OLD_PROC.load(Ordering::Relaxed);
+    let old_proc: WNDPROC = std::mem::transmute(old);
+    let res = CallWindowProcW(old_proc, hwnd, msg, wparam, lparam);
+    match msg {
+        WM_PAINT => {
+            if GetWindowTextLengthW(hwnd) == 0 {
+                let mut rc = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rc);
+                let hdc = GetDC(hwnd);
+                if !hdc.0.is_null() {
+                    let s = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
+                    let hf = SendMessageW(hwnd, WM_GETFONT, WPARAM(0), LPARAM(0));
+                    let oldf = SelectObject(hdc, HFONT(hf.0 as *mut c_void));
+                    SetBkMode(hdc, TRANSPARENT);
+                    SetTextColor(hdc, cre(C_TEXT_MUTE));
+                    rc.left += (8.0 * s).round() as i32;
+                    rc.right -= (4.0 * s).round() as i32;
+                    let mut txt = wide_nz(PROXY_PLACEHOLDER);
+                    DrawTextW(
+                        hdc,
+                        &mut txt,
+                        &mut rc,
+                        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+                    );
+                    SelectObject(hdc, oldf);
+                    let _ = ReleaseDC(hwnd, hdc);
+                }
+            }
+        }
+        WM_SETFOCUS | WM_KILLFOCUS | WM_CHAR | WM_PASTE | WM_CUT | WM_CLEAR | WM_UNDO | WM_SETTEXT => {
+            let _ = InvalidateRect(hwnd, None, false);
+        }
+        _ => {}
+    }
+    res
+}
+
 // ---------------------------------------------------------------------------
 // Mouse interaction
 // ---------------------------------------------------------------------------
 
 fn hit_test(l: &Layout, sn: &Snap, x: i32, y: i32) -> Hit {
     let _ = sn;
-    if l.contains(l.rect(396, 464, 448, 494), x, y) {
+    if l.contains(l.rect(396, 493, 448, 523), x, y) {
         Hit::Toggle
-    } else if l.contains(l.rect(396, 506, 448, 536), x, y) {
+    } else if l.contains(l.rect(396, 533, 448, 563), x, y) {
         Hit::ToggleStartup
     } else if l.contains(l.rect(302, 16, 374, 44), x, y) {
         Hit::HistoryBtn
-    } else if l.contains(l.rect(16, 788, 464, 810), x, y) {
+    } else if l.contains(l.rect(16, 815, 464, 837), x, y) {
         Hit::UpdateLink
-    } else if l.contains(l.rect(368, 568, 448, 596), x, y) {
+    } else if l.contains(l.rect(368, 595, 448, 623), x, y) {
         Hit::CopyPill
-    } else if l.contains(l.rect(16, 708, 236, 750), x, y) {
+    } else if l.contains(l.rect(16, 735, 236, 777), x, y) {
         Hit::BtnPaste
-    } else if l.contains(l.rect(244, 708, 464, 750), x, y) {
+    } else if l.contains(l.rect(244, 735, 464, 777), x, y) {
         Hit::BtnCopy
-    } else if l.contains(l.rect(146, 244, 448, 280), x, y) {
+    } else if l.contains(l.rect(146, 244, 448, 278), x, y) {
         Hit::LangDD
-    } else if l.contains(l.rect(146, 286, 448, 322), x, y) {
+    } else if l.contains(l.rect(146, 282, 448, 316), x, y) {
         Hit::HotkeyDD
-    } else if l.contains(l.rect(146, 328, 448, 364), x, y) {
+    } else if l.contains(l.rect(146, 320, 448, 354), x, y) {
         Hit::MicDD
-    } else if l.contains(l.rect(146, 370, 448, 406), x, y) {
+    } else if l.contains(l.rect(146, 358, 448, 392), x, y) {
         Hit::TransKeyDD
-    } else if l.contains(l.rect(146, 412, 448, 448), x, y) {
+    } else if l.contains(l.rect(146, 396, 448, 430), x, y) {
         Hit::TransToDD
     } else {
         Hit::None
@@ -2871,7 +3013,7 @@ fn hit_test(l: &Layout, sn: &Snap, x: i32, y: i32) -> Hit {
 }
 
 fn hit_test_history(l: &Layout, count: usize, scroll: usize, x: i32, y: i32) -> i32 {
-    if l.contains(l.rect(16, 788, 464, 810), x, y) {
+    if l.contains(l.rect(16, 815, 464, 837), x, y) {
         return HIST_UPDATE;
     }
     if l.contains(l.rect(352, 96, 448, 128), x, y) {
@@ -3032,6 +3174,7 @@ unsafe fn on_lbutton_up(hwnd: HWND, lparam: LPARAM) {
                         ctx.h_edit,
                         if ctx.edit_visible { SW_SHOW } else { SW_HIDE },
                     );
+                    let _ = ShowWindow(ctx.h_proxy_edit, SW_SHOW);
                     let _ = InvalidateRect(hwnd, None, false);
                 }
                 HIST_UPDATE => do_update_link_click(ctx),
@@ -3104,6 +3247,7 @@ unsafe fn on_lbutton_up(hwnd: HWND, lparam: LPARAM) {
                 ctx.hist_hover = HIST_NONE;
                 ctx.hist_pressed = HIST_NONE;
                 let _ = ShowWindow(ctx.h_edit, SW_HIDE);
+                let _ = ShowWindow(ctx.h_proxy_edit, SW_HIDE);
                 let _ = InvalidateRect(hwnd, None, false);
             }
             Hit::UpdateLink => do_update_link_click(ctx),
@@ -3241,7 +3385,7 @@ unsafe fn rebuild_for_dpi(ctx: &mut UiCtx, dpi: u32) {
         WPARAM(0x0001 | 0x0002),
         LPARAM((pad << 16) | (pad & 0xFFFF)),
     );
-    let er = ctx.layout.rect(32, 604, 448, 680);
+    let er = ctx.layout.rect(32, 631, 448, 707);
     let _ = SetWindowPos(
         ctx.h_edit,
         None,
@@ -3249,6 +3393,24 @@ unsafe fn rebuild_for_dpi(ctx: &mut UiCtx, dpi: u32) {
         er.top,
         er.right - er.left,
         er.bottom - er.top,
+        SWP_NOZORDER | SWP_NOACTIVATE,
+    );
+    // PROXY input (child EDIT inside the recessed box at 146,438 – 448,472).
+    set_font(ctx.h_proxy_edit, ctx.fonts.edit_en);
+    SendMessageW(
+        ctx.h_proxy_edit,
+        0x00D3, // EM_SETMARGINS
+        WPARAM(0x0001 | 0x0002),
+        LPARAM((pad << 16) | (pad & 0xFFFF)),
+    );
+    let pr = ctx.layout.rect(150, 441, 444, 469);
+    let _ = SetWindowPos(
+        ctx.h_proxy_edit,
+        None,
+        pr.left,
+        pr.top,
+        pr.right - pr.left,
+        pr.bottom - pr.top,
         SWP_NOZORDER | SWP_NOACTIVATE,
     );
     if ctx.overlay_shown {
@@ -3264,7 +3426,8 @@ unsafe fn on_ctlcolor(wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let hdc = HDC(wparam.0 as *mut c_void);
     let ctrl = lparam.0;
     let edit = H_EDIT.load(Ordering::Relaxed);
-    if edit != 0 && ctrl == edit {
+    let proxy_edit = H_PROXY_EDIT.load(Ordering::Relaxed);
+    if (edit != 0 && ctrl == edit) || (proxy_edit != 0 && ctrl == proxy_edit) {
         let _ = SetTextColor(hdc, cre(C_TEXT));
         let _ = SetBkColor(hdc, cre(C_EDIT_BG));
         let brush = BR_EDIT.load(Ordering::Relaxed);
@@ -3323,7 +3486,7 @@ unsafe extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         }
         WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => on_ctlcolor(wparam, lparam),
         WM_COMMAND => {
-            on_command(wparam);
+            on_command(wparam, lparam);
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
@@ -3623,7 +3786,7 @@ pub fn run(state: Arc<Mutex<AppState>>, cmd_tx: Sender<EngineCmd>, start_minimiz
 
         // Transcript edit box (hidden until there is text)
         let w_empty = wide("");
-        let er = layout.rect(32, 604, 448, 680);
+        let er = layout.rect(32, 631, 448, 707);
         let h_edit = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             w!("EDIT"),
@@ -3658,6 +3821,48 @@ pub fn run(state: Arc<Mutex<AppState>>, cmd_tx: Sender<EngineCmd>, start_minimiz
         H_COMBO_LANG.store(0, Ordering::Relaxed);
         H_COMBO_HOTKEY.store(0, Ordering::Relaxed);
 
+        // PROXY input box (child EDIT; the canvas draws the recessed rounded box around it)
+        let init_proxy = {
+            let st = state.lock().unwrap_or_else(|e| e.into_inner());
+            st.proxy.clone()
+        };
+        let pr = layout.rect(150, 441, 444, 469);
+        let h_proxy_edit = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("EDIT"),
+            PCWSTR(w_empty.as_ptr()),
+            WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | (ES_AUTOHSCROLL | ES_LEFT) as u32),
+            pr.left,
+            pr.top,
+            pr.right - pr.left,
+            pr.bottom - pr.top,
+            hwnd,
+            HMENU(ID_PROXY_EDIT as *mut c_void),
+            hinstance,
+            None,
+        )
+        .unwrap_or_default();
+        set_font(h_proxy_edit, fonts.edit_en);
+        SendMessageW(
+            h_proxy_edit,
+            0x00D3, // EM_SETMARGINS
+            WPARAM(0x0001 | 0x0002),
+            LPARAM((pad << 16) | (pad & 0xFFFF)),
+        );
+        SendMessageW(h_proxy_edit, 0x00C5, WPARAM(512), LPARAM(0)); // EM_SETLIMITTEXT
+        if !init_proxy.is_empty() {
+            let wp = wide(&init_proxy);
+            let _ = SetWindowTextW(h_proxy_edit, PCWSTR(wp.as_ptr()));
+        }
+        // Subclass the EDIT so it paints the faint placeholder while empty.
+        let proxy_wndproc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT =
+            proxy_edit_proc;
+        let old_proc = SetWindowLongPtrW(h_proxy_edit, GWLP_WNDPROC, proxy_wndproc as isize);
+        if old_proc != 0 {
+            PROXY_OLD_PROC.store(old_proc, Ordering::Relaxed);
+        }
+        H_PROXY_EDIT.store(h_proxy_edit.0 as isize, Ordering::Relaxed);
+
         let ctx = UiCtx {
             state,
             cmd_tx,
@@ -3665,6 +3870,7 @@ pub fn run(state: Arc<Mutex<AppState>>, cmd_tx: Sender<EngineCmd>, start_minimiz
             fonts,
             hwnd,
             h_edit,
+            h_proxy_edit,
             h_overlay,
             h_popup,
             icon_small,
