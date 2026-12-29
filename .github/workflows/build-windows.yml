@@ -1,0 +1,117 @@
+```yaml
+name: Build Windows
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      update_tinyasr:
+        description: "Pull the latest dkaraush/tinyasr sources, rebuild, and update the Release .exe"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-windows-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust (stable, edition 2024 capable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Update vendored tinyasr from upstream (latest main)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.update_tinyasr }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $up = Join-Path $env:RUNNER_TEMP "tinyasr-upstream"
+          if (Test-Path $up) { Remove-Item -Recurse -Force $up }
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/dkaraush/tinyasr.git $up
+          git -C $up sparse-checkout set src include
+          $dst = "vendor/tinyasr"
+          if (Test-Path $dst) { Remove-Item -Recurse -Force $dst }
+          New-Item -ItemType Directory -Force $dst | Out-Null
+          Copy-Item -Recurse -Force (Join-Path $up "src") $dst
+          Copy-Item -Recurse -Force (Join-Path $up "include") $dst
+          Copy-Item -Force (Join-Path $up "Cargo.toml") $dst
+          Copy-Item -Force (Join-Path $up "LICENSE") $dst
+          $commit = (git -C $up rev-parse HEAD).Trim()
+          "tinyasr upstream commit: $commit" | Tee-Object -FilePath tinyasr-upstream-commit.txt
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "tinyasr updated from upstream commit ``$commit``"
+
+      - name: Build release (Nava.exe)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo build --release --verbose
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Item target\release\Nava.exe | Select-Object Name, Length | Format-Table
+
+      - name: Selftest (download models, load them, run tinyasr end-to-end)
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath "target\release\Nava.exe" -ArgumentList "--selftest" -PassThru -Wait -WindowStyle Hidden
+          $log = Join-Path $env:TEMP "nava-selftest.log"
+          if (Test-Path $log) { Get-Content $log }
+          Write-Host "selftest exit code: $($p.ExitCode)"
+          if ($p.ExitCode -ne 0) {
+            if (Test-Path $log) { Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value @"
+          **Selftest failed**
+          ```
+          $(Get-Content $log -Raw)
+          ```
+          "@ }
+            exit 1
+          }
+
+      - name: Package workflow artifact (exe + README)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target\release\Nava.exe dist\Nava.exe
+          Copy-Item README.md dist\README.md
+          Compress-Archive -Path dist\* -DestinationPath Nava-windows-x64.zip -Force
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nava-windows-x64
+          path: Nava-windows-x64.zip
+          if-no-files-found: error
+
+      - name: Publish GitHub Release with standalone Nava.exe
+        if: ${{ startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.update_tinyasr) }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.0.0' }}
+          name: Nava ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.0.0' }}
+          make_latest: true
+          overwrite_files: true
+          fail_on_unmatched_files: true
+          body: |
+            **Nava (نوا) v1.0.0** — دیکتهٔ صوتی آفلاین برای ویندوز (فارسی + انگلیسی)
+
+            فایل `Nava.exe` را دانلود کن، در هر پوشه‌ای بگذار و دوبار کلیک کن. نصب‌کننده ندارد و Python لازم نیست.
+
+            - کلید `Alt` چپ را نگه دار، حرف بزن، رها کن → متن خودکار در همان کادر پیست می‌شود
+            - `Ctrl+Shift+V` → پیست دوبارهٔ آخرین متن
+            - بار اول مدل‌ها (حدود ۳۶ مگابایت) دانلود و در `%APPDATA%\Nava\models` ذخیره می‌شوند؛ بعد از آن کاملاً آفلاین است
+            - برای Remote Desktop (mstsc) تیک Clipboard در Local Resources باید روشن باشد؛ جزئیات در README مخزن
+            - هستهٔ تشخیص گفتار: tinyasr از `dkaraush` (مجوز Apache-2.0)
+          files: |
+            target/release/Nava.exe
+```
