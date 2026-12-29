@@ -131,10 +131,6 @@ fn try_with_ui<R>(f: impl FnOnce(&mut UiCtx) -> R) -> Option<R> {
     })
 }
 
-fn with_ui<R>(f: impl FnOnce(&mut UiCtx) -> R) -> R {
-    try_with_ui(f).expect("UI context not initialized")
-}
-
 #[derive(Clone)]
 struct Snap {
     rev: u64,
@@ -599,14 +595,16 @@ unsafe fn add_tray(ctx: &UiCtx) -> bool {
 }
 
 unsafe fn hide_to_tray() {
-    let (hwnd, do_balloon) = with_ui(|ctx| {
+    let Some((hwnd, do_balloon)) = try_with_ui(|ctx| {
         let first = !ctx.balloon_shown;
         ctx.balloon_shown = true;
         (ctx.hwnd, first)
-    });
+    }) else {
+        return;
+    };
     let _ = ShowWindow(hwnd, SW_HIDE);
     if do_balloon {
-        with_ui(|ctx| {
+        let _ = try_with_ui(|ctx| {
             balloon(
                 ctx,
                 "Nava",
@@ -617,7 +615,7 @@ unsafe fn hide_to_tray() {
 }
 
 fn quit_app() {
-    with_ui(|ctx| unsafe {
+    let _ = try_with_ui(|ctx| unsafe {
         let _ = ctx.cmd_tx.send(EngineCmd::Quit);
         let mut nid = NOTIFYICONDATAW::default();
         nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
@@ -634,7 +632,7 @@ unsafe fn on_command(wparam: WPARAM) {
     let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
     match id {
         ID_COMBO_LANG if code == CBN_SELCHANGE => {
-            with_ui(|ctx| {
+            let _ = try_with_ui(|ctx| {
                 let sel = SendMessageW(ctx.h_combo_lang, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
                 let choice = match sel {
                     1 => LangChoice::En,
@@ -654,7 +652,7 @@ unsafe fn on_command(wparam: WPARAM) {
             });
         }
         ID_COMBO_HOTKEY if code == CBN_SELCHANGE => {
-            with_ui(|ctx| {
+            let _ = try_with_ui(|ctx| {
                 let sel = SendMessageW(ctx.h_combo_hotkey, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
                 let choice = match sel {
                     1 => HotkeyChoice::RightAlt,
@@ -673,11 +671,12 @@ unsafe fn on_command(wparam: WPARAM) {
             });
         }
         ID_TRAY_SHOW => {
-            let hwnd = with_ui(|ctx| ctx.hwnd);
-            show_main(hwnd);
+            if let Some(hwnd) = try_with_ui(|ctx| ctx.hwnd) {
+                show_main(hwnd);
+            }
         }
         ID_TRAY_PASTE => {
-            with_ui(|ctx| {
+            let _ = try_with_ui(|ctx| {
                 let _ = ctx.cmd_tx.send(EngineCmd::Repaste);
             });
         }
@@ -689,7 +688,7 @@ unsafe fn on_command(wparam: WPARAM) {
 unsafe fn on_click(lparam: LPARAM) {
     let x = (lparam.0 & 0xFFFF) as u16 as i16 as i32;
     let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
-    with_ui(|ctx| {
+    let _ = try_with_ui(|ctx| {
         let l = ctx.layout;
         if l.contains(l.rect(400, 340, 448, 364), x, y) {
             let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -713,7 +712,9 @@ unsafe fn on_click(lparam: LPARAM) {
 
 unsafe fn on_tray(lparam: LPARAM) {
     let ev = (lparam.0 & 0xFFFF) as u32;
-    let hwnd = with_ui(|ctx| ctx.hwnd);
+    let Some(hwnd) = try_with_ui(|ctx| ctx.hwnd) else {
+        return;
+    };
     if ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU {
         // Not inside with_ui: TrackPopupMenu runs a modal message loop that can dispatch
         // our WM_TIMER / WM_PAINT back into this window.
@@ -1055,7 +1056,7 @@ pub fn run(state: Arc<Mutex<AppState>>, cmd_tx: Sender<EngineCmd>) {
         };
         UI.with(|u| *u.borrow_mut() = Some(ctx));
 
-        with_ui(|ctx| {
+        let _ = try_with_ui(|ctx| {
             let _ = add_tray(ctx);
         });
 
