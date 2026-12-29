@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
-    COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+    COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, SYSTEMTIME, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
@@ -19,6 +19,8 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::System::Time::SystemTimeToTzSpecificLocalTime;
 use windows::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, GetDpiForSystem, GetDpiForWindow, SetProcessDpiAwarenessContext,
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -33,7 +35,9 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::engine::EngineCmd;
-use crate::state::{lang_label, ready_line, save_settings, AppState, HotkeyChoice, LangChoice, Phase};
+use crate::state::{
+    lang_label, ready_line, save_settings, AppState, HotkeyChoice, LangChoice, Phase, UpdateState,
+};
 use crate::util::{has_persian, wide, wide_nz};
 
 // ---------------------------------------------------------------------------
@@ -80,6 +84,24 @@ static ICO_BYTES: &[u8] = include_bytes!("../assets/icon.ico");
 static VAZIR_REGULAR: &[u8] = include_bytes!("../assets/fonts/Vazirmatn-Regular.ttf");
 static VAZIR_MEDIUM: &[u8] = include_bytes!("../assets/fonts/Vazirmatn-Medium.ttf");
 static VAZIR_SEMIBOLD: &[u8] = include_bytes!("../assets/fonts/Vazirmatn-SemiBold.ttf");
+// Pre-baked 96x96 RGBA of the approved Nava icon (brushed silver ribbon on matte obsidian)
+// for the header tile in the main window.
+static HEADER_ICON: &[u8] = include_bytes!("../assets/icon_header.rgba");
+const HEADER_ICON_DIM: usize = 96;
+
+// History-view hit codes
+const HIST_NONE: i32 = -1;
+const HIST_CLEAR: i32 = -2;
+const HIST_BACK: i32 = -3;
+const HIST_UPDATE: i32 = -4;
+
+const MIC_DEFAULT_LABEL: &str = "System default";
+
+// History view geometry (logical px)
+const HIST_ROW_H: f32 = 68.0;
+const HIST_ROW_PITCH: f32 = 76.0;
+const HIST_TOP: f32 = 140.0;
+const HIST_VISIBLE: usize = 6;
 
 // Globals used by WM_CTLCOLOR* so the handler never touches the UI RefCell.
 static BR_BG: AtomicIsize = AtomicIsize::new(0);
@@ -107,7 +129,7 @@ impl Layout {
         Self {
             s,
             w: (480.0 * s).round() as i32,
-            h: (640.0 * s).round() as i32,
+            h: (760.0 * s).round() as i32,
         }
     }
     fn f(&self, x: f32) -> f32 {
@@ -521,6 +543,71 @@ impl Canvas {
             alpha,
         );
     }
+
+    /// Draw the baked 96x96 Nava icon tile as a rounded square (box-filtered down to `size`).
+    fn icon_rounded(&mut self, x0: f32, y0: f32, size: f32, radius: f32) {
+        let iw = HEADER_ICON_DIM;
+        let ih = HEADER_ICON_DIM;
+        if HEADER_ICON.len() < iw * ih * 4 || size <= 0.0 {
+            return;
+        }
+        let f = |px: f32, py: f32| sd_round_rect(px, py, x0, y0, x0 + size, y0 + size, radius);
+        let bx0 = (x0.floor() as i32 - 1).max(0);
+        let bx1 = ((x0 + size).ceil() as i32 + 1).min(self.w);
+        let by0 = (y0.floor() as i32 - 1).max(0);
+        let by1 = ((y0 + size).ceil() as i32 + 1).min(self.h);
+        let scale = iw as f32 / size;
+        for y in by0..by1 {
+            for x in bx0..bx1 {
+                let cov = cov_for(x, y, &f);
+                if cov <= 0.001 {
+                    continue;
+                }
+                let sx0 = ((x as f32 - x0) * scale).clamp(0.0, iw as f32);
+                let sx1 = ((x as f32 + 1.0 - x0) * scale).clamp(0.0, iw as f32);
+                let sy0 = ((y as f32 - y0) * scale).clamp(0.0, ih as f32);
+                let sy1 = ((y as f32 + 1.0 - y0) * scale).clamp(0.0, ih as f32);
+                if sx1 <= sx0 || sy1 <= sy0 {
+                    continue;
+                }
+                let ix0 = sx0.floor() as usize;
+                let ix1 = (sx1.ceil() as usize).min(iw);
+                let iy0 = sy0.floor() as usize;
+                let iy1 = (sy1.ceil() as usize).min(ih);
+                let mut r = 0.0f32;
+                let mut g = 0.0f32;
+                let mut b = 0.0f32;
+                let mut a = 0.0f32;
+                let mut wsum = 0.0f32;
+                for sy in iy0..iy1 {
+                    let wy = ((sy as f32 + 1.0).min(sy1) - (sy as f32).max(sy0)).max(0.0);
+                    for sx in ix0..ix1 {
+                        let wx = ((sx as f32 + 1.0).min(sx1) - (sx as f32).max(sx0)).max(0.0);
+                        let w = wx * wy;
+                        if w <= 0.0 {
+                            continue;
+                        }
+                        let o = (sy * iw + sx) * 4;
+                        let sa = HEADER_ICON[o + 3] as f32 / 255.0;
+                        r += HEADER_ICON[o] as f32 * w * sa;
+                        g += HEADER_ICON[o + 1] as f32 * w * sa;
+                        b += HEADER_ICON[o + 2] as f32 * w * sa;
+                        a += w * sa;
+                        wsum += w;
+                    }
+                }
+                if wsum <= 0.0 || a <= 0.0001 {
+                    continue;
+                }
+                let col = [
+                    (r / a).round().clamp(0.0, 255.0) as u8,
+                    (g / a).round().clamp(0.0, 255.0) as u8,
+                    (b / a).round().clamp(0.0, 255.0) as u8,
+                ];
+                self.blend(x, y, col, (a / wsum) * cov);
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -644,9 +731,13 @@ struct Fonts {
     h3_semi: HFONT,
     status: HFONT,
     btn: HFONT,
+    btn_small: HFONT,
+    pill: HFONT,
     overlay: HFONT,
     edit_fa: HFONT,
     edit_en: HFONT,
+    prev_fa: HFONT,
+    prev_en: HFONT,
     popup: HFONT,
     popup_sel: HFONT,
 }
@@ -681,9 +772,13 @@ unsafe fn make_fonts(s: f32) -> Fonts {
         h3_semi: make_font(12.5, FW_SEMIBOLD.0 as i32, s, seg),
         status: make_font(14.5, FW_NORMAL.0 as i32, s, seg),
         btn: make_font(13.5, FW_SEMIBOLD.0 as i32, s, seg),
+        btn_small: make_font(11.5, FW_SEMIBOLD.0 as i32, s, seg),
+        pill: make_font(10.0, FW_SEMIBOLD.0 as i32, s, seg),
         overlay: make_font(14.0, FW_SEMIBOLD.0 as i32, s, seg),
         edit_fa: make_font(14.0, FW_NORMAL.0 as i32, s, vaz),
         edit_en: make_font(14.0, FW_NORMAL.0 as i32, s, seg),
+        prev_fa: make_font(12.5, FW_NORMAL.0 as i32, s, vaz),
+        prev_en: make_font(12.5, FW_NORMAL.0 as i32, s, seg),
         popup: make_font(13.5, FW_NORMAL.0 as i32, s, seg),
         popup_sel: make_font(13.5, FW_SEMIBOLD.0 as i32, s, seg),
     }
@@ -691,8 +786,8 @@ unsafe fn make_fonts(s: f32) -> Fonts {
 
 unsafe fn delete_fonts(f: &Fonts) {
     for h in [
-        f.title, f.small, f.h3, f.h3_semi, f.status, f.btn, f.overlay, f.edit_fa, f.edit_en,
-        f.popup, f.popup_sel,
+        f.title, f.small, f.h3, f.h3_semi, f.status, f.btn, f.btn_small, f.pill, f.overlay,
+        f.edit_fa, f.edit_en, f.prev_fa, f.prev_en, f.popup, f.popup_sel,
     ] {
         let _ = DeleteObject(h);
     }
@@ -718,11 +813,15 @@ unsafe fn load_embedded_fonts() {
 enum Hit {
     None,
     Toggle,
+    ToggleStartup,
+    HistoryBtn,
+    UpdateLink,
     CopyPill,
     BtnPaste,
     BtnCopy,
     LangDD,
     HotkeyDD,
+    MicDD,
 }
 
 struct UiCtx {
@@ -750,8 +849,16 @@ struct UiCtx {
     mouse_x: i32,
     mouse_y: i32,
     tracking: bool,
-    popup_kind: u8, // 0 = closed, 1 = language, 2 = hotkey
+    popup_kind: u8, // 0 = closed, 1 = language, 2 = hotkey, 3 = microphone
     popup_hover: i32,
+    // View: 0 = main settings screen, 1 = history screen
+    view: u8,
+    mic_items: Vec<String>,
+    history: Vec<crate::history::Entry>,
+    history_scroll: usize,
+    history_copied: Option<(usize, Instant)>,
+    hist_hover: i32,
+    hist_pressed: i32,
 }
 
 thread_local! {
@@ -774,6 +881,9 @@ struct Snap {
     lang: LangChoice,
     hotkey: HotkeyChoice,
     auto_paste: bool,
+    start_with_windows: bool,
+    mic: String,
+    update: UpdateState,
     dl_file: String,
     dl_detail: String,
     dl_frac: f32,
@@ -792,6 +902,9 @@ fn snap(state: &Arc<Mutex<AppState>>) -> Snap {
         lang: st.lang,
         hotkey: st.hotkey,
         auto_paste: st.auto_paste,
+        start_with_windows: st.start_with_windows,
+        mic: st.mic.clone(),
+        update: st.update.clone(),
         dl_file: st.dl_file.clone(),
         dl_detail: st.dl_detail.clone(),
         dl_frac: st.dl_frac,
@@ -833,11 +946,21 @@ fn load_ico(size: i32) -> Option<HICON> {
 const LANG_ITEMS: [&str; 3] = ["Persian (default)", "English", "Auto (Persian / English)"];
 const HOTKEY_ITEMS: [&str; 4] = ["Left Alt (default)", "Right Alt", "Ctrl + Space", "F8"];
 
-fn popup_items(kind: u8) -> &'static [&'static str] {
-    if kind == 1 {
-        &LANG_ITEMS
-    } else {
-        &HOTKEY_ITEMS
+fn popup_count(ctx: &UiCtx, kind: u8) -> usize {
+    match kind {
+        1 => LANG_ITEMS.len(),
+        2 => HOTKEY_ITEMS.len(),
+        3 => ctx.mic_items.len(),
+        _ => 0,
+    }
+}
+
+fn popup_item(ctx: &UiCtx, kind: u8, i: usize) -> &str {
+    match kind {
+        1 => LANG_ITEMS.get(i).copied().unwrap_or(""),
+        2 => HOTKEY_ITEMS.get(i).copied().unwrap_or(""),
+        3 => ctx.mic_items.get(i).map(|s| s.as_str()).unwrap_or(""),
+        _ => "",
     }
 }
 
@@ -977,15 +1100,16 @@ fn build_main_canvas(
 
     let s = l.s;
 
-    // Header logo dot with soft halo
-    let (lx, ly) = (l.f(33.0), l.f(33.0));
-    cv.glow_dot(lx, ly, 8.5 * s, 22.0 * s, C_ACCENT_TOP, 0.30, 1.0);
+    // Header: approved Nava icon tile (brushed silver ribbon on matte obsidian)
+    draw_brand_tile(&mut cv, l);
+    // History chip (top-right, next to the version badge)
+    draw_history_chip(&mut cv, l, false, hover == Hit::HistoryBtn, pressed == Hit::HistoryBtn);
 
     // Cards with soft shadows + hairline borders + top highlight
     let cards: [((f32, f32, f32, f32), f32); 3] = [
         ((16.0, 88.0, 464.0, 220.0), 14.0),
-        ((16.0, 232.0, 464.0, 388.0), 14.0),
-        ((16.0, 400.0, 464.0, 548.0), 14.0),
+        ((16.0, 232.0, 464.0, 480.0), 14.0),
+        ((16.0, 492.0, 464.0, 640.0), 14.0),
     ];
     for ((cx0, cy0, cx1, cy1), rad) in cards {
         let (x0, y0, x1, y1) = l.fr(cx0, cy0, cx1, cy1);
@@ -1037,10 +1161,11 @@ fn build_main_canvas(
         }
     }
 
-    // --- Card 2: dropdown boxes + toggle ---
-    let dd_rects: [(f32, f32, f32, f32, bool, bool, Hit); 2] = [
+    // --- Card 2: dropdown boxes + toggles ---
+    let dd_rects: [(f32, f32, f32, f32, bool, bool, Hit); 3] = [
         (146.0, 244.0, 448.0, 282.0, popup_kind == 1, hover == Hit::LangDD, Hit::LangDD),
         (146.0, 290.0, 448.0, 328.0, popup_kind == 2, hover == Hit::HotkeyDD, Hit::HotkeyDD),
+        (146.0, 336.0, 448.0, 374.0, popup_kind == 3, hover == Hit::MicDD, Hit::MicDD),
     ];
     for (dx0, dy0, dx1, dy1, open, hov, hit) in dd_rects {
         let (x0, y0, x1, y1) = l.fr(dx0, dy0, dx1, dy1);
@@ -1070,43 +1195,27 @@ fn build_main_canvas(
         cv.chevron(chx, chy, 4.5 * s, 2.2 * s, 1.7 * s, C_TEXT_DIM, 1.0);
     }
 
-    // Toggle
-    {
-        let (x0, y0, x1, y1) = l.fr(396.0, 344.0, 448.0, 374.0);
-        let h = y1 - y0;
-        let rad = h * 0.5;
-        let hov = hover == Hit::Toggle;
-        let pressed = pressed == Hit::Toggle;
-        let track_a = if sn.auto_paste { 1.0 } else { 1.0 };
-        let (top, bot) = if sn.auto_paste {
-            if pressed {
-                ([64, 120, 225], [38, 92, 200])
-            } else if hov {
-                ([92, 155, 255], [58, 122, 240])
-            } else {
-                (C_ACCENT_TOP, C_ACCENT_BOT)
-            }
-        } else if hov {
-            ([56, 66, 84], [48, 57, 72])
-        } else {
-            (C_TRACK_OFF, [36, 43, 55])
-        };
-        cv.round_rect(x0, y0, x1, y1, rad, top, bot, track_a);
-        cv.round_rect_stroke(x0, y0, x1, y1, rad, 1.0 * s.max(1.0), [0, 0, 0], 0.35);
-        cv.hline_fade(x0 + rad, x1 - rad, y0 + 1.2 * s, 1.0 * s, [0, 0, 0], 0.28, 12.0 * s);
-        let pad = 3.2 * s;
-        let tr = rad - pad;
-        let tcx = if sn.auto_paste { x1 - pad - tr } else { x0 + pad + tr };
-        let tcy = (y0 + y1) * 0.5;
-        // thumb shadow
-        cv.shadow_round_rect(tcx - tr, tcy - tr + 1.5 * s, tcx + tr, tcy + tr + 1.5 * s, tr, 3.5 * s, [0, 0, 0], 0.45);
-        cv.round_rect(tcx - tr, tcy - tr, tcx + tr, tcy + tr, tr, [250, 251, 254], [222, 228, 238], 1.0);
-        cv.glow_dot(tcx - tr * 0.25, tcy - tr * 0.35, tr * 0.42, tr * 0.9, [255, 255, 255], 0.35, 0.0);
-    }
+    // Toggles: Auto-paste + Start with Windows
+    draw_toggle(
+        &mut cv,
+        l.fr(396.0, 390.0, 448.0, 420.0),
+        sn.auto_paste,
+        hover == Hit::Toggle,
+        pressed == Hit::Toggle,
+        s,
+    );
+    draw_toggle(
+        &mut cv,
+        l.fr(396.0, 436.0, 448.0, 466.0),
+        sn.start_with_windows,
+        hover == Hit::ToggleStartup,
+        pressed == Hit::ToggleStartup,
+        s,
+    );
 
     // --- Card 3: recessed transcript box ---
     {
-        let (x0, y0, x1, y1) = l.fr(28.0, 440.0, 452.0, 536.0);
+        let (x0, y0, x1, y1) = l.fr(28.0, 532.0, 452.0, 628.0);
         let r = 10.0 * s;
         cv.round_rect(x0, y0, x1, y1, r, C_EDIT_BG, C_EDIT_BG, 1.0);
         cv.round_rect_stroke(x0, y0, x1, y1, r, (1.0 * s).max(1.0), C_EDIT_BORDER, 1.0);
@@ -1115,7 +1224,7 @@ fn build_main_canvas(
         let _ = edit_visible;
 
         // Copy pill
-        let (px0, py0, px1, py1) = l.fr(368.0, 408.0, 448.0, 436.0);
+        let (px0, py0, px1, py1) = l.fr(368.0, 500.0, 448.0, 528.0);
         let pr = (py1 - py0) * 0.5;
         draw_secondary_button(
             &mut cv,
@@ -1133,7 +1242,7 @@ fn build_main_canvas(
 
     // --- Bottom action buttons ---
     {
-        let (x0, y0, x1, y1) = l.fr(16.0, 560.0, 236.0, 602.0);
+        let (x0, y0, x1, y1) = l.fr(16.0, 652.0, 236.0, 694.0);
         let r = (y1 - y0) * 0.5;
         let hov = hover == Hit::BtnPaste;
         let btn_pressed = pressed == Hit::BtnPaste;
@@ -1151,7 +1260,7 @@ fn build_main_canvas(
         cv.round_rect_stroke(x0, y0, x1, y1, r, (1.0 * s).max(1.0), [255, 255, 255], 0.14);
         cv.hline_fade(x0 + r, x1 - r, y0 + 1.6 * s, 1.2 * s, [255, 255, 255], 0.40, 30.0 * s);
 
-        let (sx0, sy0, sx1, sy1) = l.fr(244.0, 560.0, 464.0, 602.0);
+        let (sx0, sy0, sx1, sy1) = l.fr(244.0, 652.0, 464.0, 694.0);
         draw_secondary_button(
             &mut cv,
             sx0,
@@ -1167,6 +1276,81 @@ fn build_main_canvas(
     }
 
     cv
+}
+
+/// Header brand tile: the approved Nava icon drawn as a crisp rounded square.
+fn draw_brand_tile(cv: &mut Canvas, l: &Layout) {
+    let s = l.s;
+    // soft accent halo behind the tile
+    cv.glow_dot(l.f(32.0), l.f(32.0), 2.0 * s, 26.0 * s, C_ACCENT_TOP, 0.10, 0.0);
+    let (ix0, iy0, ix1, iy1) = l.fr(17.0, 17.0, 47.0, 47.0);
+    let r = 6.5 * s;
+    cv.shadow_round_rect(ix0, iy0 + 2.5 * s, ix1, iy1 + 2.5 * s, r, 10.0 * s, [0, 0, 0], 0.55);
+    cv.icon_rounded(ix0, iy0, ix1 - ix0, r);
+    cv.round_rect_stroke(ix0, iy0, ix1, iy1, r, (1.0 * s).max(1.0), [64, 72, 90], 0.85);
+    cv.round_rect_stroke(
+        ix0 + 1.2 * s,
+        iy0 + 1.2 * s,
+        ix1 - 1.2 * s,
+        iy1 - 1.2 * s,
+        (r - 1.2 * s).max(0.0),
+        (1.0 * s).max(1.0),
+        [255, 255, 255],
+        0.05,
+    );
+}
+
+/// Compact "History" chip in the header (inactive while on the main screen, lit while in History).
+fn draw_history_chip(cv: &mut Canvas, l: &Layout, active: bool, hov: bool, pressed: bool) {
+    let s = l.s;
+    let (x0, y0, x1, y1) = l.fr(302.0, 16.0, 374.0, 44.0);
+    let r = (y1 - y0) * 0.5;
+    if active {
+        cv.shadow_round_rect(x0, y0 + 2.0 * s, x1, y1 + 2.0 * s, r, 8.0 * s, [0, 0, 0], 0.32);
+        cv.round_rect(x0, y0, x1, y1, r, [34, 52, 92], [25, 38, 70], 1.0);
+        cv.round_rect_stroke(x0, y0, x1, y1, r, (1.0 * s).max(1.0), [80, 120, 188], 1.0);
+        cv.hline_fade(x0 + r, x1 - r, y0 + 1.4 * s, (1.0 * s).max(1.0), [255, 255, 255], 0.12, 20.0 * s);
+    } else {
+        draw_secondary_button(cv, x0, y0, x1, y1, r, hov, pressed, true, s);
+    }
+}
+
+/// The v1.1.0 dark luxury toggle switch (anti-aliased track + shaded thumb).
+fn draw_toggle(
+    cv: &mut Canvas,
+    rect: (f32, f32, f32, f32),
+    on: bool,
+    hov: bool,
+    pressed: bool,
+    s: f32,
+) {
+    let (x0, y0, x1, y1) = rect;
+    let h = y1 - y0;
+    let rad = h * 0.5;
+    let (top, bot) = if on {
+        if pressed {
+            ([64, 120, 225], [38, 92, 200])
+        } else if hov {
+            ([92, 155, 255], [58, 122, 240])
+        } else {
+            (C_ACCENT_TOP, C_ACCENT_BOT)
+        }
+    } else if hov {
+        ([56, 66, 84], [48, 57, 72])
+    } else {
+        (C_TRACK_OFF, [36, 43, 55])
+    };
+    cv.round_rect(x0, y0, x1, y1, rad, top, bot, 1.0);
+    cv.round_rect_stroke(x0, y0, x1, y1, rad, 1.0 * s.max(1.0), [0, 0, 0], 0.35);
+    cv.hline_fade(x0 + rad, x1 - rad, y0 + 1.2 * s, 1.0 * s, [0, 0, 0], 0.28, 12.0 * s);
+    let pad = 3.2 * s;
+    let tr = rad - pad;
+    let tcx = if on { x1 - pad - tr } else { x0 + pad + tr };
+    let tcy = (y0 + y1) * 0.5;
+    // thumb shadow
+    cv.shadow_round_rect(tcx - tr, tcy - tr + 1.5 * s, tcx + tr, tcy + tr + 1.5 * s, tr, 3.5 * s, [0, 0, 0], 0.45);
+    cv.round_rect(tcx - tr, tcy - tr, tcx + tr, tcy + tr, tr, [250, 251, 254], [222, 228, 238], 1.0);
+    cv.glow_dot(tcx - tr * 0.25, tcy - tr * 0.35, tr * 0.42, tr * 0.9, [255, 255, 255], 0.35, 0.0);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1201,7 +1385,11 @@ unsafe fn paint(hwnd: HWND) {
     let painted = try_with_ui(|ctx| {
         let mut ps = PAINTSTRUCT::default();
         let hdc = BeginPaint(hwnd, &mut ps);
-        paint_main_inner(ctx, hdc);
+        if ctx.view == 1 {
+            paint_history_inner(ctx, hdc);
+        } else {
+            paint_main_inner(ctx, hdc);
+        }
         let _ = EndPaint(hwnd, &ps);
     });
     if painted.is_none() {
@@ -1238,47 +1426,7 @@ unsafe fn paint_main_inner(ctx: &UiCtx, hdc: HDC) {
     let f = &ctx.fonts;
 
     // Header
-    draw_text(
-        mem,
-        "N",
-        l.rect(24, 22, 42, 44),
-        f.h3_semi,
-        [255, 255, 255],
-        DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
-    );
-    draw_text(
-        mem,
-        "Nava",
-        l.rect(52, 14, 240, 54),
-        f.title,
-        C_TEXT,
-        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
-    );
-    draw_text(
-        mem,
-        "Persian · English · offline",
-        l.rect(126, 22, 340, 46),
-        f.small,
-        C_TEXT_MUTE,
-        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
-    );
-    let ver = version_badge();
-    draw_text(
-        mem,
-        &ver,
-        l.rect(380, 20, 456, 46),
-        f.small,
-        C_TEXT_MUTE,
-        DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
-    );
-    draw_text(
-        mem,
-        "Hold, speak, release — text pastes right where you type.",
-        l.rect(24, 56, 458, 78),
-        f.h3,
-        C_TEXT_DIM,
-        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
-    );
+    draw_header_text(mem, ctx, &sn, &l, f);
 
     // Card 1 — STATUS
     draw_text(
@@ -1328,6 +1476,27 @@ unsafe fn paint_main_inner(ctx: &UiCtx, hdc: HDC) {
         C_TEXT_MUTE,
         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
     );
+    draw_text(
+        mem,
+        "MICROPHONE",
+        l.rect(32, 346, 144, 364),
+        f.small,
+        C_TEXT_MUTE,
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+    );
+    let mic_text = if sn.mic.trim().is_empty() {
+        MIC_DEFAULT_LABEL.to_string()
+    } else {
+        sn.mic.clone()
+    };
+    draw_text(
+        mem,
+        &mic_text,
+        l.rect(162, 336, 422, 374),
+        f.h3,
+        C_TEXT,
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+    );
     let lang_text = match sn.lang {
         LangChoice::Fa => LANG_ITEMS[0],
         LangChoice::En => LANG_ITEMS[1],
@@ -1358,7 +1527,15 @@ unsafe fn paint_main_inner(ctx: &UiCtx, hdc: HDC) {
     draw_text(
         mem,
         "Auto-paste (Ctrl+V) after transcription",
-        l.rect(32, 342, 388, 376),
+        l.rect(32, 388, 388, 422),
+        f.h3,
+        C_TEXT_DIM,
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+    );
+    draw_text(
+        mem,
+        "Start with Windows",
+        l.rect(32, 434, 388, 468),
         f.h3,
         C_TEXT_DIM,
         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
@@ -1368,7 +1545,7 @@ unsafe fn paint_main_inner(ctx: &UiCtx, hdc: HDC) {
     draw_text(
         mem,
         "LAST TRANSCRIPT",
-        l.rect(32, 410, 320, 428),
+        l.rect(32, 502, 320, 520),
         f.small,
         C_TEXT_MUTE,
         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
@@ -1377,7 +1554,7 @@ unsafe fn paint_main_inner(ctx: &UiCtx, hdc: HDC) {
     draw_text(
         mem,
         "Copy",
-        l.rect(368, 408, 448, 436),
+        l.rect(368, 500, 448, 528),
         f.h3_semi,
         if copy_enabled { C_TEXT } else { C_TEXT_MUTE },
         DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
@@ -1386,7 +1563,7 @@ unsafe fn paint_main_inner(ctx: &UiCtx, hdc: HDC) {
         draw_text(
             mem,
             "Your transcript appears here…",
-            l.rect(36, 440, 444, 536),
+            l.rect(36, 532, 444, 628),
             f.h3,
             C_TEXT_MUTE,
             DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
@@ -1397,7 +1574,7 @@ unsafe fn paint_main_inner(ctx: &UiCtx, hdc: HDC) {
     draw_text(
         mem,
         "Paste again  ·  Ctrl+Shift+V",
-        l.rect(16, 560, 236, 602),
+        l.rect(16, 652, 236, 694),
         f.btn,
         [255, 255, 255],
         DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
@@ -1405,19 +1582,434 @@ unsafe fn paint_main_inner(ctx: &UiCtx, hdc: HDC) {
     draw_text(
         mem,
         "Copy last text",
-        l.rect(244, 560, 464, 602),
+        l.rect(244, 652, 464, 694),
         f.btn,
         C_TEXT,
         DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
     );
+
+    // Footer: tray hint + "Check for updates" link
+    draw_footer_text(mem, &sn, &l, f, ctx.hover == Hit::UpdateLink);
+
+    let _ = BitBlt(hdc, 0, 0, cw, ch, mem, 0, 0, SRCCOPY);
+    backbuf_free(buf);
+}
+
+// ---------------------------------------------------------------------------
+// Shared header / footer text
+// ---------------------------------------------------------------------------
+
+unsafe fn draw_header_text(mem: HDC, ctx: &UiCtx, _sn: &Snap, l: &Layout, f: &Fonts) {
+    draw_text(
+        mem,
+        "Nava",
+        l.rect(52, 14, 240, 54),
+        f.title,
+        C_TEXT,
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+    );
+    draw_text(
+        mem,
+        "Persian · English · offline",
+        l.rect(126, 22, 298, 46),
+        f.small,
+        C_TEXT_MUTE,
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+    );
+    let ver = version_badge();
+    draw_text(
+        mem,
+        &ver,
+        l.rect(380, 20, 456, 46),
+        f.small,
+        C_TEXT_MUTE,
+        DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+    );
+    let active = ctx.view == 1;
+    draw_text(
+        mem,
+        "History",
+        l.rect(302, 16, 374, 44),
+        f.h3_semi,
+        if active { [255, 255, 255] } else { C_TEXT },
+        DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+    );
+    draw_text(
+        mem,
+        "Hold, speak, release — text pastes right where you type.",
+        l.rect(24, 56, 458, 78),
+        f.h3,
+        C_TEXT_DIM,
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+    );
+}
+
+fn update_link_label(up: &UpdateState) -> (String, [u8; 3]) {
+    match up {
+        UpdateState::Idle => ("Check for updates".to_string(), C_TEXT_DIM),
+        UpdateState::Checking => ("Checking for updates…".to_string(), C_TEXT_MUTE),
+        UpdateState::Available { version, .. } => (
+            format!("Update available: v{version} — Click to download"),
+            [140, 178, 255],
+        ),
+        UpdateState::UpToDate(v) => (format!("You're up to date (v{v}) ✓"), C_EMERALD),
+        UpdateState::SignIn { .. } => ("Releases page (sign in to GitHub)".to_string(), C_AMBER),
+        UpdateState::Error => ("Couldn't check for updates — try again".to_string(), C_CORAL),
+    }
+}
+
+unsafe fn draw_footer_text(mem: HDC, sn: &Snap, l: &Layout, f: &Fonts, update_hover: bool) {
     draw_text(
         mem,
         "Closing this window keeps Nava in the tray  ·  Quit from the tray icon",
-        l.rect(16, 608, 464, 632),
+        l.rect(16, 700, 464, 722),
         f.small,
         C_TEXT_MUTE,
         DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
     );
+    let (label, base_col) = update_link_label(&sn.update);
+    let col = match (&sn.update, update_hover) {
+        (UpdateState::Idle, true) => C_TEXT,
+        (UpdateState::Available { .. }, true) => [190, 212, 255],
+        _ => base_col,
+    };
+    draw_text(
+        mem,
+        &label,
+        l.rect(16, 726, 464, 748),
+        f.small,
+        col,
+        DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// History view
+// ---------------------------------------------------------------------------
+
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+unsafe fn unix_to_local(ts: i64) -> SYSTEMTIME {
+    let days = ts.div_euclid(86400);
+    let secs = ts.rem_euclid(86400);
+    let (y, m, d) = civil_from_days(days);
+    let utc = SYSTEMTIME {
+        wYear: y.clamp(1601, 30827) as u16,
+        wMonth: m.clamp(1, 12) as u16,
+        wDayOfWeek: 0,
+        wDay: d.clamp(1, 31) as u16,
+        wHour: (secs / 3600) as u16,
+        wMinute: ((secs % 3600) / 60) as u16,
+        wSecond: (secs % 60) as u16,
+        wMilliseconds: 0,
+    };
+    let mut local = utc;
+    let _ = SystemTimeToTzSpecificLocalTime(None, &utc, &mut local);
+    local
+}
+
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/// "Today 21:58" / "Yesterday 14:12" / "Dec 28, 14:12" (local time).
+unsafe fn format_history_time(ts: i64) -> String {
+    let local = unix_to_local(ts);
+    let now = GetLocalTime();
+    let local_day = days_from_civil(local.wYear as i64, local.wMonth as i64, local.wDay as i64);
+    let today = days_from_civil(now.wYear as i64, now.wMonth as i64, now.wDay as i64);
+    let hm = format!("{:02}:{:02}", local.wHour, local.wMinute);
+    if local_day == today {
+        format!("Today {hm}")
+    } else if local_day == today - 1 {
+        format!("Yesterday {hm}")
+    } else {
+        let mon = MONTHS
+            .get(local.wMonth.saturating_sub(1) as usize)
+            .copied()
+            .unwrap_or("");
+        format!("{mon} {}, {hm}", local.wDay)
+    }
+}
+
+fn build_history_canvas(cw: i32, ch: i32, ctx: &UiCtx, l: &Layout) -> Canvas {
+    let mut cv = Canvas::new(cw, ch, Some(C_BG_TOP));
+    cv.vgradient(C_BG_TOP, C_BG_BOT);
+    cv.top_glow(cw as f32 * 0.5, -40.0 * l.s, cw as f32 * 0.85, [70, 120, 220], 0.11);
+    let s = l.s;
+
+    draw_brand_tile(&mut cv, l);
+    draw_history_chip(&mut cv, l, true, false, false);
+
+    // History card
+    let (x0, y0, x1, y1) = l.fr(16.0, 88.0, 464.0, 640.0);
+    let r = 14.0 * s;
+    cv.shadow_round_rect(x0, y0 + 5.0 * s, x1, y1 + 5.0 * s, r, 16.0 * s, [0, 0, 0], 0.45);
+    cv.round_rect(x0, y0, x1, y1, r, C_CARD, C_CARD, 1.0);
+    cv.round_rect_stroke(x0, y0, x1, y1, r, (1.0 * s).max(1.0), C_CARD_BORDER, 1.0);
+    cv.hline_fade(x0 + r, x1 - r, y0 + 1.4 * s, (1.0 * s).max(1.0), [255, 255, 255], 0.06, 36.0 * s);
+
+    let total = ctx.history.len();
+    let scroll = ctx.history_scroll.min(total.saturating_sub(1));
+    let visible = HIST_VISIBLE.min(total.saturating_sub(scroll));
+    let now_i = Instant::now();
+
+    for i in 0..visible {
+        let idx = scroll + i;
+        if idx >= total {
+            break;
+        }
+        let ry = HIST_TOP + i as f32 * HIST_ROW_PITCH;
+        let (rx0, ry0, rx1, ry1) = l.fr(28.0, ry, 452.0, ry + HIST_ROW_H);
+        let rr = 10.0 * s;
+        cv.shadow_round_rect(rx0, ry0 + 2.0 * s, rx1, ry1 + 2.0 * s, rr, 8.0 * s, [0, 0, 0], 0.24);
+        cv.round_rect(rx0, ry0, rx1, ry1, rr, [25, 30, 41], [21, 26, 36], 1.0);
+        cv.round_rect_stroke(rx0, ry0, rx1, ry1, rr, (1.0 * s).max(1.0), C_EDIT_BORDER, 1.0);
+        cv.hline_fade(rx0 + rr, rx1 - rr, ry0 + 1.3 * s, (1.0 * s).max(1.0), [255, 255, 255], 0.05, 20.0 * s);
+
+        // language pill (FA / EN)
+        let is_fa = ctx.history[idx].lang.eq_ignore_ascii_case("fa");
+        let (px0, py0, px1, py1) = l.fr(40.0, ry + 10.0, 68.0, ry + 26.0);
+        let pr = (py1 - py0) * 0.5;
+        if is_fa {
+            cv.round_rect(px0, py0, px1, py1, pr, [44, 68, 122], [36, 56, 104], 1.0);
+            cv.round_rect_stroke(px0, py0, px1, py1, pr, (1.0 * s).max(1.0), [76, 110, 178], 0.85);
+        } else {
+            cv.round_rect(px0, py0, px1, py1, pr, [30, 68, 58], [24, 56, 48], 1.0);
+            cv.round_rect_stroke(px0, py0, px1, py1, pr, (1.0 * s).max(1.0), [52, 116, 96], 0.85);
+        }
+
+        // per-row Copy pill
+        let (bx0, by0, bx1, by1) = l.fr(376.0, ry + 8.0, 444.0, ry + 34.0);
+        let br = (by1 - by0) * 0.5;
+        let copied = matches!(ctx.history_copied, Some((ci, until)) if ci == idx && now_i < until);
+        let hov = ctx.hist_hover == idx as i32;
+        let pressed = ctx.hist_pressed == idx as i32;
+        let (top, bot) = if copied {
+            ([30, 74, 58], [24, 60, 48])
+        } else if pressed {
+            ([20, 25, 35], [16, 20, 28])
+        } else if hov {
+            ([37, 45, 61], [29, 36, 49])
+        } else {
+            (C_BTN_TOP, C_BTN_BOT)
+        };
+        cv.round_rect(bx0, by0, bx1, by1, br, top, bot, 1.0);
+        let border = if copied {
+            [52, 122, 96]
+        } else if hov {
+            [63, 78, 104]
+        } else {
+            C_BTN_BORDER
+        };
+        cv.round_rect_stroke(bx0, by0, bx1, by1, br, (1.0 * s).max(1.0), border, 1.0);
+    }
+
+    // Clear history (top-right inside the card)
+    let (cx0, cy0, cx1, cy1) = l.fr(352.0, 96.0, 448.0, 128.0);
+    draw_secondary_button(
+        &mut cv,
+        cx0,
+        cy0,
+        cx1,
+        cy1,
+        (cy1 - cy0) * 0.5,
+        ctx.hist_hover == -2,
+        ctx.hist_pressed == -2,
+        total > 0,
+        s,
+    );
+
+    // Scrollbar when the list overflows
+    if total > HIST_VISIBLE {
+        let list_h = HIST_VISIBLE as f32 * HIST_ROW_PITCH - (HIST_ROW_PITCH - HIST_ROW_H);
+        let (tx0, ty0, tx1, ty1) = l.fr(455.0, HIST_TOP, 459.0, HIST_TOP + list_h);
+        let tr = (tx1 - tx0) * 0.5;
+        cv.round_rect(tx0, ty0, tx1, ty1, tr, [30, 36, 48], [30, 36, 48], 1.0);
+        let track_h = ty1 - ty0;
+        let max_scroll = (total - HIST_VISIBLE) as f32;
+        let thumb_h = (track_h * HIST_VISIBLE as f32 / total as f32)
+            .max(24.0 * s)
+            .min(track_h);
+        let frac = (scroll as f32 / max_scroll.max(1.0)).clamp(0.0, 1.0);
+        let thumb_y = ty0 + (track_h - thumb_h) * frac;
+        cv.round_rect(tx0, thumb_y, tx1, thumb_y + thumb_h, tr, [78, 92, 116], [64, 76, 98], 1.0);
+    }
+
+    // Back button
+    let (bx0, by0, bx1, by1) = l.fr(16.0, 652.0, 464.0, 694.0);
+    draw_secondary_button(
+        &mut cv,
+        bx0,
+        by0,
+        bx1,
+        by1,
+        (by1 - by0) * 0.5,
+        ctx.hist_hover == -3,
+        ctx.hist_pressed == -3,
+        true,
+        s,
+    );
+
+    cv
+}
+
+unsafe fn paint_history_inner(ctx: &UiCtx, hdc: HDC) {
+    let mut rc = RECT::default();
+    let _ = GetClientRect(ctx.hwnd, &mut rc);
+    let (cw, ch) = (rc.right.max(1), rc.bottom.max(1));
+    let sn = snap(&ctx.state);
+    let l = ctx.layout;
+    let cv = build_history_canvas(cw, ch, ctx, &l);
+    let Some(buf) = backbuf_new(&cv) else {
+        return;
+    };
+    let mem = buf.mem;
+    let f = &ctx.fonts;
+
+    draw_header_text(mem, ctx, &sn, &l, f);
+
+    // Card title row
+    draw_text(
+        mem,
+        "HISTORY",
+        l.rect(32, 102, 200, 118),
+        f.small,
+        C_TEXT_MUTE,
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+    );
+    let total = ctx.history.len();
+    if total > 0 {
+        let count = if total == 1 {
+            "1 item".to_string()
+        } else {
+            format!("{total} items")
+        };
+        draw_text(
+            mem,
+            &count,
+            l.rect(200, 102, 340, 118),
+            f.small,
+            C_TEXT_MUTE,
+            DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+        );
+    }
+    draw_text(
+        mem,
+        "Clear history",
+        l.rect(352, 96, 448, 128),
+        f.h3_semi,
+        if total > 0 { C_TEXT } else { C_TEXT_MUTE },
+        DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+    );
+
+    let scroll = ctx.history_scroll.min(total.saturating_sub(1));
+    let visible = HIST_VISIBLE.min(total.saturating_sub(scroll));
+    let now_i = Instant::now();
+    if total == 0 {
+        draw_text(
+            mem,
+            "No transcripts yet.",
+            l.rect(32, 300, 448, 360),
+            f.h3,
+            C_TEXT_MUTE,
+            DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+        );
+    }
+    for i in 0..visible {
+        let idx = scroll + i;
+        if idx >= total {
+            break;
+        }
+        let e = &ctx.history[idx];
+        let ry = HIST_TOP + i as f32 * HIST_ROW_PITCH;
+        let is_fa = e.lang.eq_ignore_ascii_case("fa");
+        draw_text(
+            mem,
+            if is_fa { "FA" } else { "EN" },
+            l.rect(40, (ry + 10.0) as f64, 68, (ry + 26.0) as f64),
+            f.pill,
+            if is_fa { [168, 196, 255] } else { [140, 224, 190] },
+            DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+        );
+        let ts = format_history_time(e.ts);
+        draw_text(
+            mem,
+            &ts,
+            l.rect(76, (ry + 8.0) as f64, 330, (ry + 26.0) as f64),
+            f.small,
+            C_TEXT_DIM,
+            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+        );
+        let persian = has_persian(&e.text);
+        let (font, fmt) = if persian {
+            (
+                f.prev_fa,
+                DT_TOP | DT_RIGHT | DT_RTLREADING | DT_WORDBREAK | DT_WORD_ELLIPSIS | DT_NOPREFIX,
+            )
+        } else {
+            (
+                f.prev_en,
+                DT_LEFT | DT_TOP | DT_WORDBREAK | DT_WORD_ELLIPSIS | DT_NOPREFIX,
+            )
+        };
+        draw_text(
+            mem,
+            &e.text,
+            l.rect(40, (ry + 26.0) as f64, 368, (ry + 66.0) as f64),
+            font,
+            C_TEXT,
+            fmt,
+        );
+        let copied = matches!(ctx.history_copied, Some((ci, until)) if ci == idx && now_i < until);
+        draw_text(
+            mem,
+            if copied { "Copied ✓" } else { "Copy" },
+            l.rect(376, (ry + 8.0) as f64, 444, (ry + 34.0) as f64),
+            f.btn_small,
+            if copied { C_EMERALD } else { C_TEXT },
+            DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+        );
+    }
+
+    draw_text(
+        mem,
+        "Auto-deletes items older than 5 days.",
+        l.rect(32, 604, 448, 622),
+        f.small,
+        C_TEXT_MUTE,
+        DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+    );
+    draw_text(
+        mem,
+        "Back to Nava",
+        l.rect(16, 652, 464, 694),
+        f.btn,
+        C_TEXT,
+        DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+    );
+
+    draw_footer_text(mem, &sn, &l, f, ctx.hist_hover == -4);
 
     let _ = BitBlt(hdc, 0, 0, cw, ch, mem, 0, 0, SRCCOPY);
     backbuf_free(buf);
@@ -1528,8 +2120,8 @@ unsafe extern "system" fn overlay_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, 
 // Custom dropdown popup (layered window)
 // ---------------------------------------------------------------------------
 
-fn popup_win_size(kind: u8, s: f32) -> (i32, i32) {
-    let n = popup_items(kind).len() as f32;
+fn popup_win_size(n: usize, s: f32) -> (i32, i32) {
+    let n = n as f32;
     let pw = 302.0 * s;
     let ph = n * POPUP_ROW_H * s + 12.0 * s;
     let m = POPUP_SHADOW * s;
@@ -1568,12 +2160,27 @@ unsafe fn paint_popup_inner(ctx: &UiCtx, hwnd: HWND) {
     cv.round_rect_stroke(px0, py0, px1, py1, rad, (1.0 * s).max(1.0), [46, 56, 78], 1.0);
     cv.hline_fade(px0 + rad, px1 - rad, py0 + 1.5 * s, 1.0 * s, [255, 255, 255], 0.08, 24.0 * s);
 
-    let items = popup_items(kind);
+    let n = popup_count(ctx, kind);
     let sn = snap(&ctx.state);
-    let sel: usize = if kind == 1 { sn.lang as usize } else { sn.hotkey as usize };
+    let sel: usize = if kind == 1 {
+        sn.lang as usize
+    } else if kind == 2 {
+        sn.hotkey as usize
+    } else {
+        // Microphone: 0 = System default; if the saved device is not connected right now,
+        // "System default" is what recording would actually use, so it gets the check mark.
+        if sn.mic.trim().is_empty() {
+            0
+        } else {
+            ctx.mic_items
+                .iter()
+                .position(|d| d.eq_ignore_ascii_case(sn.mic.trim()))
+                .unwrap_or(0)
+        }
+    };
     let row_x0 = px0 + 6.0 * s;
     let row_x1 = px1 - 6.0 * s;
-    for (i, _item) in items.iter().enumerate() {
+    for i in 0..n {
         let ry0 = py0 + (6.0 + i as f32 * POPUP_ROW_H) * s;
         let ry1 = ry0 + 32.0 * s;
         if i == sel {
@@ -1590,7 +2197,8 @@ unsafe fn paint_popup_inner(ctx: &UiCtx, hwnd: HWND) {
     let Some(buf) = backbuf_new(&cv) else {
         return;
     };
-    for (i, item) in items.iter().enumerate() {
+    for i in 0..n {
+        let item = popup_item(ctx, kind, i);
         let ry0 = py0 + (6.0 + i as f32 * POPUP_ROW_H) * s;
         let ry1 = ry0 + 32.0 * s;
         let rect = RECT {
@@ -1647,13 +2255,26 @@ unsafe fn close_popup() {
 
 unsafe fn open_popup(kind: u8) {
     let _ = try_with_ui(|ctx| {
+        // Refresh the microphone list every time the dropdown opens, so headsets that were
+        // plugged/unplugged (or a Bluetooth headset switched on after launch) appear at once.
+        if kind == 3 {
+            ctx.mic_items.clear();
+            ctx.mic_items.push(MIC_DEFAULT_LABEL.to_string());
+            for d in crate::audio::list_input_devices() {
+                ctx.mic_items.push(d);
+            }
+        }
         let s = ctx.layout.s;
-        let n = popup_items(kind).len() as f32;
-        let _ = n;
-        let (pw, ph) = popup_win_size(kind, s);
+        let n = popup_count(ctx, kind);
+        let (pw, ph) = popup_win_size(n, s);
+        let anchor_y = match kind {
+            1 => 282.0,
+            2 => 328.0,
+            _ => 374.0,
+        };
         let mut origin = POINT {
             x: ctx.layout.i(146.0),
-            y: ctx.layout.i(if kind == 1 { 282.0 } else { 328.0 }) + ctx.layout.i(6.0),
+            y: ctx.layout.i(anchor_y) + ctx.layout.i(6.0),
         };
         let _ = ClientToScreen(ctx.hwnd, &mut origin);
         let mut work = RECT::default();
@@ -1701,7 +2322,7 @@ unsafe fn popup_hover_update(lparam: LPARAM) {
         let m = (POPUP_SHADOW * s).round() as f32;
         let ry = y as f32 - m - 6.0 * s;
         let idx = (ry / (POPUP_ROW_H * s)).floor() as i32;
-        let n = popup_items(kind).len() as i32;
+        let n = popup_count(ctx, kind) as i32;
         let local = ry - idx as f32 * POPUP_ROW_H * s;
         let hit = if ry >= 0.0 && idx >= 0 && idx < n && local <= 32.0 * s { idx } else { -1 };
         let _ = x;
@@ -1724,14 +2345,16 @@ unsafe fn popup_click(lparam: LPARAM) {
         let m = (POPUP_SHADOW * s).round() as f32;
         let ry = y as f32 - m - 6.0 * s;
         let idx = (ry / (POPUP_ROW_H * s)).floor() as i32;
-        let n = popup_items(kind).len() as i32;
+        let n = popup_count(ctx, kind) as i32;
         let local = ry - idx as f32 * POPUP_ROW_H * s;
         let _ = x;
         if ry >= 0.0 && idx >= 0 && idx < n && local <= 32.0 * s {
             if kind == 1 {
                 apply_lang(ctx, idx as usize);
-            } else {
+            } else if kind == 2 {
                 apply_hotkey(ctx, idx as usize);
+            } else {
+                apply_mic(ctx, idx as usize);
             }
             true
         } else {
@@ -1813,6 +2436,28 @@ fn apply_hotkey(ctx: &mut UiCtx, idx: usize) {
     }
 }
 
+fn apply_mic(ctx: &mut UiCtx, idx: usize) {
+    let name = if idx == 0 {
+        String::new()
+    } else {
+        ctx.mic_items.get(idx).cloned().unwrap_or_default()
+    };
+    let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+    st.mic = name.clone();
+    st.status_line = if name.is_empty() {
+        "Microphone: System default".to_string()
+    } else {
+        format!("Microphone: {name}")
+    };
+    save_settings(&st);
+    st.bump();
+    drop(st);
+    let h = ctx.hwnd;
+    unsafe {
+        let _ = InvalidateRect(h, None, false);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Transcript edit box
 // ---------------------------------------------------------------------------
@@ -1843,7 +2488,10 @@ unsafe fn apply_transcript(ctx: &mut UiCtx, text: &str) {
     let show = !text.is_empty();
     if show != ctx.edit_visible {
         ctx.edit_visible = show;
-        let _ = ShowWindow(ctx.h_edit, if show { SW_SHOW } else { SW_HIDE });
+        // While the History view is open the edit box stays hidden until we return.
+        if ctx.view == 0 {
+            let _ = ShowWindow(ctx.h_edit, if show { SW_SHOW } else { SW_HIDE });
+        }
     }
 }
 
@@ -1975,20 +2623,83 @@ unsafe fn on_command(wparam: WPARAM) {
 
 fn hit_test(l: &Layout, sn: &Snap, x: i32, y: i32) -> Hit {
     let _ = sn;
-    if l.contains(l.rect(396, 344, 448, 374), x, y) {
+    if l.contains(l.rect(396, 390, 448, 420), x, y) {
         Hit::Toggle
-    } else if l.contains(l.rect(368, 408, 448, 436), x, y) {
+    } else if l.contains(l.rect(396, 436, 448, 466), x, y) {
+        Hit::ToggleStartup
+    } else if l.contains(l.rect(302, 16, 374, 44), x, y) {
+        Hit::HistoryBtn
+    } else if l.contains(l.rect(16, 726, 464, 748), x, y) {
+        Hit::UpdateLink
+    } else if l.contains(l.rect(368, 500, 448, 528), x, y) {
         Hit::CopyPill
-    } else if l.contains(l.rect(16, 560, 236, 602), x, y) {
+    } else if l.contains(l.rect(16, 652, 236, 694), x, y) {
         Hit::BtnPaste
-    } else if l.contains(l.rect(244, 560, 464, 602), x, y) {
+    } else if l.contains(l.rect(244, 652, 464, 694), x, y) {
         Hit::BtnCopy
     } else if l.contains(l.rect(146, 244, 448, 282), x, y) {
         Hit::LangDD
     } else if l.contains(l.rect(146, 290, 448, 328), x, y) {
         Hit::HotkeyDD
+    } else if l.contains(l.rect(146, 336, 448, 374), x, y) {
+        Hit::MicDD
     } else {
         Hit::None
+    }
+}
+
+fn hit_test_history(l: &Layout, count: usize, scroll: usize, x: i32, y: i32) -> i32 {
+    if l.contains(l.rect(16, 726, 464, 748), x, y) {
+        return HIST_UPDATE;
+    }
+    if l.contains(l.rect(352, 96, 448, 128), x, y) {
+        return HIST_CLEAR;
+    }
+    if l.contains(l.rect(16, 652, 464, 694), x, y) {
+        return HIST_BACK;
+    }
+    let visible = HIST_VISIBLE.min(count.saturating_sub(scroll));
+    for i in 0..visible {
+        let ry = HIST_TOP + i as f32 * HIST_ROW_PITCH;
+        if l.contains(l.rect(376, (ry + 8.0) as f64, 444, (ry + 34.0) as f64), x, y) {
+            return (scroll + i) as i32;
+        }
+    }
+    HIST_NONE
+}
+
+unsafe fn do_update_link_click(ctx: &mut UiCtx) {
+    let cur = {
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.update.clone()
+    };
+    match cur {
+        UpdateState::Available { url, .. } | UpdateState::SignIn { url } => {
+            crate::update::open_url(&url);
+        }
+        UpdateState::Checking => {}
+        _ => {
+            {
+                let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.update = UpdateState::Checking;
+                st.bump();
+            }
+            crate::update::check_async(ctx.state.clone());
+        }
+    }
+    let _ = InvalidateRect(ctx.hwnd, None, false);
+}
+
+fn reload_history(ctx: &mut UiCtx) {
+    ctx.history = crate::history::load();
+    let max_scroll = ctx.history.len().saturating_sub(HIST_VISIBLE);
+    if ctx.history_scroll > max_scroll {
+        ctx.history_scroll = max_scroll;
+    }
+    if let Some((idx, _)) = ctx.history_copied {
+        if idx >= ctx.history.len() {
+            ctx.history_copied = None;
+        }
     }
 }
 
@@ -2008,6 +2719,14 @@ unsafe fn on_mouse_move(hwnd: HWND, lparam: LPARAM) {
         }
         ctx.mouse_x = x;
         ctx.mouse_y = y;
+        if ctx.view == 1 {
+            let h = hit_test_history(&ctx.layout, ctx.history.len(), ctx.history_scroll, x, y);
+            if h != ctx.hist_hover {
+                ctx.hist_hover = h;
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            return;
+        }
         let sn = snap(&ctx.state);
         let hit = hit_test(&ctx.layout, &sn, x, y);
         if hit != ctx.hover {
@@ -2020,6 +2739,14 @@ unsafe fn on_mouse_move(hwnd: HWND, lparam: LPARAM) {
 unsafe fn on_mouse_leave() {
     let _ = try_with_ui(|ctx| {
         ctx.tracking = false;
+        if ctx.view == 1 {
+            if ctx.hist_hover != HIST_NONE {
+                ctx.hist_hover = HIST_NONE;
+                let h = ctx.hwnd;
+                let _ = InvalidateRect(h, None, false);
+            }
+            return;
+        }
         if ctx.hover != Hit::None {
             ctx.hover = Hit::None;
             let h = ctx.hwnd;
@@ -2032,6 +2759,16 @@ unsafe fn on_lbutton_down(hwnd: HWND, lparam: LPARAM) {
     let x = (lparam.0 & 0xFFFF) as u16 as i16 as i32;
     let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
     let _ = try_with_ui(|ctx| {
+        if ctx.view == 1 {
+            let h = hit_test_history(&ctx.layout, ctx.history.len(), ctx.history_scroll, x, y);
+            ctx.hist_pressed = h;
+            ctx.hist_hover = h;
+            if h != HIST_NONE {
+                SetCapture(hwnd);
+            }
+            let _ = InvalidateRect(hwnd, None, false);
+            return;
+        }
         let sn = snap(&ctx.state);
         let hit = hit_test(&ctx.layout, &sn, x, y);
         ctx.pressed = hit;
@@ -2048,6 +2785,49 @@ unsafe fn on_lbutton_up(hwnd: HWND, lparam: LPARAM) {
     let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
     let mut open_kind: u8 = 0;
     let _ = try_with_ui(|ctx| {
+        if ctx.view == 1 {
+            let h = hit_test_history(&ctx.layout, ctx.history.len(), ctx.history_scroll, x, y);
+            let pressed = ctx.hist_pressed;
+            ctx.hist_pressed = HIST_NONE;
+            ctx.hist_hover = h;
+            let _ = InvalidateRect(hwnd, None, false);
+            if h == HIST_NONE || h != pressed {
+                return;
+            }
+            match h {
+                HIST_CLEAR => {
+                    crate::history::clear();
+                    ctx.history.clear();
+                    ctx.history_scroll = 0;
+                    ctx.history_copied = None;
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+                HIST_BACK => {
+                    ctx.view = 0;
+                    ctx.hist_hover = HIST_NONE;
+                    ctx.hist_pressed = HIST_NONE;
+                    let _ = ShowWindow(
+                        ctx.h_edit,
+                        if ctx.edit_visible { SW_SHOW } else { SW_HIDE },
+                    );
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+                HIST_UPDATE => do_update_link_click(ctx),
+                idx if idx >= 0 => {
+                    let idx = idx as usize;
+                    if let Some(e) = ctx.history.get(idx) {
+                        let text = e.text.clone();
+                        if crate::paste::set_clipboard_text(&text) {
+                            ctx.history_copied =
+                                Some((idx, Instant::now() + Duration::from_millis(1400)));
+                        }
+                    }
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+                _ => {}
+            }
+            return;
+        }
         let sn = snap(&ctx.state);
         let hit = hit_test(&ctx.layout, &sn, x, y);
         let pressed = ctx.pressed;
@@ -2069,6 +2849,42 @@ unsafe fn on_lbutton_up(hwnd: HWND, lparam: LPARAM) {
                 save_settings(&st);
                 st.bump();
             }
+            Hit::ToggleStartup => {
+                let was_on = {
+                    let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.start_with_windows
+                };
+                let res = if was_on {
+                    crate::startup::disable()
+                } else {
+                    crate::startup::enable()
+                };
+                let now_on = crate::startup::is_enabled();
+                let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.start_with_windows = now_on;
+                st.status_line = match res {
+                    Ok(()) => {
+                        if now_on {
+                            "Start with Windows enabled".into()
+                        } else {
+                            "Start with Windows disabled".into()
+                        }
+                    }
+                    Err(e) => format!("Startup setting failed: {e}"),
+                };
+                st.bump();
+            }
+            Hit::HistoryBtn => {
+                ctx.view = 1;
+                reload_history(ctx);
+                ctx.history_scroll = 0;
+                ctx.history_copied = None;
+                ctx.hist_hover = HIST_NONE;
+                ctx.hist_pressed = HIST_NONE;
+                let _ = ShowWindow(ctx.h_edit, SW_HIDE);
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            Hit::UpdateLink => do_update_link_click(ctx),
             Hit::CopyPill | Hit::BtnCopy => {
                 let _ = ctx.cmd_tx.send(EngineCmd::CopyLast);
             }
@@ -2077,6 +2893,7 @@ unsafe fn on_lbutton_up(hwnd: HWND, lparam: LPARAM) {
             }
             Hit::LangDD => open_kind = 1,
             Hit::HotkeyDD => open_kind = 2,
+            Hit::MicDD => open_kind = 3,
             Hit::None => {}
         }
     });
@@ -2094,6 +2911,16 @@ unsafe fn on_lbutton_up(hwnd: HWND, lparam: LPARAM) {
 
 fn tick(hwnd: HWND) {
     let _ = try_with_ui(|ctx| unsafe {
+        // The registry is the source of truth for "Start with Windows" (it can be changed
+        // from Task Manager → Startup apps while Nava is running).
+        {
+            let truth = crate::startup::is_enabled();
+            let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.start_with_windows != truth {
+                st.start_with_windows = truth;
+                st.bump();
+            }
+        }
         let sn = snap(&ctx.state);
         let mut repaint = false;
 
@@ -2105,7 +2932,16 @@ fn tick(hwnd: HWND) {
         if sn.last_text != ctx.last_transcript {
             ctx.last_transcript = sn.last_text.clone();
             apply_transcript(ctx, &sn.last_text);
+            if ctx.view == 1 {
+                reload_history(ctx);
+            }
             repaint = true;
+        }
+        if let Some((_, until)) = ctx.history_copied {
+            if Instant::now() >= until {
+                ctx.history_copied = None;
+                repaint = true;
+            }
         }
 
         // floating pill
@@ -2177,7 +3013,7 @@ unsafe fn rebuild_for_dpi(ctx: &mut UiCtx, dpi: u32) {
         WPARAM(0x0001 | 0x0002),
         LPARAM((pad << 16) | (pad & 0xFFFF)),
     );
-    let er = ctx.layout.rect(32, 444, 448, 532);
+    let er = ctx.layout.rect(32, 536, 448, 624);
     let _ = SetWindowPos(
         ctx.h_edit,
         None,
@@ -2274,6 +3110,23 @@ unsafe extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             on_lbutton_up(hwnd, lparam);
             LRESULT(0)
         }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let _ = try_with_ui(|ctx| {
+                if ctx.view == 1 && delta != 0 {
+                    let max_scroll = ctx.history.len().saturating_sub(HIST_VISIBLE);
+                    let step = if delta < 0 { 1 } else { -1 } * (delta.abs() / 120).max(1);
+                    let next =
+                        (ctx.history_scroll as i32 + step).clamp(0, max_scroll as i32) as usize;
+                    if next != ctx.history_scroll {
+                        ctx.history_scroll = next;
+                        ctx.history_copied = None;
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                }
+            });
+            LRESULT(0)
+        }
         WM_CAPTURECHANGED => {
             let _ = try_with_ui(|ctx| {
                 if ctx.pressed != Hit::None {
@@ -2352,11 +3205,30 @@ unsafe fn set_font(h: HWND, f: HFONT) {
     SendMessageW(h, WM_SETFONT, WPARAM(f.0 as usize), LPARAM(1));
 }
 
+/// Centre a window on the current monitor's work area; never put the title bar off-screen.
+unsafe fn center_window_rect(ww: i32, wh: i32) -> (i32, i32) {
+    let mut work = RECT::default();
+    let _ = SystemParametersInfoW(
+        SPI_GETWORKAREA,
+        0,
+        Some(&mut work as *mut RECT as *mut c_void),
+        SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+    );
+    if work.right <= work.left || work.bottom <= work.top {
+        let sw = GetSystemMetrics(SM_CXSCREEN);
+        let sh = GetSystemMetrics(SM_CYSCREEN);
+        return ((sw - ww) / 2, (sh - wh) / 2);
+    }
+    let x = work.left + ((work.right - work.left - ww) / 2).max(0);
+    let y = work.top + ((work.bottom - work.top - wh) / 2).max(0);
+    (x, y)
+}
+
 // ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
 
-pub fn run(state: Arc<Mutex<AppState>>, cmd_tx: Sender<EngineCmd>) {
+pub fn run(state: Arc<Mutex<AppState>>, cmd_tx: Sender<EngineCmd>, start_minimized: bool) {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         load_embedded_fonts();
@@ -2450,16 +3322,15 @@ pub fn run(state: Arc<Mutex<AppState>>, cmd_tx: Sender<EngineCmd>) {
         let _ = AdjustWindowRectExForDpi(&mut wr, style, false, exstyle, dpi_sys);
         let ww = wr.right - wr.left;
         let wh = wr.bottom - wr.top;
-        let sw = GetSystemMetrics(SM_CXSCREEN);
-        let sh = GetSystemMetrics(SM_CYSCREEN);
+        let (wx, wy) = center_window_rect(ww, wh);
         let wname = wide("Nava");
         let Ok(hwnd) = CreateWindowExW(
             exstyle,
             PCWSTR(cls_main.as_ptr()),
             PCWSTR(wname.as_ptr()),
             style,
-            (sw - ww) / 2,
-            (sh - wh) / 2,
+            wx,
+            wy,
             ww,
             wh,
             None,
@@ -2520,7 +3391,7 @@ pub fn run(state: Arc<Mutex<AppState>>, cmd_tx: Sender<EngineCmd>) {
 
         // Transcript edit box (hidden until there is text)
         let w_empty = wide("");
-        let er = layout.rect(32, 444, 448, 532);
+        let er = layout.rect(32, 536, 448, 624);
         let h_edit = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             w!("EDIT"),
@@ -2565,7 +3436,7 @@ pub fn run(state: Arc<Mutex<AppState>>, cmd_tx: Sender<EngineCmd>) {
             h_overlay,
             h_popup,
             icon_small,
-            balloon_shown: false,
+            balloon_shown: start_minimized,
             last_rev: u64::MAX,
             last_status: String::new(),
             last_transcript: String::new(),
@@ -2582,6 +3453,13 @@ pub fn run(state: Arc<Mutex<AppState>>, cmd_tx: Sender<EngineCmd>) {
             tracking: false,
             popup_kind: 0,
             popup_hover: -1,
+            view: 0,
+            mic_items: vec![MIC_DEFAULT_LABEL.to_string()],
+            history: Vec::new(),
+            history_scroll: 0,
+            history_copied: None,
+            hist_hover: HIST_NONE,
+            hist_pressed: HIST_NONE,
         };
         UI.with(|u| *u.borrow_mut() = Some(ctx));
 
@@ -2599,13 +3477,12 @@ pub fn run(state: Arc<Mutex<AppState>>, cmd_tx: Sender<EngineCmd>) {
                 let _ = AdjustWindowRectExForDpi(&mut wr, style, false, exstyle, dpi_win);
                 let ww = wr.right - wr.left;
                 let wh = wr.bottom - wr.top;
-                let sw = GetSystemMetrics(SM_CXSCREEN);
-                let sh = GetSystemMetrics(SM_CYSCREEN);
+                let (wx, wy) = center_window_rect(ww, wh);
                 let _ = SetWindowPos(
                     hwnd,
                     None,
-                    (sw - ww) / 2,
-                    (sh - wh) / 2,
+                    wx,
+                    wy,
                     ww,
                     wh,
                     SWP_NOZORDER | SWP_NOACTIVATE,
@@ -2618,9 +3495,13 @@ pub fn run(state: Arc<Mutex<AppState>>, cmd_tx: Sender<EngineCmd>) {
         });
 
         SetTimer(hwnd, TIMER_UI, 100, None);
-        let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = UpdateWindow(hwnd);
-        let _ = SetForegroundWindow(hwnd);
+        if !start_minimized {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = UpdateWindow(hwnd);
+            let _ = SetForegroundWindow(hwnd);
+        }
+        // When launched with --minimized (Windows login via "Start with Windows") the window
+        // stays hidden: no popup, no balloon — Nava just sits ready in the system tray.
         tick(hwnd);
 
         let mut msg = MSG::default();

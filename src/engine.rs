@@ -119,13 +119,27 @@ fn worker_main(state: Arc<Mutex<AppState>>, rx: Receiver<EngineCmd>) {
                 if !ok_phase || capture.is_some() {
                     continue;
                 }
-                match crate::audio::start_capture() {
+                let mic_pref = {
+                    let st = lock(&state);
+                    st.mic.trim().to_string()
+                };
+                let pref = if mic_pref.is_empty() {
+                    None
+                } else {
+                    Some(mic_pref.as_str())
+                };
+                match crate::audio::start_capture(pref) {
                     Ok(cap) => {
+                        let fell_back = cap.fell_back;
                         capture = Some(cap);
                         let mut st = lock(&state);
                         st.phase = Phase::Recording;
                         st.recording_since = Some(Instant::now());
-                        st.status_line = "Listening…".into();
+                        st.status_line = if fell_back {
+                            "Listening… (System default)".into()
+                        } else {
+                            "Listening…".into()
+                        };
                         st.overlay = None;
                         st.overlay_until = None;
                         st.bump();
@@ -201,12 +215,23 @@ fn worker_main(state: Arc<Mutex<AppState>>, rx: Receiver<EngineCmd>) {
                             let mut st = lock(&state);
                             st.phase = Phase::Ready;
                             st.recording_since = None;
-                            st.status_line = "No speech detected".into();
+                            let hk = crate::state::hotkey_name(st.hotkey);
+                            st.status_line = format!("No speech detected — hold {hk} and speak");
                             st.overlay = None;
                             st.overlay_until = None;
                             st.bump();
                             continue;
                         }
+                        // Save to the 5-day rolling history (prunes expired entries atomically).
+                        let lang_tag = match detected.as_deref() {
+                            Some("fa") => "fa",
+                            Some("en") => "en",
+                            _ => match choice {
+                                LangChoice::En => "en",
+                                _ => "fa",
+                            },
+                        };
+                        crate::history::append(&text, lang_tag);
                         // 1) Always put the UTF-8 text on the Windows clipboard FIRST.
                         let copied = paste::set_clipboard_text(&text);
                         // 2) Wait ~100 ms so RDP (mstsc.exe) clipboard redirection can sync to the remote

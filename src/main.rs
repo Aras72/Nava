@@ -2,10 +2,13 @@
 
 mod audio;
 mod engine;
+mod history;
 mod hook;
 mod paste;
+mod startup;
 mod state;
 mod ui;
+mod update;
 mod util;
 
 use std::sync::mpsc::channel;
@@ -47,6 +50,8 @@ fn main() {
         run_selftest();
         return;
     }
+    // Launched by Windows at login ("Start with Windows"): sit quietly in the tray.
+    let start_minimized = args.iter().any(|a| a == "--minimized");
 
     install_crash_handler();
 
@@ -60,6 +65,10 @@ fn main() {
 
     let mut app = state::AppState::new();
     state::load_settings(&mut app);
+    // The registry is the source of truth for the "Start with Windows" toggle.
+    app.start_with_windows = startup::is_enabled();
+    // Drop history entries older than 5 days before the UI ever shows them.
+    history::prune_on_startup();
     hook::set_mode(app.hotkey as u32);
     let state = Arc::new(Mutex::new(app));
 
@@ -85,7 +94,7 @@ fn main() {
         }
     });
 
-    ui::run(state, cmd_tx);
+    ui::run(state, cmd_tx, start_minimized);
 }
 
 fn run_selftest() {

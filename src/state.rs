@@ -77,12 +77,32 @@ pub fn ready_line(hk: HotkeyChoice) -> String {
     }
 }
 
+/// Short name of the hold-to-talk key, e.g. "Left Alt" / "Ctrl + Space" / "F8".
+pub fn hotkey_name(hk: HotkeyChoice) -> &'static str {
+    match hk {
+        HotkeyChoice::LeftAlt => "Left Alt",
+        HotkeyChoice::RightAlt => "Right Alt",
+        HotkeyChoice::CtrlSpace => "Ctrl + Space",
+        HotkeyChoice::F8 => "F8",
+    }
+}
+
 pub fn lang_label(l: LangChoice) -> &'static str {
     match l {
         LangChoice::Fa => "Persian",
         LangChoice::En => "English",
         LangChoice::Auto => "Auto",
     }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum UpdateState {
+    Idle,
+    Checking,
+    Available { version: String, url: String },
+    UpToDate(String),
+    SignIn { url: String },
+    Error,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -104,6 +124,11 @@ pub struct AppState {
     pub lang: LangChoice,
     pub hotkey: HotkeyChoice,
     pub auto_paste: bool,
+    /// Selected microphone device name; empty = system default.
+    pub mic: String,
+    /// Mirrors the HKCU Run registry value (the registry itself is the source of truth).
+    pub start_with_windows: bool,
+    pub update: UpdateState,
     pub last_text: String,
     pub status_line: String,
     pub overlay: Option<String>,
@@ -123,6 +148,9 @@ impl AppState {
             lang: LangChoice::Fa,
             hotkey: HotkeyChoice::LeftAlt,
             auto_paste: true,
+            mic: String::new(),
+            start_with_windows: false,
+            update: UpdateState::Idle,
             last_text: String::new(),
             status_line: String::new(),
             overlay: None,
@@ -172,6 +200,7 @@ pub fn load_settings(st: &mut AppState) {
                 }
             }
             "autopaste" => st.auto_paste = v.trim() != "0",
+            "mic" => st.mic = v.trim().to_string(),
             _ => {}
         }
     }
@@ -180,11 +209,13 @@ pub fn load_settings(st: &mut AppState) {
 pub fn save_settings(st: &AppState) {
     let dir = data_dir();
     let _ = fs::create_dir_all(&dir);
+    let mic: String = st.mic.replace(['\r', '\n'], " ").trim().to_string();
     let body = format!(
-        "lang={}\nhotkey={}\nautopaste={}\n",
+        "lang={}\nhotkey={}\nautopaste={}\nmic={}\n",
         st.lang.as_str(),
         st.hotkey.as_str(),
-        if st.auto_paste { 1 } else { 0 }
+        if st.auto_paste { 1 } else { 0 },
+        mic
     );
     let _ = fs::write(settings_path(), body);
 }
