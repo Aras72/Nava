@@ -4,7 +4,7 @@ use std::ffi::c_void;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -14,11 +14,18 @@ use windows::Win32::Networking::WinHttp::*;
 
 use crate::audio::Capture;
 use crate::paste;
-use crate::state::{models_dir, ready_line, AppState, LangChoice, Phase};
+use crate::state::{
+    models_dir, ready_line, translate_hotkey_name, AppState, LangChoice, Phase, TranslateHotkeyChoice,
+    TranslateTo,
+};
 
 pub enum EngineCmd {
     Start(Instant),
     Stop,
+    StartTranslate(Instant),
+    StopTranslate,
+    /// Make sure the optional Turkish model is downloaded and loaded (lazy, background).
+    EnsureTurkish,
     Cancel,
     Repaste,
     CopyLast,
@@ -33,21 +40,38 @@ struct ModelFile {
     raw: &'static str,
 }
 
+/// Core models required for offline dictation (English + Persian + VAD + language ID).
 const FILES: [ModelFile; 3] = [
     ModelFile { gz: "en-fa.tzf.gz", raw: "en-fa.tzf" },
     ModelFile { gz: "silero_vad.onnx.gz", raw: "silero_vad.onnx" },
     ModelFile { gz: "tinylid.bin.gz", raw: "tinylid.bin" },
 ];
 
+/// Optional Turkish (Turkish + Azerbaijani) model, downloaded lazily when Turkish is selected.
+const TR_FILE_GZ: &str = "tr-az.tzf.gz";
+const TR_FILE_RAW: &str = "tr-az.tzf";
+
+struct Loaded {
+    en_fa: tinyasr::Models,
+    tr: Option<tinyasr::Models>,
+    lid: Option<tinyasr::lid::Model>,
+}
+
+/// One in-progress recording, and whether it was started by the translate hotkey.
+struct Take {
+    cap: Capture,
+    translate: bool,
+}
+
 fn lock(st: &Arc<Mutex<AppState>>) -> MutexGuard<'_, AppState> {
     st.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-pub fn spawn_worker(state: Arc<Mutex<AppState>>, rx: Receiver<EngineCmd>) {
-    std::thread::spawn(move || worker_main(state, rx));
+pub fn spawn_worker(state: Arc<Mutex<AppState>>, rx: Receiver<EngineCmd>, tx: Sender<EngineCmd>) {
+    std::thread::spawn(move || worker_main(state, rx, tx));
 }
 
-fn worker_main(state: Arc<Mutex<AppState>>, rx: Receiver<EngineCmd>) {
+fn worker_main(state: Arc<Mutex<AppState>>, rx: Receiver<EngineCmd>, tx: Sender<EngineCmd>) {
     let dir = models_dir();
     let _ = fs::create_dir_all(&dir);
 
@@ -58,7 +82,7 @@ fn worker_main(state: Arc<Mutex<AppState>>, rx: Receiver<EngineCmd>) {
         st.bump();
     }
 
-    let mut loaded: Option<(tinyasr::Models, Option<tinyasr::lid::Model>)> = None;
+    let mut loaded: Option<Loaded> = None;
     match prepare_models(&state, &dir) {
         Ok(v) => loaded = Some(v),
         Err(e) => {
@@ -69,7 +93,23 @@ fn worker_main(state: Arc<Mutex<AppState>>, rx: Receiver<EngineCmd>) {
         }
     }
 
-    if loaded.is_some() {
+    let mut queue_turkish = false;
+    if let Some(l) = loaded.as_mut() {
+        // Saved language needs Turkish: load it right away when it is already on disk,
+        // otherwise queue the lazy download (startup never blocks when offline).
+        let want_tr = {
+            let st = lock(&state);
+            matches!(st.lang, LangChoice::Tr | LangChoice::Auto3)
+        };
+        if want_tr {
+            if tr_file_ready(&dir) {
+                if let Ok(m) = load_tr_models(&state, &dir) {
+                    l.tr = Some(m);
+                }
+            } else {
+                queue_turkish = true;
+            }
+        }
         let mut st = lock(&state);
         st.model_ready = true;
         st.phase = Phase::Ready;
@@ -78,8 +118,11 @@ fn worker_main(state: Arc<Mutex<AppState>>, rx: Receiver<EngineCmd>) {
         st.overlay_until = Some(Instant::now() + Duration::from_millis(1600));
         st.bump();
     }
+    if queue_turkish {
+        let _ = tx.send(EngineCmd::EnsureTurkish);
+    }
 
-    let mut capture: Option<Capture> = None;
+    let mut capture: Option<Take> = None;
 
     loop {
         let cmd = match rx.recv() {
@@ -88,71 +131,43 @@ fn worker_main(state: Arc<Mutex<AppState>>, rx: Receiver<EngineCmd>) {
         };
         match cmd {
             EngineCmd::Quit => break,
-            EngineCmd::Start(at) => {
-                if at.elapsed() > Duration::from_millis(700) {
-                    continue; // stale (e.g. pressed while the previous take was transcribing)
-                }
-                // If a previous model load/download failed, retry it on demand.
-                if loaded.is_none() {
-                    match prepare_models(&state, &dir) {
-                        Ok(v) => {
-                            loaded = Some(v);
-                            let mut st = lock(&state);
-                            st.model_ready = true;
-                            st.phase = Phase::Ready;
-                            st.status_line = ready_line(st.hotkey);
-                            st.bump();
-                        }
-                        Err(e) => {
-                            let mut st = lock(&state);
-                            st.phase = Phase::Error(e.clone());
-                            st.status_line = format!("{e} — hold the hotkey to try again");
-                            st.bump();
-                            continue;
-                        }
-                    }
-                }
-                let ok_phase = {
-                    let st = lock(&state);
-                    st.model_ready && st.phase == Phase::Ready
+            EngineCmd::EnsureTurkish => {
+                let Some(l) = loaded.as_mut() else {
+                    continue;
                 };
-                if !ok_phase || capture.is_some() {
+                if l.tr.is_some() {
                     continue;
                 }
-                let mic_pref = {
-                    let st = lock(&state);
-                    st.mic.trim().to_string()
-                };
-                let pref = if mic_pref.is_empty() {
-                    None
-                } else {
-                    Some(mic_pref.as_str())
-                };
-                match crate::audio::start_capture(pref) {
-                    Ok(cap) => {
-                        let fell_back = cap.fell_back;
-                        capture = Some(cap);
+                match prepare_tr(&state, &dir) {
+                    Ok(m) => {
+                        l.tr = Some(m);
                         let mut st = lock(&state);
-                        st.phase = Phase::Recording;
-                        st.recording_since = Some(Instant::now());
-                        st.status_line = if fell_back {
-                            "Listening… (System default)".into()
-                        } else {
-                            "Listening…".into()
-                        };
-                        st.overlay = None;
-                        st.overlay_until = None;
+                        if matches!(st.phase, Phase::Downloading | Phase::Loading) {
+                            st.phase = Phase::Ready;
+                        }
+                        if matches!(st.lang, LangChoice::Tr | LangChoice::Auto3) {
+                            st.status_line = "Turkish model ready ✓".into();
+                        }
                         st.bump();
                     }
-                    Err(e) => {
+                    Err(_) => {
                         let mut st = lock(&state);
-                        st.phase = Phase::Ready;
-                        st.status_line = format!("Microphone error: {e}");
-                        st.overlay = Some("⚠ Microphone unavailable".into());
-                        st.overlay_until = Some(Instant::now() + Duration::from_millis(2600));
+                        if matches!(st.phase, Phase::Downloading | Phase::Loading) {
+                            st.phase = Phase::Ready;
+                        }
+                        if matches!(st.lang, LangChoice::Tr | LangChoice::Auto3) {
+                            st.status_line =
+                                "Turkish model unavailable — check your connection".into();
+                        }
                         st.bump();
                     }
                 }
+            }
+            EngineCmd::Start(at) => {
+                handle_start(&state, &dir, &mut loaded, &mut capture, at, false);
+            }
+            EngineCmd::StartTranslate(at) => {
+                handle_start(&state, &dir, &mut loaded, &mut capture, at, true);
             }
             EngineCmd::Cancel => {
                 capture = None; // drops the stream
@@ -166,118 +181,8 @@ fn worker_main(state: Arc<Mutex<AppState>>, rx: Receiver<EngineCmd>) {
                 st.overlay = None;
                 st.overlay_until = None;
             }
-            EngineCmd::Stop => {
-                let Some(cap) = capture.take() else {
-                    continue;
-                };
-                let (samples, rate) = cap.finish();
-                let ms = samples.len() as u64 * 1000 / (rate.max(1) as u64);
-                if samples.is_empty() || ms < 300 {
-                    let mut st = lock(&state);
-                    st.phase = Phase::Ready;
-                    st.recording_since = None;
-                    st.status_line = "Recording too short — try again".into();
-                    st.overlay = None;
-                    st.overlay_until = None;
-                    st.bump();
-                    continue;
-                }
-                {
-                    let mut st = lock(&state);
-                    st.phase = Phase::Transcribing;
-                    st.status_line = "Transcribing…".into();
-                    st.overlay = Some("Transcribing…".into());
-                    st.overlay_until = None;
-                    st.bump();
-                }
-
-                // 16 kHz mono (windowed-sinc resampler from tinyasr itself), with a little silence padding.
-                let mut pcm = tinyasr::lid::resample(&samples, rate, 16000);
-                if pcm.is_empty() {
-                    pcm = samples;
-                }
-                let mut padded = Vec::with_capacity(pcm.len() + 6400);
-                padded.extend(std::iter::repeat(0.0f32).take(1600));
-                padded.extend_from_slice(&pcm);
-                padded.extend(std::iter::repeat(0.0f32).take(4800));
-
-                let (choice, auto_paste) = {
-                    let st = lock(&state);
-                    (st.lang, st.auto_paste)
-                };
-
-                let Some((models, lid)) = loaded.as_mut() else {
-                    continue;
-                };
-                match transcribe(models, lid.as_ref(), &padded, choice) {
-                    Ok((text, detected)) => {
-                        if text.is_empty() {
-                            let mut st = lock(&state);
-                            st.phase = Phase::Ready;
-                            st.recording_since = None;
-                            let hk = crate::state::hotkey_name(st.hotkey);
-                            st.status_line = format!("No speech detected — hold {hk} and speak");
-                            st.overlay = None;
-                            st.overlay_until = None;
-                            st.bump();
-                            continue;
-                        }
-                        // Save to the 5-day rolling history (prunes expired entries atomically).
-                        let lang_tag = match detected.as_deref() {
-                            Some("fa") => "fa",
-                            Some("en") => "en",
-                            _ => match choice {
-                                LangChoice::En => "en",
-                                _ => "fa",
-                            },
-                        };
-                        crate::history::append(&text, lang_tag);
-                        // 1) Always put the UTF-8 text on the Windows clipboard FIRST.
-                        let copied = paste::set_clipboard_text(&text);
-                        // 2) Wait ~100 ms so RDP (mstsc.exe) clipboard redirection can sync to the remote
-                        //    session before paste arrives, then send Ctrl+V if auto-paste is on.
-                        let mut pasted = false;
-                        if copied && auto_paste {
-                            std::thread::sleep(Duration::from_millis(100));
-                            pasted = paste::send_paste();
-                        }
-                        let lang_note = match detected.as_deref() {
-                            Some("fa") => " — language: Persian",
-                            Some("en") => " — language: English",
-                            _ => "",
-                        };
-                        let mut st = lock(&state);
-                        st.last_text = text;
-                        st.phase = Phase::Ready;
-                        st.recording_since = None;
-                        let (line, overlay) = if pasted {
-                            (format!("Pasted ✓{lang_note}"), "Pasted ✓".to_string())
-                        } else if copied {
-                            (
-                                format!("Copied to clipboard{lang_note} — press Ctrl+Shift+V to paste"),
-                                "Copied ✓".to_string(),
-                            )
-                        } else {
-                            (
-                                "Clipboard copy failed".to_string(),
-                                "⚠ Copy failed".to_string(),
-                            )
-                        };
-                        st.status_line = line;
-                        st.overlay = Some(overlay);
-                        st.overlay_until = Some(Instant::now() + Duration::from_millis(1500));
-                        st.bump();
-                    }
-                    Err(e) => {
-                        let mut st = lock(&state);
-                        st.phase = Phase::Ready;
-                        st.recording_since = None;
-                        st.status_line = format!("Transcription failed: {e}");
-                        st.overlay = Some("⚠ Transcription failed".into());
-                        st.overlay_until = Some(Instant::now() + Duration::from_millis(2600));
-                        st.bump();
-                    }
-                }
+            EngineCmd::Stop | EngineCmd::StopTranslate => {
+                handle_stop(&state, &mut loaded, capture.take());
             }
             EngineCmd::Repaste => {
                 let text = {
@@ -342,11 +247,319 @@ fn worker_main(state: Arc<Mutex<AppState>>, rx: Receiver<EngineCmd>) {
     }
 }
 
-/// Download (if missing) and load the models. Returns (models, tinylid).
-fn prepare_models(
+fn handle_start(
     state: &Arc<Mutex<AppState>>,
     dir: &Path,
-) -> Result<(tinyasr::Models, Option<tinyasr::lid::Model>), String> {
+    loaded: &mut Option<Loaded>,
+    capture: &mut Option<Take>,
+    at: Instant,
+    translate: bool,
+) {
+    if at.elapsed() > Duration::from_millis(700) {
+        return; // stale (e.g. pressed while the previous take was transcribing)
+    }
+    // If a previous model load/download failed, retry it on demand.
+    if loaded.is_none() {
+        match prepare_models(state, dir) {
+            Ok(v) => {
+                *loaded = Some(v);
+                let mut st = lock(state);
+                st.model_ready = true;
+                st.phase = Phase::Ready;
+                st.status_line = ready_line(st.hotkey);
+                st.bump();
+            }
+            Err(e) => {
+                let mut st = lock(state);
+                st.phase = Phase::Error(e.clone());
+                st.status_line = format!("{e} — hold the hotkey to try again");
+                st.bump();
+                return;
+            }
+        }
+    }
+    // Turkish is selected explicitly: make sure the Turkish model is present before recording.
+    let choice = {
+        let st = lock(state);
+        st.lang
+    };
+    if choice == LangChoice::Tr && loaded.as_ref().map_or(true, |l| l.tr.is_none()) {
+        match prepare_tr(state, dir) {
+            Ok(m) => {
+                if let Some(l) = loaded.as_mut() {
+                    l.tr = Some(m);
+                }
+                let mut st = lock(state);
+                st.phase = Phase::Ready;
+                st.bump();
+            }
+            Err(_) => {
+                let mut st = lock(state);
+                st.phase = Phase::Ready;
+                st.status_line = "Turkish model unavailable — check your connection".into();
+                st.overlay = Some("⚠ Turkish model unavailable".into());
+                st.overlay_until = Some(Instant::now() + Duration::from_millis(2600));
+                st.bump();
+                return;
+            }
+        }
+    }
+    let ok_phase = {
+        let st = lock(state);
+        st.model_ready && st.phase == Phase::Ready
+    };
+    if !ok_phase || capture.is_some() {
+        return;
+    }
+    let mic_pref = {
+        let st = lock(state);
+        st.mic.trim().to_string()
+    };
+    let pref = if mic_pref.is_empty() {
+        None
+    } else {
+        Some(mic_pref.as_str())
+    };
+    match crate::audio::start_capture(pref) {
+        Ok(cap) => {
+            let fell_back = cap.fell_back;
+            *capture = Some(Take { cap, translate });
+            let mut st = lock(state);
+            st.phase = Phase::Recording;
+            st.recording_since = Some(Instant::now());
+            let target = st.translate_to;
+            if translate {
+                let pill = format!("Listening (→ {})…", target.upper());
+                st.status_line = if fell_back {
+                    format!("Listening (→ {})… (System default)", target.upper())
+                } else {
+                    pill.clone()
+                };
+                st.overlay = Some(pill);
+            } else {
+                st.status_line = if fell_back {
+                    "Listening… (System default)".into()
+                } else {
+                    "Listening…".into()
+                };
+                st.overlay = None;
+            }
+            st.overlay_until = None;
+            st.bump();
+        }
+        Err(e) => {
+            let mut st = lock(state);
+            st.phase = Phase::Ready;
+            st.status_line = format!("Microphone error: {e}");
+            st.overlay = Some("⚠ Microphone unavailable".into());
+            st.overlay_until = Some(Instant::now() + Duration::from_millis(2600));
+            st.bump();
+        }
+    }
+}
+
+fn handle_stop(state: &Arc<Mutex<AppState>>, loaded: &mut Option<Loaded>, take: Option<Take>) {
+    let Some(take) = take else {
+        return;
+    };
+    let translate = take.translate;
+    let (samples, rate) = take.cap.finish();
+    let ms = samples.len() as u64 * 1000 / (rate.max(1) as u64);
+    if samples.is_empty() || ms < 300 {
+        let mut st = lock(state);
+        st.phase = Phase::Ready;
+        st.recording_since = None;
+        st.status_line = "Recording too short — try again".into();
+        st.overlay = None;
+        st.overlay_until = None;
+        st.bump();
+        return;
+    }
+    {
+        let mut st = lock(state);
+        st.phase = Phase::Transcribing;
+        st.status_line = "Transcribing…".into();
+        st.overlay = Some("Transcribing…".into());
+        st.overlay_until = None;
+        st.bump();
+    }
+
+    // 16 kHz mono (windowed-sinc resampler from tinyasr itself), with a little silence padding.
+    let mut pcm = tinyasr::lid::resample(&samples, rate, 16000);
+    if pcm.is_empty() {
+        pcm = samples;
+    }
+    let mut padded = Vec::with_capacity(pcm.len() + 6400);
+    padded.extend(std::iter::repeat(0.0f32).take(1600));
+    padded.extend_from_slice(&pcm);
+    padded.extend(std::iter::repeat(0.0f32).take(4800));
+
+    let (choice, auto_paste, target) = {
+        let st = lock(state);
+        (st.lang, st.auto_paste, st.translate_to)
+    };
+
+    let Some(loaded_ref) = loaded.as_ref() else {
+        return;
+    };
+    match transcribe(loaded_ref, &padded, choice) {
+        Ok((text, src)) => {
+            if text.is_empty() {
+                let mut st = lock(state);
+                st.phase = Phase::Ready;
+                st.recording_since = None;
+                st.status_line = if translate {
+                    match st.translate_hotkey {
+                        TranslateHotkeyChoice::Off => "No speech detected — try again".to_string(),
+                        t => format!(
+                            "No speech detected — hold {} and speak",
+                            translate_hotkey_name(t)
+                        ),
+                    }
+                } else {
+                    let hk = crate::state::hotkey_name(st.hotkey);
+                    format!("No speech detected — hold {hk} and speak")
+                };
+                st.overlay = None;
+                st.overlay_until = None;
+                st.bump();
+                return;
+            }
+            if translate && src != target.code() {
+                translate_and_paste(state, &text, &src, target, auto_paste);
+            } else {
+                // Normal offline dictation (also used when the source already equals the target).
+                finish_dictation(state, &text, &src, auto_paste);
+            }
+        }
+        Err(e) => {
+            let mut st = lock(state);
+            st.phase = Phase::Ready;
+            st.recording_since = None;
+            st.status_line = format!("Transcription failed: {e}");
+            st.overlay = Some("⚠ Transcription failed".into());
+            st.overlay_until = Some(Instant::now() + Duration::from_millis(2600));
+            st.bump();
+        }
+    }
+}
+
+/// Offline dictation result: history + clipboard + auto-paste, exactly as before.
+fn finish_dictation(state: &Arc<Mutex<AppState>>, text: &str, src: &str, auto_paste: bool) {
+    // Save to the 5-day rolling history (prunes expired entries atomically).
+    crate::history::append(text, src);
+    // 1) Always put the UTF-8 text on the Windows clipboard FIRST.
+    let copied = paste::set_clipboard_text(text);
+    // 2) Wait ~100 ms so RDP (mstsc.exe) clipboard redirection can sync to the remote
+    //    session before paste arrives, then send Ctrl+V if auto-paste is on.
+    let mut pasted = false;
+    if copied && auto_paste {
+        std::thread::sleep(Duration::from_millis(100));
+        pasted = paste::send_paste();
+    }
+    let lang_note = match src {
+        "fa" => " — language: Persian",
+        "en" => " — language: English",
+        "tr" => " — language: Turkish",
+        _ => "",
+    };
+    let mut st = lock(state);
+    st.last_text = text.to_string();
+    st.phase = Phase::Ready;
+    st.recording_since = None;
+    let (line, overlay) = if pasted {
+        (format!("Pasted ✓{lang_note}"), "Pasted ✓".to_string())
+    } else if copied {
+        (
+            format!("Copied to clipboard{lang_note} — press Ctrl+Shift+V to paste"),
+            "Copied ✓".to_string(),
+        )
+    } else {
+        (
+            "Clipboard copy failed".to_string(),
+            "⚠ Copy failed".to_string(),
+        )
+    };
+    st.status_line = line;
+    st.overlay = Some(overlay);
+    st.overlay_until = Some(Instant::now() + Duration::from_millis(1500));
+    st.bump();
+}
+
+/// Direct Speak-to-Translate tail: online, text-only. Never blocks or breaks offline dictation.
+fn translate_and_paste(
+    state: &Arc<Mutex<AppState>>,
+    text: &str,
+    src: &str,
+    target: TranslateTo,
+    auto_paste: bool,
+) {
+    {
+        let mut st = lock(state);
+        st.phase = Phase::Transcribing;
+        st.status_line = "Translating…".into();
+        st.overlay = Some("Translating…".into());
+        st.overlay_until = None;
+        st.bump();
+    }
+    let result = crate::translate::translate(text, target.code());
+    let tag = format!("{src} → {}", target.code());
+    match result {
+        Ok(translated) if !translated.trim().is_empty() => {
+            let translated = translated.trim().to_string();
+            crate::history::append(&translated, &tag);
+            let copied = paste::set_clipboard_text(&translated);
+            let mut pasted = false;
+            if copied && auto_paste {
+                std::thread::sleep(Duration::from_millis(100));
+                pasted = paste::send_paste();
+            }
+            let mut st = lock(state);
+            st.last_text = translated;
+            st.phase = Phase::Ready;
+            st.recording_since = None;
+            let (line, overlay) = if pasted {
+                (format!("Translated ✓ — {tag}"), "Translated ✓".to_string())
+            } else if copied {
+                (
+                    format!("Translated ({tag}) — copied, press Ctrl+Shift+V to paste"),
+                    "Copied ✓".to_string(),
+                )
+            } else {
+                (
+                    "Clipboard copy failed".to_string(),
+                    "⚠ Copy failed".to_string(),
+                )
+            };
+            st.status_line = line;
+            st.overlay = Some(overlay);
+            st.overlay_until = Some(Instant::now() + Duration::from_millis(1500));
+            st.bump();
+        }
+        _ => {
+            // Translation failed (no internet / timeout / HTTP error): keep the ORIGINAL
+            // transcript on the clipboard and never paste a wrong-language guess.
+            crate::history::append(text, src);
+            let copied = paste::set_clipboard_text(text);
+            let mut st = lock(state);
+            st.last_text = text.to_string();
+            st.phase = Phase::Ready;
+            st.recording_since = None;
+            if copied {
+                st.status_line = "Translation offline — original copied".into();
+                st.overlay = Some("Translation offline — original copied".into());
+            } else {
+                st.status_line = "Translation offline — clipboard unavailable".into();
+                st.overlay = Some("⚠ Translation offline".into());
+            }
+            st.overlay_until = Some(Instant::now() + Duration::from_millis(2600));
+            st.bump();
+        }
+    }
+}
+
+/// Download (if missing) and load the core models.
+fn prepare_models(state: &Arc<Mutex<AppState>>, dir: &Path) -> Result<Loaded, String> {
     ensure_models(state, dir)?;
     load_models(state, dir)
 }
@@ -358,11 +571,13 @@ fn ensure_models(state: &Arc<Mutex<AppState>>, dir: &Path) -> Result<(), String>
         if dest.exists() && fs::metadata(&dest).map(|m| m.len() > 1024).unwrap_or(false) {
             continue;
         }
+        let label = format!("{} ({}/{})", f.gz, i + 1, FILES.len());
+        let status = format!("Downloading models… ({}/{})", i + 1, FILES.len());
         let mut last_err = String::new();
         let mut ok = false;
         for base in [HF_BASE, GH_BASE] {
             let url = format!("{base}{}", f.gz);
-            match download_and_gunzip(state, &url, &dest, f.gz, i) {
+            match download_and_gunzip(state, &url, &dest, &label, &status) {
                 Ok(()) => {
                     ok = true;
                     break;
@@ -379,20 +594,78 @@ fn ensure_models(state: &Arc<Mutex<AppState>>, dir: &Path) -> Result<(), String>
     Ok(())
 }
 
+fn tr_file_ready(dir: &Path) -> bool {
+    let dest = dir.join(TR_FILE_RAW);
+    dest.exists() && fs::metadata(&dest).map(|m| m.len() > 1024).unwrap_or(false)
+}
+
+/// Download the optional Turkish model if it is not on disk yet (HF first, GitHub raw fallback).
+fn ensure_tr_file(state: &Arc<Mutex<AppState>>, dir: &Path) -> Result<(), String> {
+    let _ = fs::create_dir_all(dir);
+    if tr_file_ready(dir) {
+        return Ok(());
+    }
+    let dest = dir.join(TR_FILE_RAW);
+    let mut last_err = String::new();
+    for base in [HF_BASE, GH_BASE] {
+        let url = format!("{base}{TR_FILE_GZ}");
+        match download_and_gunzip(
+            state,
+            &url,
+            &dest,
+            TR_FILE_GZ,
+            "Downloading Turkish model…",
+        ) {
+            Ok(()) => return Ok(()),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(format!("Download of {TR_FILE_GZ} failed: {last_err}"))
+}
+
+fn load_tr_models(state: &Arc<Mutex<AppState>>, dir: &Path) -> Result<tinyasr::Models, String> {
+    {
+        let mut st = lock(state);
+        st.phase = Phase::Loading;
+        st.status_line = "Loading Turkish model…".into();
+        st.bump();
+    }
+    let asr = dir.join(TR_FILE_RAW);
+    let vad = dir.join("silero_vad.onnx");
+    let mut models =
+        tinyasr::Models::load_file(&asr, &vad).map_err(|e| format!("Model load error: {e}"))?;
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, 8);
+    models.set_threads(threads);
+    let langs = models.langs();
+    if !langs.iter().any(|l| l.eq_ignore_ascii_case("tr")) {
+        return Err(format!("tr-az model does not contain tr: {langs:?}"));
+    }
+    Ok(models)
+}
+
+/// Download (if missing) and load the Turkish model.
+fn prepare_tr(state: &Arc<Mutex<AppState>>, dir: &Path) -> Result<tinyasr::Models, String> {
+    ensure_tr_file(state, dir)?;
+    load_tr_models(state, dir)
+}
+
 fn download_and_gunzip(
     state: &Arc<Mutex<AppState>>,
     url: &str,
     dest: &Path,
-    name: &str,
-    idx: usize,
+    label: &str,
+    status: &str,
 ) -> Result<(), String> {
     {
         let mut st = lock(state);
         st.phase = Phase::Downloading;
-        st.dl_file = format!("{name} ({}/3)", idx + 1);
+        st.dl_file = label.to_string();
         st.dl_frac = 0.0;
         st.dl_detail = String::new();
-        st.status_line = format!("Downloading models… ({}/3)", idx + 1);
+        st.status_line = status.to_string();
         st.bump();
     }
     let (reader, total) = http_open(url)?;
@@ -403,8 +676,7 @@ fn download_and_gunzip(
         inner: reader,
         state: state.clone(),
         total,
-        name: name.to_string(),
-        idx,
+        label: label.to_string(),
         read: 0,
         last: Instant::now() - Duration::from_secs(1),
     });
@@ -470,8 +742,7 @@ struct ProgressReader {
     inner: HttpReader,
     state: Arc<Mutex<AppState>>,
     total: u64,
-    name: String,
-    idx: usize,
+    label: String,
     read: u64,
     last: Instant,
 }
@@ -484,7 +755,7 @@ impl Read for ProgressReader {
             self.last = Instant::now();
             let mut st = lock(&self.state);
             st.phase = Phase::Downloading;
-            st.dl_file = format!("{} ({}/3)", self.name, self.idx + 1);
+            st.dl_file = self.label.clone();
             st.dl_frac = if self.total > 0 {
                 (self.read as f32 / self.total as f32).clamp(0.0, 1.0)
             } else {
@@ -516,7 +787,7 @@ fn parse_url(url: &str) -> Result<(&str, &str, bool), String> {
 
 fn http_open(url: &str) -> Result<(HttpReader, u64), String> {
     let (host, path, tls) = parse_url(url)?;
-    let agent = crate::util::wide("Nava/1.0");
+    let agent = crate::util::wide(&format!("Nava/{}", env!("CARGO_PKG_VERSION")));
     let whost = crate::util::wide(host);
     let wpath = crate::util::wide(path);
     unsafe {
@@ -617,10 +888,7 @@ fn http_open(url: &str) -> Result<(HttpReader, u64), String> {
     }
 }
 
-fn load_models(
-    state: &Arc<Mutex<AppState>>,
-    dir: &Path,
-) -> Result<(tinyasr::Models, Option<tinyasr::lid::Model>), String> {
+fn load_models(state: &Arc<Mutex<AppState>>, dir: &Path) -> Result<Loaded, String> {
     {
         let mut st = lock(state);
         st.phase = Phase::Loading;
@@ -632,7 +900,8 @@ fn load_models(
     let vad = dir.join("silero_vad.onnx");
     let lid_path = dir.join("tinylid.bin");
 
-    let mut models = tinyasr::Models::load_file(&asr, &vad).map_err(|e| format!("Model load error: {e}"))?;
+    let mut models =
+        tinyasr::Models::load_file(&asr, &vad).map_err(|e| format!("Model load error: {e}"))?;
     let threads = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1)
@@ -656,32 +925,45 @@ fn load_models(
             lid = Some(m);
         }
     }
-    Ok((models, lid))
+    Ok(Loaded {
+        en_fa: models,
+        tr: None,
+        lid,
+    })
 }
 
-fn transcribe(
-    models: &tinyasr::Models,
-    lid: Option<&tinyasr::lid::Model>,
-    pcm: &[f32],
-    choice: LangChoice,
-) -> Result<(String, Option<String>), String> {
+/// Transcribe 16 kHz mono audio. Returns (text, source language code).
+fn transcribe(loaded: &Loaded, pcm: &[f32], choice: LangChoice) -> Result<(String, String), String> {
     let mut detected: Option<String> = None;
     let lang: String = match choice {
         LangChoice::Fa => "fa".to_string(),
         LangChoice::En => "en".to_string(),
-        LangChoice::Auto => {
-            let cands: Vec<&str> = models
-                .langs()
-                .into_iter()
-                .filter(|l| l.eq_ignore_ascii_case("en") || l.eq_ignore_ascii_case("fa"))
-                .collect();
-            let pick = lid.and_then(|m| m.detect(pcm, &cands)).map(|(l, _p)| l);
+        LangChoice::Tr => "tr".to_string(),
+        LangChoice::Auto | LangChoice::Auto3 => {
+            let mut cands: Vec<&str> = vec!["en", "fa"];
+            if choice == LangChoice::Auto3 && loaded.tr.is_some() {
+                cands.push("tr");
+            }
+            let pick = loaded
+                .lid
+                .as_ref()
+                .and_then(|m| m.detect(pcm, &cands))
+                .map(|(l, _p)| l);
             let l = pick.unwrap_or_else(|| "fa".to_string());
             detected = Some(l.clone());
             l
         }
     };
-    let mut tr = tinyasr::Transcription::new(models, &lang, tinyasr::DEFAULT_BEAM).map_err(|e| e.to_string())?;
+    let models: &tinyasr::Models = if lang == "tr" {
+        loaded
+            .tr
+            .as_ref()
+            .ok_or_else(|| "Turkish model is not loaded".to_string())?
+    } else {
+        &loaded.en_fa
+    };
+    let mut tr = tinyasr::Transcription::new(models, &lang, tinyasr::DEFAULT_BEAM)
+        .map_err(|e| e.to_string())?;
     tr.push(pcm);
     tr.finish();
     let mut out = String::new();
@@ -701,7 +983,7 @@ fn transcribe(
             out.push_str(piece);
         }
     }
-    Ok((out.trim().to_string(), detected))
+    Ok((out.trim().to_string(), detected.unwrap_or(lang)))
 }
 
 /// Headless verification used by CI: download/load models, run tinyasr end-to-end on 1.5 s of audio.
@@ -715,12 +997,27 @@ pub fn selftest() -> Result<String, String> {
     ensure_models(&state, &dir)?;
     log.push_str("download_ok\n");
 
-    let (models, lid) = load_models(&state, &dir)?;
-    log.push_str(&format!("load_ok langs={:?}\n", models.langs()));
-    log.push_str(&format!("tinylid={}\n", lid.is_some()));
-    if lid.is_none() {
+    let mut loaded = load_models(&state, &dir)?;
+    log.push_str(&format!("load_ok langs={:?}\n", loaded.en_fa.langs()));
+    log.push_str(&format!("tinylid={}\n", loaded.lid.is_some()));
+    if loaded.lid.is_none() {
         return Err("tinylid model failed to load (auto language mode unavailable)".into());
     }
+    if let Some(m) = loaded.lid.as_ref() {
+        let has_tr = m.languages().iter().any(|l| l.eq_ignore_ascii_case("tr"));
+        log.push_str(&format!("tinylid_has_tr={has_tr}\n"));
+        if !has_tr {
+            return Err("tinylid model lacks Turkish (tr) for Auto (EN/FA/TR)".into());
+        }
+    }
+
+    // Turkish model (lazy path): download + load + verify it contains "tr".
+    let tr_models = prepare_tr(&state, &dir)?;
+    log.push_str(&format!(
+        "tr_download_load_ok langs={:?}\n",
+        tr_models.langs()
+    ));
+    loaded.tr = Some(tr_models);
 
     // 1.5 s of low-level noise (so VAD/resampler/model paths execute without being pure digital zero)
     let n = 16000 * 3 / 2;
@@ -729,14 +1026,15 @@ pub fn selftest() -> Result<String, String> {
         .collect();
 
     let t0 = Instant::now();
-    let (text, _) = transcribe(&models, lid.as_ref(), &pcm, LangChoice::Fa)?;
+    let (text, src) = transcribe(&loaded, &pcm, LangChoice::Fa)?;
     log.push_str(&format!(
-        "transcribe_ok ms={} text_len={}\n",
+        "transcribe_ok ms={} lang={} text_len={}\n",
         t0.elapsed().as_millis(),
+        src,
         text.chars().count()
     ));
 
-    if let Some(m) = lid.as_ref() {
+    if let Some(m) = loaded.lid.as_ref() {
         let det = m.detect(&pcm, &["en", "fa"]);
         match &det {
             Some((l, p)) => log.push_str(&format!("lid_silence lang={} p={:.3}\n", l, p)),
@@ -744,12 +1042,22 @@ pub fn selftest() -> Result<String, String> {
         }
     }
 
+    // Turkish model end-to-end: must accept "tr" and run on the same noise.
+    let t_tr = Instant::now();
+    let (tr_text, tr_src) = transcribe(&loaded, &pcm, LangChoice::Tr)?;
+    log.push_str(&format!(
+        "transcribe_tr_ok ms={} lang={} text_len={}\n",
+        t_tr.elapsed().as_millis(),
+        tr_src,
+        tr_text.chars().count()
+    ));
+
     // Real speech check: a public-domain 11 s English clip (whisper.cpp samples/jfk.wav, 16 kHz mono s16).
     let wav = read_wav_mono16(include_bytes!("../assets/selftest_jfk.wav"))
         .ok_or_else(|| "embedded selftest wav could not be parsed".to_string())?;
     log.push_str(&format!("wav_samples={} ({:.1}s)\n", wav.len(), wav.len() as f32 / 16000.0));
-    if let Some(m) = lid.as_ref() {
-        match m.detect(&wav, &["en", "fa"]) {
+    if let Some(m) = loaded.lid.as_ref() {
+        match m.detect(&wav, &["en", "fa", "tr"]) {
             Some((l, p)) => {
                 log.push_str(&format!("lid_speech lang={} p={:.3}\n", l, p));
                 if l != "en" {
@@ -760,7 +1068,7 @@ pub fn selftest() -> Result<String, String> {
         }
     }
     let t1 = Instant::now();
-    let (text, _) = transcribe(&models, lid.as_ref(), &wav, LangChoice::En)?;
+    let (text, _) = transcribe(&loaded, &wav, LangChoice::En)?;
     log.push_str(&format!(
         "transcribe_en ms={} text={:?}\n",
         t1.elapsed().as_millis(),
@@ -770,7 +1078,7 @@ pub fn selftest() -> Result<String, String> {
     if !low.contains("country") || !low.contains("american") {
         return Err(format!("unexpected English transcription: {text:?}"));
     }
-    let (fa_text, _) = transcribe(&models, lid.as_ref(), &wav, LangChoice::Fa)?;
+    let (fa_text, _) = transcribe(&loaded, &wav, LangChoice::Fa)?;
     log.push_str(&format!("transcribe_fa_on_en_audio text={:?}\n", fa_text));
     log.push_str("selftest_ok\n");
     Ok(log)

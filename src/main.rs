@@ -7,6 +7,7 @@ mod hook;
 mod paste;
 mod startup;
 mod state;
+mod translate;
 mod ui;
 mod update;
 mod util;
@@ -70,12 +71,13 @@ fn main() {
     // Drop history entries older than 5 days before the UI ever shows them.
     history::prune_on_startup();
     hook::set_mode(app.hotkey as u32);
+    hook::set_translate_mode(app.translate_hotkey as u32);
     let state = Arc::new(Mutex::new(app));
 
     let (hook_tx, hook_rx) = channel::<HookEvent>();
     let (cmd_tx, cmd_rx) = channel::<EngineCmd>();
 
-    engine::spawn_worker(state.clone(), cmd_rx);
+    engine::spawn_worker(state.clone(), cmd_rx, cmd_tx.clone());
     hook::spawn_hook_thread(hook_tx);
 
     // Hook events arrive on the hook thread; translate them into engine commands.
@@ -85,6 +87,8 @@ fn main() {
             let cmd = match ev {
                 HookEvent::Start => EngineCmd::Start(Instant::now()),
                 HookEvent::Stop => EngineCmd::Stop,
+                HookEvent::StartTranslate => EngineCmd::StartTranslate(Instant::now()),
+                HookEvent::StopTranslate => EngineCmd::StopTranslate,
                 HookEvent::Cancel => EngineCmd::Cancel,
                 HookEvent::Repaste => EngineCmd::Repaste,
             };

@@ -36,7 +36,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::engine::EngineCmd;
 use crate::state::{
-    lang_label, ready_line, save_settings, AppState, HotkeyChoice, LangChoice, Phase, UpdateState,
+    lang_label, ready_line, save_settings, translate_hotkey_name, AppState, HotkeyChoice, LangChoice,
+    Phase, TranslateHotkeyChoice, TranslateTo, UpdateState,
 };
 use crate::util::{has_persian, wide, wide_nz};
 
@@ -129,7 +130,7 @@ impl Layout {
         Self {
             s,
             w: (480.0 * s).round() as i32,
-            h: (760.0 * s).round() as i32,
+            h: (822.0 * s).round() as i32,
         }
     }
     fn f(&self, x: f32) -> f32 {
@@ -822,6 +823,8 @@ enum Hit {
     LangDD,
     HotkeyDD,
     MicDD,
+    TransKeyDD,
+    TransToDD,
 }
 
 struct UiCtx {
@@ -850,7 +853,7 @@ struct UiCtx {
     mouse_x: i32,
     mouse_y: i32,
     tracking: bool,
-    popup_kind: u8, // 0 = closed, 1 = language, 2 = hotkey, 3 = microphone
+    popup_kind: u8, // 0 = closed, 1 = language, 2 = hotkey, 3 = microphone, 4 = translate hotkey, 5 = translate to
     popup_hover: i32,
     // View: 0 = main settings screen, 1 = history screen
     view: u8,
@@ -881,6 +884,8 @@ struct Snap {
     last_text: String,
     lang: LangChoice,
     hotkey: HotkeyChoice,
+    translate_hotkey: TranslateHotkeyChoice,
+    translate_to: TranslateTo,
     auto_paste: bool,
     start_with_windows: bool,
     mic: String,
@@ -902,6 +907,8 @@ fn snap(state: &Arc<Mutex<AppState>>) -> Snap {
         last_text: st.last_text.clone(),
         lang: st.lang,
         hotkey: st.hotkey,
+        translate_hotkey: st.translate_hotkey,
+        translate_to: st.translate_to,
         auto_paste: st.auto_paste,
         start_with_windows: st.start_with_windows,
         mic: st.mic.clone(),
@@ -944,14 +951,78 @@ fn load_ico(size: i32) -> Option<HICON> {
     }
 }
 
-const LANG_ITEMS: [&str; 3] = ["Persian (default)", "English", "Auto (Persian / English)"];
+const LANG_ITEMS: [&str; 5] = [
+    "Persian (default)",
+    "English",
+    "Turkish",
+    "Auto (EN/FA)",
+    "Auto (EN/FA/TR)",
+];
 const HOTKEY_ITEMS: [&str; 4] = ["Left Alt (default)", "Right Alt", "Ctrl + Space", "F8"];
+const TR_HOTKEY_ITEMS: [&str; 4] = [
+    "Left Ctrl + Left Alt (default)",
+    "Left Ctrl + Left Shift",
+    "F9",
+    "Off",
+];
+const TR_TO_ITEMS: [&str; 3] = ["Turkish", "English", "Persian"];
+
+fn lang_index(c: LangChoice) -> usize {
+    match c {
+        LangChoice::Fa => 0,
+        LangChoice::En => 1,
+        LangChoice::Tr => 2,
+        LangChoice::Auto => 3,
+        LangChoice::Auto3 => 4,
+    }
+}
+fn lang_from_index(i: usize) -> LangChoice {
+    match i {
+        1 => LangChoice::En,
+        2 => LangChoice::Tr,
+        3 => LangChoice::Auto,
+        4 => LangChoice::Auto3,
+        _ => LangChoice::Fa,
+    }
+}
+fn tr_hotkey_index(c: TranslateHotkeyChoice) -> usize {
+    match c {
+        TranslateHotkeyChoice::CtrlAlt => 0,
+        TranslateHotkeyChoice::CtrlShift => 1,
+        TranslateHotkeyChoice::F9 => 2,
+        TranslateHotkeyChoice::Off => 3,
+    }
+}
+fn tr_hotkey_from_index(i: usize) -> TranslateHotkeyChoice {
+    match i {
+        1 => TranslateHotkeyChoice::CtrlShift,
+        2 => TranslateHotkeyChoice::F9,
+        3 => TranslateHotkeyChoice::Off,
+        _ => TranslateHotkeyChoice::CtrlAlt,
+    }
+}
+fn tr_to_index(c: TranslateTo) -> usize {
+    match c {
+        TranslateTo::Tr => 0,
+        TranslateTo::En => 1,
+        TranslateTo::Fa => 2,
+    }
+}
+fn tr_to_from_index(i: usize) -> TranslateTo {
+    match i {
+        1 => TranslateTo::En,
+        2 => TranslateTo::Fa,
+        _ => TranslateTo::Tr,
+    }
+}
 
 fn popup_count(ctx: &UiCtx, kind: u8) -> usize {
     match kind {
         1 => LANG_ITEMS.len(),
         2 => HOTKEY_ITEMS.len(),
         3 => ctx.mic_items.len(),
+        4 => TR_HOTKEY_ITEMS.len(),
+        5 => TR_TO_ITEMS.len(),
         _ => 0,
     }
 }
@@ -961,6 +1032,8 @@ fn popup_item(ctx: &UiCtx, kind: u8, i: usize) -> &str {
         1 => LANG_ITEMS.get(i).copied().unwrap_or(""),
         2 => HOTKEY_ITEMS.get(i).copied().unwrap_or(""),
         3 => ctx.mic_items.get(i).map(|s| s.as_str()).unwrap_or(""),
+        4 => TR_HOTKEY_ITEMS.get(i).copied().unwrap_or(""),
+        5 => TR_TO_ITEMS.get(i).copied().unwrap_or(""),
         _ => "",
     }
 }
@@ -1059,6 +1132,13 @@ fn status_color(sn: &Snap) -> [u8; 3] {
         Phase::Ready => {
             if sn.status_line.contains('✓') {
                 C_EMERALD
+            } else if sn.status_line.contains('⚠')
+                || sn.status_line.contains("failed")
+                || sn.status_line.contains("unavailable")
+            {
+                C_CORAL
+            } else if sn.status_line.contains("offline") {
+                C_AMBER
             } else {
                 C_READY
             }
@@ -1069,9 +1149,13 @@ fn status_color(sn: &Snap) -> [u8; 3] {
 fn overlay_color(text: &str) -> [u8; 3] {
     if text.contains("Listening") {
         C_CORAL
-    } else if text.contains("Transcribing") {
+    } else if text.contains("Transcribing") || text.contains("Translating") {
         C_AMBER
-    } else if text.contains('⚠') || text.contains("failed") || text.contains("unavailable") {
+    } else if text.contains('⚠')
+        || text.contains("failed")
+        || text.contains("unavailable")
+        || text.contains("offline")
+    {
         C_CORAL
     } else if text.contains('✓') {
         C_EMERALD
@@ -1109,8 +1193,8 @@ fn build_main_canvas(
     // Cards with soft shadows + hairline borders + top highlight
     let cards: [((f32, f32, f32, f32), f32); 3] = [
         ((16.0, 88.0, 464.0, 220.0), 14.0),
-        ((16.0, 232.0, 464.0, 480.0), 14.0),
-        ((16.0, 492.0, 464.0, 640.0), 14.0),
+        ((16.0, 232.0, 464.0, 548.0), 14.0),
+        ((16.0, 560.0, 464.0, 696.0), 14.0),
     ];
     for ((cx0, cy0, cx1, cy1), rad) in cards {
         let (x0, y0, x1, y1) = l.fr(cx0, cy0, cx1, cy1);
@@ -1163,10 +1247,12 @@ fn build_main_canvas(
     }
 
     // --- Card 2: dropdown boxes + toggles ---
-    let dd_rects: [(f32, f32, f32, f32, bool, bool, Hit); 3] = [
-        (146.0, 244.0, 448.0, 282.0, popup_kind == 1, hover == Hit::LangDD, Hit::LangDD),
-        (146.0, 290.0, 448.0, 328.0, popup_kind == 2, hover == Hit::HotkeyDD, Hit::HotkeyDD),
-        (146.0, 336.0, 448.0, 374.0, popup_kind == 3, hover == Hit::MicDD, Hit::MicDD),
+    let dd_rects: [(f32, f32, f32, f32, bool, bool, Hit); 5] = [
+        (146.0, 244.0, 448.0, 280.0, popup_kind == 1, hover == Hit::LangDD, Hit::LangDD),
+        (146.0, 286.0, 448.0, 322.0, popup_kind == 2, hover == Hit::HotkeyDD, Hit::HotkeyDD),
+        (146.0, 328.0, 448.0, 364.0, popup_kind == 3, hover == Hit::MicDD, Hit::MicDD),
+        (146.0, 370.0, 448.0, 406.0, popup_kind == 4, hover == Hit::TransKeyDD, Hit::TransKeyDD),
+        (146.0, 412.0, 448.0, 448.0, popup_kind == 5, hover == Hit::TransToDD, Hit::TransToDD),
     ];
     for (dx0, dy0, dx1, dy1, open, hov, hit) in dd_rects {
         let (x0, y0, x1, y1) = l.fr(dx0, dy0, dx1, dy1);
@@ -1199,7 +1285,7 @@ fn build_main_canvas(
     // Toggles: Auto-paste + Start with Windows
     draw_toggle(
         &mut cv,
-        l.fr(396.0, 390.0, 448.0, 420.0),
+        l.fr(396.0, 464.0, 448.0, 494.0),
         sn.auto_paste,
         hover == Hit::Toggle,
         pressed == Hit::Toggle,
@@ -1207,7 +1293,7 @@ fn build_main_canvas(
     );
     draw_toggle(
         &mut cv,
-        l.fr(396.0, 436.0, 448.0, 466.0),
+        l.fr(396.0, 506.0, 448.0, 536.0),
         sn.start_with_windows,
         hover == Hit::ToggleStartup,
         pressed == Hit::ToggleStartup,
@@ -1216,7 +1302,7 @@ fn build_main_canvas(
 
     // --- Card 3: recessed transcript box ---
     {
-        let (x0, y0, x1, y1) = l.fr(28.0, 532.0, 452.0, 628.0);
+        let (x0, y0, x1, y1) = l.fr(28.0, 600.0, 452.0, 684.0);
         let r = 10.0 * s;
         cv.round_rect(x0, y0, x1, y1, r, C_EDIT_BG, C_EDIT_BG, 1.0);
         cv.round_rect_stroke(x0, y0, x1, y1, r, (1.0 * s).max(1.0), C_EDIT_BORDER, 1.0);
@@ -1225,7 +1311,7 @@ fn build_main_canvas(
         let _ = edit_visible;
 
         // Copy pill
-        let (px0, py0, px1, py1) = l.fr(368.0, 500.0, 448.0, 528.0);
+        let (px0, py0, px1, py1) = l.fr(368.0, 568.0, 448.0, 596.0);
         let pr = (py1 - py0) * 0.5;
         draw_secondary_button(
             &mut cv,
@@ -1243,7 +1329,7 @@ fn build_main_canvas(
 
     // --- Bottom action buttons ---
     {
-        let (x0, y0, x1, y1) = l.fr(16.0, 652.0, 236.0, 694.0);
+        let (x0, y0, x1, y1) = l.fr(16.0, 708.0, 236.0, 750.0);
         let r = (y1 - y0) * 0.5;
         let hov = hover == Hit::BtnPaste;
         let btn_pressed = pressed == Hit::BtnPaste;
@@ -1261,7 +1347,7 @@ fn build_main_canvas(
         cv.round_rect_stroke(x0, y0, x1, y1, r, (1.0 * s).max(1.0), [255, 255, 255], 0.14);
         cv.hline_fade(x0 + r, x1 - r, y0 + 1.6 * s, 1.2 * s, [255, 255, 255], 0.40, 30.0 * s);
 
-        let (sx0, sy0, sx1, sy1) = l.fr(244.0, 652.0, 464.0, 694.0);
+        let (sx0, sy0, sx1, sy1) = l.fr(244.0, 708.0, 464.0, 750.0);
         draw_secondary_button(
             &mut cv,
             sx0,
@@ -1464,7 +1550,7 @@ unsafe fn paint_main_inner(ctx: &UiCtx, hdc: HDC) {
     draw_text(
         mem,
         "LANGUAGE",
-        l.rect(32, 254, 140, 272),
+        l.rect(32, 253, 140, 271),
         f.small,
         C_TEXT_MUTE,
         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
@@ -1472,7 +1558,7 @@ unsafe fn paint_main_inner(ctx: &UiCtx, hdc: HDC) {
     draw_text(
         mem,
         "HOTKEY",
-        l.rect(32, 300, 140, 318),
+        l.rect(32, 295, 140, 313),
         f.small,
         C_TEXT_MUTE,
         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
@@ -1480,7 +1566,23 @@ unsafe fn paint_main_inner(ctx: &UiCtx, hdc: HDC) {
     draw_text(
         mem,
         "MICROPHONE",
-        l.rect(32, 346, 144, 364),
+        l.rect(32, 337, 144, 355),
+        f.small,
+        C_TEXT_MUTE,
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+    );
+    draw_text(
+        mem,
+        "TRANSLATE",
+        l.rect(32, 379, 140, 397),
+        f.small,
+        C_TEXT_MUTE,
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+    );
+    draw_text(
+        mem,
+        "TRANSLATE TO",
+        l.rect(32, 421, 140, 439),
         f.small,
         C_TEXT_MUTE,
         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
@@ -1493,26 +1595,24 @@ unsafe fn paint_main_inner(ctx: &UiCtx, hdc: HDC) {
     draw_text(
         mem,
         &mic_text,
-        l.rect(162, 336, 422, 374),
+        l.rect(162, 328, 422, 364),
         f.h3,
         C_TEXT,
         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
     );
-    let lang_text = match sn.lang {
-        LangChoice::Fa => LANG_ITEMS[0],
-        LangChoice::En => LANG_ITEMS[1],
-        LangChoice::Auto => LANG_ITEMS[2],
-    };
+    let lang_text = LANG_ITEMS[lang_index(sn.lang)];
     let hotkey_text = match sn.hotkey {
         HotkeyChoice::LeftAlt => HOTKEY_ITEMS[0],
         HotkeyChoice::RightAlt => HOTKEY_ITEMS[1],
         HotkeyChoice::CtrlSpace => HOTKEY_ITEMS[2],
         HotkeyChoice::F8 => HOTKEY_ITEMS[3],
     };
+    let tr_hotkey_text = TR_HOTKEY_ITEMS[tr_hotkey_index(sn.translate_hotkey)];
+    let tr_to_text = TR_TO_ITEMS[tr_to_index(sn.translate_to)];
     draw_text(
         mem,
         lang_text,
-        l.rect(162, 244, 422, 282),
+        l.rect(162, 244, 422, 280),
         f.h3,
         C_TEXT,
         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
@@ -1520,7 +1620,23 @@ unsafe fn paint_main_inner(ctx: &UiCtx, hdc: HDC) {
     draw_text(
         mem,
         hotkey_text,
-        l.rect(162, 290, 422, 328),
+        l.rect(162, 286, 422, 322),
+        f.h3,
+        C_TEXT,
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+    );
+    draw_text(
+        mem,
+        tr_hotkey_text,
+        l.rect(162, 370, 422, 406),
+        f.h3,
+        C_TEXT,
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+    );
+    draw_text(
+        mem,
+        tr_to_text,
+        l.rect(162, 412, 422, 448),
         f.h3,
         C_TEXT,
         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
@@ -1528,7 +1644,7 @@ unsafe fn paint_main_inner(ctx: &UiCtx, hdc: HDC) {
     draw_text(
         mem,
         "Auto-paste (Ctrl+V) after transcription",
-        l.rect(32, 388, 388, 422),
+        l.rect(32, 462, 388, 496),
         f.h3,
         C_TEXT_DIM,
         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
@@ -1536,7 +1652,7 @@ unsafe fn paint_main_inner(ctx: &UiCtx, hdc: HDC) {
     draw_text(
         mem,
         "Start with Windows",
-        l.rect(32, 434, 388, 468),
+        l.rect(32, 504, 388, 538),
         f.h3,
         C_TEXT_DIM,
         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
@@ -1546,7 +1662,7 @@ unsafe fn paint_main_inner(ctx: &UiCtx, hdc: HDC) {
     draw_text(
         mem,
         "LAST TRANSCRIPT",
-        l.rect(32, 502, 320, 520),
+        l.rect(32, 570, 320, 588),
         f.small,
         C_TEXT_MUTE,
         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
@@ -1555,7 +1671,7 @@ unsafe fn paint_main_inner(ctx: &UiCtx, hdc: HDC) {
     draw_text(
         mem,
         "Copy",
-        l.rect(368, 500, 448, 528),
+        l.rect(368, 568, 448, 596),
         f.h3_semi,
         if copy_enabled { C_TEXT } else { C_TEXT_MUTE },
         DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
@@ -1564,7 +1680,7 @@ unsafe fn paint_main_inner(ctx: &UiCtx, hdc: HDC) {
         draw_text(
             mem,
             "Your transcript appears here…",
-            l.rect(36, 532, 444, 628),
+            l.rect(36, 600, 444, 684),
             f.h3,
             C_TEXT_MUTE,
             DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
@@ -1575,7 +1691,7 @@ unsafe fn paint_main_inner(ctx: &UiCtx, hdc: HDC) {
     draw_text(
         mem,
         "Paste again  ·  Ctrl+Shift+V",
-        l.rect(16, 652, 236, 694),
+        l.rect(16, 708, 236, 750),
         f.btn,
         [255, 255, 255],
         DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
@@ -1583,7 +1699,7 @@ unsafe fn paint_main_inner(ctx: &UiCtx, hdc: HDC) {
     draw_text(
         mem,
         "Copy last text",
-        l.rect(244, 652, 464, 694),
+        l.rect(244, 708, 464, 750),
         f.btn,
         C_TEXT,
         DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
@@ -1611,7 +1727,7 @@ unsafe fn draw_header_text(mem: HDC, ctx: &UiCtx, _sn: &Snap, l: &Layout, f: &Fo
     );
     draw_text(
         mem,
-        "Persian · English · offline",
+        "Persian · English · Turkish",
         l.rect(126, 22, 298, 46),
         f.small,
         C_TEXT_MUTE,
@@ -1637,7 +1753,7 @@ unsafe fn draw_header_text(mem: HDC, ctx: &UiCtx, _sn: &Snap, l: &Layout, f: &Fo
     );
     draw_text(
         mem,
-        "Hold, speak, release — text pastes right where you type.",
+        "Hold, speak, release — offline dictation pastes where you type.",
         l.rect(24, 56, 458, 78),
         f.h3,
         C_TEXT_DIM,
@@ -1663,7 +1779,7 @@ unsafe fn draw_footer_text(mem: HDC, sn: &Snap, l: &Layout, f: &Fonts, update_ho
     draw_text(
         mem,
         "Closing this window keeps Nava in the tray  ·  Quit from the tray icon",
-        l.rect(16, 700, 464, 722),
+        l.rect(16, 762, 464, 784),
         f.small,
         C_TEXT_MUTE,
         DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
@@ -1677,7 +1793,7 @@ unsafe fn draw_footer_text(mem: HDC, sn: &Snap, l: &Layout, f: &Fonts, update_ho
     draw_text(
         mem,
         &label,
-        l.rect(16, 726, 464, 748),
+        l.rect(16, 788, 464, 810),
         f.small,
         col,
         DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
@@ -1753,6 +1869,55 @@ unsafe fn format_history_time(ts: i64) -> String {
     }
 }
 
+/// History pill label + colours for a language tag: "fa", "en", "tr" or a translate tag like "fa → tr".
+fn hist_pill(tag: &str) -> (String, [u8; 3], [u8; 3], [u8; 3], [u8; 3]) {
+    let t = tag.trim();
+    if let Some((a, b)) = t.split_once('→') {
+        let label = format!(
+            "{}→{}",
+            a.trim().to_ascii_uppercase(),
+            b.trim().to_ascii_uppercase()
+        );
+        return (
+            label,
+            [56, 46, 100],
+            [44, 36, 80],
+            [100, 86, 168],
+            [198, 184, 255],
+        );
+    }
+    match t.to_ascii_lowercase().as_str() {
+        "fa" => (
+            "FA".to_string(),
+            [44, 68, 122],
+            [36, 56, 104],
+            [76, 110, 178],
+            [168, 196, 255],
+        ),
+        "en" => (
+            "EN".to_string(),
+            [30, 68, 58],
+            [24, 56, 48],
+            [52, 116, 96],
+            [140, 224, 190],
+        ),
+        "tr" => (
+            "TR".to_string(),
+            [86, 52, 40],
+            [68, 38, 30],
+            [150, 88, 66],
+            [255, 186, 156],
+        ),
+        _ => (
+            t.to_ascii_uppercase(),
+            [40, 44, 56],
+            [32, 36, 46],
+            [70, 78, 96],
+            [200, 208, 222],
+        ),
+    }
+}
+
 fn build_history_canvas(cw: i32, ch: i32, ctx: &UiCtx, l: &Layout) -> Canvas {
     let mut cv = Canvas::new(cw, ch, Some(C_BG_TOP));
     cv.vgradient(C_BG_TOP, C_BG_BOT);
@@ -1788,17 +1953,12 @@ fn build_history_canvas(cw: i32, ch: i32, ctx: &UiCtx, l: &Layout) -> Canvas {
         cv.round_rect_stroke(rx0, ry0, rx1, ry1, rr, (1.0 * s).max(1.0), C_EDIT_BORDER, 1.0);
         cv.hline_fade(rx0 + rr, rx1 - rr, ry0 + 1.3 * s, (1.0 * s).max(1.0), [255, 255, 255], 0.05, 20.0 * s);
 
-        // language pill (FA / EN)
-        let is_fa = ctx.history[idx].lang.eq_ignore_ascii_case("fa");
-        let (px0, py0, px1, py1) = l.fr(40.0, ry + 10.0, 68.0, ry + 26.0);
+        // language pill (FA / EN / TR / FA→TR …)
+        let (_, ptop, pbot, pborder, _) = hist_pill(&ctx.history[idx].lang);
+        let (px0, py0, px1, py1) = l.fr(40.0, ry + 10.0, 84.0, ry + 26.0);
         let pr = (py1 - py0) * 0.5;
-        if is_fa {
-            cv.round_rect(px0, py0, px1, py1, pr, [44, 68, 122], [36, 56, 104], 1.0);
-            cv.round_rect_stroke(px0, py0, px1, py1, pr, (1.0 * s).max(1.0), [76, 110, 178], 0.85);
-        } else {
-            cv.round_rect(px0, py0, px1, py1, pr, [30, 68, 58], [24, 56, 48], 1.0);
-            cv.round_rect_stroke(px0, py0, px1, py1, pr, (1.0 * s).max(1.0), [52, 116, 96], 0.85);
-        }
+        cv.round_rect(px0, py0, px1, py1, pr, ptop, pbot, 1.0);
+        cv.round_rect_stroke(px0, py0, px1, py1, pr, (1.0 * s).max(1.0), pborder, 0.85);
 
         // per-row Copy pill
         let (bx0, by0, bx1, by1) = l.fr(376.0, ry + 8.0, 444.0, ry + 34.0);
@@ -1944,20 +2104,20 @@ unsafe fn paint_history_inner(ctx: &UiCtx, hdc: HDC) {
         }
         let e = &ctx.history[idx];
         let ry = HIST_TOP + i as f32 * HIST_ROW_PITCH;
-        let is_fa = e.lang.eq_ignore_ascii_case("fa");
+        let (plabel, _, _, _, ptext) = hist_pill(&e.lang);
         draw_text(
             mem,
-            if is_fa { "FA" } else { "EN" },
-            l.rect(40, (ry + 10.0) as f64, 68, (ry + 26.0) as f64),
+            &plabel,
+            l.rect(40, (ry + 10.0) as f64, 84, (ry + 26.0) as f64),
             f.pill,
-            if is_fa { [168, 196, 255] } else { [140, 224, 190] },
+            ptext,
             DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
         );
         let ts = format_history_time(e.ts);
         draw_text(
             mem,
             &ts,
-            l.rect(76, (ry + 8.0) as f64, 330, (ry + 26.0) as f64),
+            l.rect(92, (ry + 8.0) as f64, 330, (ry + 26.0) as f64),
             f.small,
             C_TEXT_DIM,
             DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
@@ -2041,7 +2201,8 @@ unsafe fn render_overlay_ctx(ctx: &UiCtx) {
     let s = ctx.layout.s;
     let text = ctx.overlay_text.clone();
     let color = overlay_color(&text);
-    let animate = text.contains("Listening") || text.contains("Transcribing");
+    let animate =
+        text.contains("Listening") || text.contains("Transcribing") || text.contains("Translating");
     let pulse = if animate {
         let period = if text.contains("Listening") { 1.15 } else { 1.8 };
         let t = ctx.overlay_shown_at.elapsed().as_secs_f32();
@@ -2055,7 +2216,7 @@ unsafe fn render_overlay_ctx(ctx: &UiCtx) {
     let dot_d = 9.0 * s;
     let gap = 10.0 * s;
     let pad_r = 24.0 * s;
-    let pw = (pad_l + dot_d + gap + tw + pad_r).clamp(212.0 * s, 292.0 * s);
+    let pw = (pad_l + dot_d + gap + tw + pad_r).clamp(212.0 * s, 360.0 * s);
     let ph = 44.0 * s;
     let mx = 24.0 * s;
     let my = 20.0 * s;
@@ -2178,9 +2339,13 @@ unsafe fn paint_popup_inner(ctx: &UiCtx, hwnd: HWND) {
     let n = popup_count(ctx, kind);
     let sn = snap(&ctx.state);
     let sel: usize = if kind == 1 {
-        sn.lang as usize
+        lang_index(sn.lang)
     } else if kind == 2 {
         sn.hotkey as usize
+    } else if kind == 4 {
+        tr_hotkey_index(sn.translate_hotkey)
+    } else if kind == 5 {
+        tr_to_index(sn.translate_to)
     } else {
         // Microphone: 0 = System default; if the saved device is not connected right now,
         // "System default" is what recording would actually use, so it gets the check mark.
@@ -2283,9 +2448,11 @@ unsafe fn open_popup(kind: u8) {
         let n = popup_count(ctx, kind);
         let (pw, ph) = popup_win_size(n, s);
         let anchor_y = match kind {
-            1 => 282.0,
-            2 => 328.0,
-            _ => 374.0,
+            1 => 280.0,
+            2 => 322.0,
+            4 => 406.0,
+            5 => 448.0,
+            _ => 364.0,
         };
         let mut origin = POINT {
             x: ctx.layout.i(146.0),
@@ -2368,6 +2535,10 @@ unsafe fn popup_click(lparam: LPARAM) {
                 apply_lang(ctx, idx as usize);
             } else if kind == 2 {
                 apply_hotkey(ctx, idx as usize);
+            } else if kind == 4 {
+                apply_translate_hotkey(ctx, idx as usize);
+            } else if kind == 5 {
+                apply_translate_to(ctx, idx as usize);
             } else {
                 apply_mic(ctx, idx as usize);
             }
@@ -2412,17 +2583,17 @@ unsafe extern "system" fn popup_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
 }
 
 fn apply_lang(ctx: &mut UiCtx, idx: usize) {
-    let choice = match idx {
-        1 => LangChoice::En,
-        2 => LangChoice::Auto,
-        _ => LangChoice::Fa,
-    };
+    let choice = lang_from_index(idx);
     let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
     st.lang = choice;
     st.status_line = format!("Language: {}", lang_label(choice));
     save_settings(&st);
     st.bump();
     drop(st);
+    // Turkish is an optional model: download + load it lazily in the background.
+    if matches!(choice, LangChoice::Tr | LangChoice::Auto3) {
+        let _ = ctx.cmd_tx.send(EngineCmd::EnsureTurkish);
+    }
     let h = ctx.hwnd;
     unsafe {
         let _ = InvalidateRect(h, None, false);
@@ -2442,6 +2613,38 @@ fn apply_hotkey(ctx: &mut UiCtx, idx: usize) {
     if st.phase == Phase::Ready {
         st.status_line = ready_line(choice);
     }
+    save_settings(&st);
+    st.bump();
+    drop(st);
+    let h = ctx.hwnd;
+    unsafe {
+        let _ = InvalidateRect(h, None, false);
+    }
+}
+
+fn apply_translate_hotkey(ctx: &mut UiCtx, idx: usize) {
+    let choice = tr_hotkey_from_index(idx);
+    crate::hook::set_translate_mode(choice as u32);
+    let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+    st.translate_hotkey = choice;
+    st.status_line = match choice {
+        TranslateHotkeyChoice::Off => "Translate hotkey: Off".to_string(),
+        _ => format!("Translate hotkey: {}", translate_hotkey_name(choice)),
+    };
+    save_settings(&st);
+    st.bump();
+    drop(st);
+    let h = ctx.hwnd;
+    unsafe {
+        let _ = InvalidateRect(h, None, false);
+    }
+}
+
+fn apply_translate_to(ctx: &mut UiCtx, idx: usize) {
+    let choice = tr_to_from_index(idx);
+    let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+    st.translate_to = choice;
+    st.status_line = format!("Translate to: {}", choice.label());
     save_settings(&st);
     st.bump();
     drop(st);
@@ -2638,33 +2841,37 @@ unsafe fn on_command(wparam: WPARAM) {
 
 fn hit_test(l: &Layout, sn: &Snap, x: i32, y: i32) -> Hit {
     let _ = sn;
-    if l.contains(l.rect(396, 390, 448, 420), x, y) {
+    if l.contains(l.rect(396, 464, 448, 494), x, y) {
         Hit::Toggle
-    } else if l.contains(l.rect(396, 436, 448, 466), x, y) {
+    } else if l.contains(l.rect(396, 506, 448, 536), x, y) {
         Hit::ToggleStartup
     } else if l.contains(l.rect(302, 16, 374, 44), x, y) {
         Hit::HistoryBtn
-    } else if l.contains(l.rect(16, 726, 464, 748), x, y) {
+    } else if l.contains(l.rect(16, 788, 464, 810), x, y) {
         Hit::UpdateLink
-    } else if l.contains(l.rect(368, 500, 448, 528), x, y) {
+    } else if l.contains(l.rect(368, 568, 448, 596), x, y) {
         Hit::CopyPill
-    } else if l.contains(l.rect(16, 652, 236, 694), x, y) {
+    } else if l.contains(l.rect(16, 708, 236, 750), x, y) {
         Hit::BtnPaste
-    } else if l.contains(l.rect(244, 652, 464, 694), x, y) {
+    } else if l.contains(l.rect(244, 708, 464, 750), x, y) {
         Hit::BtnCopy
-    } else if l.contains(l.rect(146, 244, 448, 282), x, y) {
+    } else if l.contains(l.rect(146, 244, 448, 280), x, y) {
         Hit::LangDD
-    } else if l.contains(l.rect(146, 290, 448, 328), x, y) {
+    } else if l.contains(l.rect(146, 286, 448, 322), x, y) {
         Hit::HotkeyDD
-    } else if l.contains(l.rect(146, 336, 448, 374), x, y) {
+    } else if l.contains(l.rect(146, 328, 448, 364), x, y) {
         Hit::MicDD
+    } else if l.contains(l.rect(146, 370, 448, 406), x, y) {
+        Hit::TransKeyDD
+    } else if l.contains(l.rect(146, 412, 448, 448), x, y) {
+        Hit::TransToDD
     } else {
         Hit::None
     }
 }
 
 fn hit_test_history(l: &Layout, count: usize, scroll: usize, x: i32, y: i32) -> i32 {
-    if l.contains(l.rect(16, 726, 464, 748), x, y) {
+    if l.contains(l.rect(16, 788, 464, 810), x, y) {
         return HIST_UPDATE;
     }
     if l.contains(l.rect(352, 96, 448, 128), x, y) {
@@ -2909,6 +3116,8 @@ unsafe fn on_lbutton_up(hwnd: HWND, lparam: LPARAM) {
             Hit::LangDD => open_kind = 1,
             Hit::HotkeyDD => open_kind = 2,
             Hit::MicDD => open_kind = 3,
+            Hit::TransKeyDD => open_kind = 4,
+            Hit::TransToDD => open_kind = 5,
             Hit::None => {}
         }
     });
@@ -3032,7 +3241,7 @@ unsafe fn rebuild_for_dpi(ctx: &mut UiCtx, dpi: u32) {
         WPARAM(0x0001 | 0x0002),
         LPARAM((pad << 16) | (pad & 0xFFFF)),
     );
-    let er = ctx.layout.rect(32, 536, 448, 624);
+    let er = ctx.layout.rect(32, 604, 448, 680);
     let _ = SetWindowPos(
         ctx.h_edit,
         None,
@@ -3414,7 +3623,7 @@ pub fn run(state: Arc<Mutex<AppState>>, cmd_tx: Sender<EngineCmd>, start_minimiz
 
         // Transcript edit box (hidden until there is text)
         let w_empty = wide("");
-        let er = layout.rect(32, 536, 448, 624);
+        let er = layout.rect(32, 604, 448, 680);
         let h_edit = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             w!("EDIT"),

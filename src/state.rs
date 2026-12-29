@@ -11,6 +11,8 @@ pub enum LangChoice {
     Fa = 0,
     En = 1,
     Auto = 2,
+    Tr = 3,
+    Auto3 = 4,
 }
 
 impl LangChoice {
@@ -19,6 +21,8 @@ impl LangChoice {
             "fa" => Some(Self::Fa),
             "en" => Some(Self::En),
             "auto" => Some(Self::Auto),
+            "tr" => Some(Self::Tr),
+            "auto3" => Some(Self::Auto3),
             _ => None,
         }
     }
@@ -27,6 +31,8 @@ impl LangChoice {
             Self::Fa => "fa",
             Self::En => "en",
             Self::Auto => "auto",
+            Self::Tr => "tr",
+            Self::Auto3 => "auto3",
         }
     }
 }
@@ -68,6 +74,86 @@ impl HotkeyChoice {
     }
 }
 
+/// Hold-to-translate hotkey (separate from the offline dictation hotkey).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TranslateHotkeyChoice {
+    CtrlAlt = 0,
+    CtrlShift = 1,
+    F9 = 2,
+    Off = 3,
+}
+
+impl TranslateHotkeyChoice {
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s.trim() {
+            "ctrlalt" => Some(Self::CtrlAlt),
+            "ctrlshift" => Some(Self::CtrlShift),
+            "f9" => Some(Self::F9),
+            "off" => Some(Self::Off),
+            _ => None,
+        }
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::CtrlAlt => "ctrlalt",
+            Self::CtrlShift => "ctrlshift",
+            Self::F9 => "f9",
+            Self::Off => "off",
+        }
+    }
+}
+
+pub fn translate_hotkey_name(c: TranslateHotkeyChoice) -> &'static str {
+    match c {
+        TranslateHotkeyChoice::CtrlAlt => "Left Ctrl + Left Alt",
+        TranslateHotkeyChoice::CtrlShift => "Left Ctrl + Left Shift",
+        TranslateHotkeyChoice::F9 => "F9",
+        TranslateHotkeyChoice::Off => "Off",
+    }
+}
+
+/// Target language for Direct Speak-to-Translate.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TranslateTo {
+    Tr = 0,
+    En = 1,
+    Fa = 2,
+}
+
+impl TranslateTo {
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s.trim() {
+            "tr" => Some(Self::Tr),
+            "en" => Some(Self::En),
+            "fa" => Some(Self::Fa),
+            _ => None,
+        }
+    }
+    /// ISO code used for the translation request and the history tag.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Tr => "tr",
+            Self::En => "en",
+            Self::Fa => "fa",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Tr => "Turkish",
+            Self::En => "English",
+            Self::Fa => "Persian",
+        }
+    }
+    /// Upper-case badge shown in the pill/status, e.g. `Listening (→ TR)…`.
+    pub fn upper(self) -> &'static str {
+        match self {
+            Self::Tr => "TR",
+            Self::En => "EN",
+            Self::Fa => "FA",
+        }
+    }
+}
+
 pub fn ready_line(hk: HotkeyChoice) -> String {
     match hk {
         HotkeyChoice::LeftAlt => "Ready — hold Left Alt, speak, release".to_string(),
@@ -91,7 +177,9 @@ pub fn lang_label(l: LangChoice) -> &'static str {
     match l {
         LangChoice::Fa => "Persian",
         LangChoice::En => "English",
-        LangChoice::Auto => "Auto",
+        LangChoice::Tr => "Turkish",
+        LangChoice::Auto => "Auto (EN/FA)",
+        LangChoice::Auto3 => "Auto (EN/FA/TR)",
     }
 }
 
@@ -123,6 +211,8 @@ pub struct AppState {
     pub dl_detail: String,
     pub lang: LangChoice,
     pub hotkey: HotkeyChoice,
+    pub translate_hotkey: TranslateHotkeyChoice,
+    pub translate_to: TranslateTo,
     pub auto_paste: bool,
     /// Selected microphone device name; empty = system default.
     pub mic: String,
@@ -147,6 +237,8 @@ impl AppState {
             dl_detail: String::new(),
             lang: LangChoice::Fa,
             hotkey: HotkeyChoice::LeftAlt,
+            translate_hotkey: TranslateHotkeyChoice::CtrlAlt,
+            translate_to: TranslateTo::Tr,
             auto_paste: true,
             mic: String::new(),
             start_with_windows: false,
@@ -199,6 +291,16 @@ pub fn load_settings(st: &mut AppState) {
                     st.hotkey = h;
                 }
             }
+            "translate_hotkey" => {
+                if let Some(t) = TranslateHotkeyChoice::from_str(v) {
+                    st.translate_hotkey = t;
+                }
+            }
+            "translate_to" => {
+                if let Some(t) = TranslateTo::from_str(v) {
+                    st.translate_to = t;
+                }
+            }
             "autopaste" => st.auto_paste = v.trim() != "0",
             "mic" => st.mic = v.trim().to_string(),
             _ => {}
@@ -211,9 +313,11 @@ pub fn save_settings(st: &AppState) {
     let _ = fs::create_dir_all(&dir);
     let mic: String = st.mic.replace(['\r', '\n'], " ").trim().to_string();
     let body = format!(
-        "lang={}\nhotkey={}\nautopaste={}\nmic={}\n",
+        "lang={}\nhotkey={}\ntranslate_hotkey={}\ntranslate_to={}\nautopaste={}\nmic={}\n",
         st.lang.as_str(),
         st.hotkey.as_str(),
+        st.translate_hotkey.as_str(),
+        st.translate_to.code(),
         if st.auto_paste { 1 } else { 0 },
         mic
     );
