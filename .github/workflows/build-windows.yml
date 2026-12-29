@@ -1,4 +1,3 @@
-```yaml
 name: Build Windows
 
 on:
@@ -114,4 +113,3 @@ jobs:
             - هستهٔ تشخیص گفتار: tinyasr از `dkaraush` (مجوز Apache-2.0)
           files: |
             target/release/Nava.exe
-```
