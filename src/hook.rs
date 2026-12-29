@@ -37,6 +37,8 @@ struct Inner {
     active: bool,
     /// another key was pressed while the hotkey was held -> cancelled
     other: bool,
+    /// V is held down as part of a re-paste chord (ignore key repeat)
+    v_down: bool,
 }
 
 static INNER: Mutex<Inner> = Mutex::new(Inner {
@@ -44,6 +46,7 @@ static INNER: Mutex<Inner> = Mutex::new(Inner {
     shift: false,
     active: false,
     other: false,
+    v_down: false,
 });
 static TX: Mutex<Option<Sender<HookEvent>>> = Mutex::new(None);
 
@@ -107,9 +110,18 @@ fn process_key(vk: u16, down: bool) -> bool {
     };
 
     // --- Ctrl+Shift+V : re-paste the last transcript (always active) ---
-    if vk == VK_V.0 && down && s.ctrl && s.shift {
-        send(HookEvent::Repaste);
-        return true; // swallow so the app does not paste twice
+    if vk == VK_V.0 {
+        if down {
+            if s.ctrl && s.shift {
+                if !s.v_down {
+                    s.v_down = true;
+                    send(HookEvent::Repaste);
+                }
+                return true; // swallow so the app does not paste twice
+            }
+        } else {
+            s.v_down = false;
+        }
     }
 
     // --- hold-to-talk hotkeys ---

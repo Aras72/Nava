@@ -589,17 +589,21 @@ unsafe fn add_tray(ctx: &UiCtx) -> bool {
 }
 
 unsafe fn hide_to_tray() {
-    with_ui(|ctx| {
-        let _ = ShowWindow(ctx.hwnd, SW_HIDE);
-        if !ctx.balloon_shown {
-            ctx.balloon_shown = true;
+    let (hwnd, do_balloon) = with_ui(|ctx| {
+        let first = !ctx.balloon_shown;
+        ctx.balloon_shown = true;
+        (ctx.hwnd, first)
+    });
+    let _ = ShowWindow(hwnd, SW_HIDE);
+    if do_balloon {
+        with_ui(|ctx| {
             balloon(
                 ctx,
                 "Nava",
-                "نوا در سینی سیستم اجرا می‌ماند. برای خروج، روی آیکون سینی کلیک راست کن.",
+                "نوا در سینی سیستم می‌ماند. برای خروج، روی آیکون سینی کلیک راست کن.",
             );
-        }
-    });
+        });
+    }
 }
 
 fn quit_app() {
@@ -659,7 +663,8 @@ unsafe fn on_command(wparam: WPARAM) {
             });
         }
         ID_TRAY_SHOW => {
-            with_ui(|ctx| show_main(ctx.hwnd));
+            let hwnd = with_ui(|ctx| ctx.hwnd);
+            show_main(hwnd);
         }
         ID_TRAY_PASTE => {
             with_ui(|ctx| {
@@ -698,10 +703,13 @@ unsafe fn on_click(lparam: LPARAM) {
 
 unsafe fn on_tray(lparam: LPARAM) {
     let ev = (lparam.0 & 0xFFFF) as u32;
+    let hwnd = with_ui(|ctx| ctx.hwnd);
     if ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU {
-        with_ui(|ctx| show_tray_menu(ctx.hwnd));
+        // Not inside with_ui: TrackPopupMenu runs a modal message loop that can dispatch
+        // our WM_TIMER / WM_PAINT back into this window.
+        show_tray_menu(hwnd);
     } else if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
-        with_ui(|ctx| show_main(ctx.hwnd));
+        show_main(hwnd);
     }
 }
 
