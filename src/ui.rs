@@ -126,7 +126,7 @@ thread_local! {
 
 fn try_with_ui<R>(f: impl FnOnce(&mut UiCtx) -> R) -> Option<R> {
     UI.with(|u| {
-        let mut b = u.borrow_mut();
+        let mut b = u.try_borrow_mut().ok()?;
         b.as_mut().map(f)
     })
 }
@@ -866,7 +866,7 @@ pub fn run(state: Arc<Mutex<AppState>>, cmd_tx: Sender<EngineCmd>) {
         let wh = wr.bottom - wr.top;
         let sw = GetSystemMetrics(SM_CXSCREEN);
         let sh = GetSystemMetrics(SM_CYSCREEN);
-        let wname = wide("Nava — نوا");
+        let wname = wide("Nava");
         let Ok(hwnd) = CreateWindowExW(
             exstyle,
             PCWSTR(cls_main.as_ptr()),
@@ -928,7 +928,7 @@ pub fn run(state: Arc<Mutex<AppState>>, cmd_tx: Sender<EngineCmd>) {
         // children: subtitle, status, combos, transcript edit
         let w_sub = wide("نگه دار، بگو، رها کن؛ متن خودکار داخل همان کادر پیست می‌شود.");
         let h_subtitle = CreateWindowExW(
-            WINDOW_EX_STYLE(0),
+            WINDOW_EX_STYLE(WS_EX_RTLREADING.0),
             w!("STATIC"),
             PCWSTR(w_sub.as_ptr()),
             WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | SS_LEFT.0 | SS_NOPREFIX.0),
@@ -946,7 +946,7 @@ pub fn run(state: Arc<Mutex<AppState>>, cmd_tx: Sender<EngineCmd>) {
 
         let w_stat = wide("آماده‌سازی…");
         let h_status = CreateWindowExW(
-            WINDOW_EX_STYLE(0),
+            WINDOW_EX_STYLE(WS_EX_RTLREADING.0),
             w!("STATIC"),
             PCWSTR(w_stat.as_ptr()),
             WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | SS_LEFT.0 | SS_NOPREFIX.0),
