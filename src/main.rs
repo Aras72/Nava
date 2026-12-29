@@ -15,9 +15,31 @@ use std::time::Instant;
 use windows::core::w;
 use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
 use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
 
 use crate::engine::EngineCmd;
 use crate::hook::HookEvent;
+
+fn install_crash_handler() {
+    std::panic::set_hook(Box::new(|info| {
+        let msg = format!("Nava crashed:\n{info}");
+        let log_path = std::env::temp_dir().join("nava-crash.log");
+        let _ = std::fs::write(&log_path, &msg);
+        let wmsg: Vec<u16> = format!("{msg}\n\nLog: {}", log_path.display())
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let wtitle: Vec<u16> = "Nava Error\0".encode_utf16().collect();
+        unsafe {
+            let _ = MessageBoxW(
+                None,
+                windows::core::PCWSTR(wmsg.as_ptr()),
+                windows::core::PCWSTR(wtitle.as_ptr()),
+                MB_OK | MB_ICONERROR,
+            );
+        }
+    }));
+}
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -25,6 +47,8 @@ fn main() {
         run_selftest();
         return;
     }
+
+    install_crash_handler();
 
     // Single instance: a second launch just exits (otherwise two hooks would both paste).
     let _mutex = unsafe { CreateMutexW(None, true, w!("Local\\Nava.SingleInstance")) };

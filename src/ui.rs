@@ -124,12 +124,15 @@ thread_local! {
     static UI: RefCell<Option<UiCtx>> = RefCell::new(None);
 }
 
-fn with_ui<R>(f: impl FnOnce(&mut UiCtx) -> R) -> R {
+fn try_with_ui<R>(f: impl FnOnce(&mut UiCtx) -> R) -> Option<R> {
     UI.with(|u| {
         let mut b = u.borrow_mut();
-        let ctx = b.as_mut().expect("UI context not initialized");
-        f(ctx)
+        b.as_mut().map(f)
     })
+}
+
+fn with_ui<R>(f: impl FnOnce(&mut UiCtx) -> R) -> R {
+    try_with_ui(f).expect("UI context not initialized")
 }
 
 #[derive(Clone)]
@@ -372,7 +375,7 @@ unsafe fn set_combo_if_needed(h: HWND, sel: usize) {
 }
 
 fn tick(hwnd: HWND) {
-    with_ui(|ctx| unsafe {
+    let _ = try_with_ui(|ctx| unsafe {
         let sn = snap(&ctx.state);
 
         // status text
@@ -443,7 +446,7 @@ fn tick(hwnd: HWND) {
 }
 
 fn paint(hwnd: HWND) {
-    with_ui(|ctx| unsafe {
+    let painted = try_with_ui(|ctx| unsafe {
         let mut ps = PAINTSTRUCT::default();
         let hdc = BeginPaint(hwnd, &mut ps);
         let mut rc = RECT::default();
@@ -530,6 +533,13 @@ fn paint(hwnd: HWND) {
         let _ = DeleteDC(mem);
         let _ = EndPaint(hwnd, &ps);
     });
+    if painted.is_none() {
+        unsafe {
+            let mut ps = PAINTSTRUCT::default();
+            let _ = BeginPaint(hwnd, &mut ps);
+            let _ = EndPaint(hwnd, &ps);
+        }
+    }
 }
 
 unsafe fn show_tray_menu(hwnd: HWND) {
@@ -713,10 +723,10 @@ unsafe fn on_tray(lparam: LPARAM) {
     }
 }
 
-unsafe fn on_ctlcolor(wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+unsafe fn on_ctlcolor(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let hdc = HDC(wparam.0 as *mut c_void);
     let ctrl = lparam.0;
-    with_ui(|ctx| {
+    try_with_ui(|ctx| {
         let (bg, fg, brush): (COLORREF, COLORREF, HBRUSH) = if ctrl == ctx.h_edit.0 as isize {
             (EDIT_BG, TEXT, ctx.br_edit)
         } else if ctrl == ctx.h_status.0 as isize {
@@ -730,6 +740,7 @@ unsafe fn on_ctlcolor(wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         let _ = SetBkColor(hdc, bg);
         LRESULT(brush.0 as isize)
     })
+    .unwrap_or_else(|| DefWindowProcW(hwnd, msg, wparam, lparam))
 }
 
 unsafe extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -743,7 +754,7 @@ unsafe extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             tick(hwnd);
             LRESULT(0)
         }
-        WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => on_ctlcolor(wparam, lparam),
+        WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => on_ctlcolor(hwnd, msg, wparam, lparam),
         WM_COMMAND => {
             on_command(wparam);
             LRESULT(0)
