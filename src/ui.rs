@@ -1802,7 +1802,7 @@ unsafe fn draw_header_text(mem: HDC, ctx: &UiCtx, _sn: &Snap, l: &Layout, f: &Fo
     draw_text(
         mem,
         "Nava",
-        l.rect(52, 14, 240, 54),
+        l.rect(52, 11, 240, 51),
         f.title,
         C_TEXT,
         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
