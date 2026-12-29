@@ -473,8 +473,8 @@ fn paint(hwnd: HWND) {
             let _ = DeleteObject(p);
         }
         draw_text(mem, "Nava", l.rect(50, 16, 240, 54), f.title, TEXT, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
-        draw_text(mem, "Persian · English · offline dictation", l.rect(150, 26, 340, 50), f.h3, TEXT_DIM, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
-        draw_text(mem, "v1.0 · Windows x64", l.rect(300, 20, 456, 48), f.small, TEXT_MUTE, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
+        draw_text(mem, "Persian · English · offline", l.rect(150, 26, 300, 50), f.h3, TEXT_DIM, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+        draw_text(mem, "v1.0", l.rect(390, 20, 456, 48), f.small, TEXT_MUTE, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
 
         // cards
         fill_round_rect(mem, l.rect(16, 88, 464, 224), l.v(12), CARD, Some(CARD_BORDER));
