@@ -77,6 +77,9 @@ const ID_PROXY_EDIT: usize = 3001;
 const PROXY_PLACEHOLDER: &str = "HTTP/SOCKS5 or blank";
 const PROXY_HINT: &str =
     "Supports HTTP / HTTPS / SOCKS5 (e.g. 127.0.0.1:10809). MTProto not supported.";
+const PROXY_EXAMPLES: &str = "HTTP / HTTPS:  host:port · http://user:pass@host:port · https://host:port\nSOCKS5:  socks5://user:pass@host:port · tg://socks?server=…&port=…&user=…&pass=…";
+const PROXY_SAVED_NOTE: &str =
+    "Saved in settings.ini as proxy=. Leave blank for a direct connection (system proxy settings).";
 const WM_TRAY: u32 = WM_APP + 1;
 const TIMER_UI: usize = 1;
 const TIMER_OVERLAY: usize = 2;
@@ -99,6 +102,21 @@ const HIST_NONE: i32 = -1;
 const HIST_CLEAR: i32 = -2;
 const HIST_BACK: i32 = -3;
 const HIST_UPDATE: i32 = -4;
+const HIST_PROXY_CHIP: i32 = -5;
+const HIST_HISTORY_CHIP: i32 = -6;
+
+// Proxy-view hit codes (view == 2)
+const PX_NONE: i32 = -1;
+const PX_SAVE: i32 = -2;
+const PX_CLEAR: i32 = -3;
+const PX_BACK: i32 = -4;
+const PX_UPDATE: i32 = -5;
+const PX_PROXY_CHIP: i32 = -6;
+const PX_HISTORY_CHIP: i32 = -7;
+
+// Header navigation chips (logical px): History + Proxy, right next to each other.
+const CHIP_HISTORY: (f32, f32, f32, f32) = (280.0, 16.0, 342.0, 44.0);
+const CHIP_PROXY: (f32, f32, f32, f32) = (347.0, 16.0, 403.0, 44.0);
 
 const MIC_DEFAULT_LABEL: &str = "System default";
 
@@ -136,7 +154,7 @@ impl Layout {
         Self {
             s,
             w: (480.0 * s).round() as i32,
-            h: (849.0 * s).round() as i32,
+            h: (822.0 * s).round() as i32,
         }
     }
     fn f(&self, x: f32) -> f32 {
@@ -824,6 +842,7 @@ enum Hit {
     Toggle,
     ToggleStartup,
     HistoryBtn,
+    ProxyBtn,
     UpdateLink,
     CopyPill,
     BtnPaste,
@@ -864,7 +883,7 @@ struct UiCtx {
     tracking: bool,
     popup_kind: u8, // 0 = closed, 1 = language, 2 = hotkey, 3 = microphone, 4 = translate hotkey, 5 = translate to
     popup_hover: i32,
-    // View: 0 = main settings screen, 1 = history screen
+    // View: 0 = main settings screen, 1 = history screen, 2 = proxy screen
     view: u8,
     mic_items: Vec<String>,
     history: Vec<crate::history::Entry>,
@@ -872,6 +891,9 @@ struct UiCtx {
     history_copied: Option<(usize, Instant)>,
     hist_hover: i32,
     hist_pressed: i32,
+    // Proxy view (view == 2): where Back returns to + last Save/Clear notice (text, ok, until).
+    proxy_back: u8,
+    proxy_notice: Option<(String, bool, Instant)>,
 }
 
 thread_local! {
@@ -898,6 +920,7 @@ struct Snap {
     auto_paste: bool,
     start_with_windows: bool,
     mic: String,
+    proxy: String,
     update: UpdateState,
     dl_file: String,
     dl_detail: String,
@@ -921,6 +944,7 @@ fn snap(state: &Arc<Mutex<AppState>>) -> Snap {
         auto_paste: st.auto_paste,
         start_with_windows: st.start_with_windows,
         mic: st.mic.clone(),
+        proxy: st.proxy.clone(),
         update: st.update.clone(),
         dl_file: st.dl_file.clone(),
         dl_detail: st.dl_detail.clone(),
@@ -1186,7 +1210,6 @@ fn build_main_canvas(
     pressed: Hit,
     popup_kind: u8,
     edit_visible: bool,
-    proxy_focused: bool,
     now: f32,
 ) -> Canvas {
     let mut cv = Canvas::new(cw, ch, Some(C_BG_TOP));
@@ -1199,12 +1222,13 @@ fn build_main_canvas(
     draw_brand_tile(&mut cv, l);
     // History chip (top-right, next to the version badge)
     draw_history_chip(&mut cv, l, false, hover == Hit::HistoryBtn, pressed == Hit::HistoryBtn);
+    draw_proxy_chip(&mut cv, l, false, hover == Hit::ProxyBtn, pressed == Hit::ProxyBtn);
 
     // Cards with soft shadows + hairline borders + top highlight
     let cards: [((f32, f32, f32, f32), f32); 3] = [
         ((16.0, 88.0, 464.0, 220.0), 14.0),
-        ((16.0, 232.0, 464.0, 575.0), 14.0),
-        ((16.0, 587.0, 464.0, 723.0), 14.0),
+        ((16.0, 232.0, 464.0, 548.0), 14.0),
+        ((16.0, 560.0, 464.0, 696.0), 14.0),
     ];
     for ((cx0, cy0, cx1, cy1), rad) in cards {
         let (x0, y0, x1, y1) = l.fr(cx0, cy0, cx1, cy1);
@@ -1256,13 +1280,13 @@ fn build_main_canvas(
         }
     }
 
-    // --- Card 2: dropdown boxes + proxy input + toggles ---
+    // --- Card 2: dropdown boxes + toggles ---
     let dd_rects: [(f32, f32, f32, f32, bool, bool, Hit); 5] = [
-        (146.0, 244.0, 448.0, 278.0, popup_kind == 1, hover == Hit::LangDD, Hit::LangDD),
-        (146.0, 282.0, 448.0, 316.0, popup_kind == 2, hover == Hit::HotkeyDD, Hit::HotkeyDD),
-        (146.0, 320.0, 448.0, 354.0, popup_kind == 3, hover == Hit::MicDD, Hit::MicDD),
-        (146.0, 358.0, 448.0, 392.0, popup_kind == 4, hover == Hit::TransKeyDD, Hit::TransKeyDD),
-        (146.0, 396.0, 448.0, 430.0, popup_kind == 5, hover == Hit::TransToDD, Hit::TransToDD),
+        (146.0, 244.0, 448.0, 280.0, popup_kind == 1, hover == Hit::LangDD, Hit::LangDD),
+        (146.0, 286.0, 448.0, 322.0, popup_kind == 2, hover == Hit::HotkeyDD, Hit::HotkeyDD),
+        (146.0, 328.0, 448.0, 364.0, popup_kind == 3, hover == Hit::MicDD, Hit::MicDD),
+        (146.0, 370.0, 448.0, 406.0, popup_kind == 4, hover == Hit::TransKeyDD, Hit::TransKeyDD),
+        (146.0, 412.0, 448.0, 448.0, popup_kind == 5, hover == Hit::TransToDD, Hit::TransToDD),
     ];
     for (dx0, dy0, dx1, dy1, open, hov, hit) in dd_rects {
         let (x0, y0, x1, y1) = l.fr(dx0, dy0, dx1, dy1);
@@ -1292,34 +1316,10 @@ fn build_main_canvas(
         cv.chevron(chx, chy, 4.5 * s, 2.2 * s, 1.7 * s, C_TEXT_DIM, 1.0);
     }
 
-    // --- PROXY input: recessed box (the child EDIT control sits inside it) ---
-    {
-        let (x0, y0, x1, y1) = l.fr(146.0, 438.0, 448.0, 472.0);
-        let r = 10.0 * s;
-        cv.shadow_round_rect(x0, y0 + 2.0 * s, x1, y1 + 2.0 * s, r, 8.0 * s, [0, 0, 0], 0.30);
-        cv.round_rect(x0, y0, x1, y1, r, C_EDIT_BG, C_EDIT_BG, 1.0);
-        let border = if proxy_focused {
-            [70, 108, 170]
-        } else {
-            C_EDIT_BORDER
-        };
-        cv.round_rect_stroke(
-            x0,
-            y0,
-            x1,
-            y1,
-            r,
-            ((if proxy_focused { 1.6 } else { 1.0 }) * s).max(1.0),
-            border,
-            1.0,
-        );
-        cv.hline_fade(x0 + r, x1 - r, y0 + 1.6 * s, 2.0 * s, [0, 0, 0], 0.45, 16.0 * s);
-    }
-
     // Toggles: Auto-paste + Start with Windows
     draw_toggle(
         &mut cv,
-        l.fr(396.0, 493.0, 448.0, 523.0),
+        l.fr(396.0, 464.0, 448.0, 494.0),
         sn.auto_paste,
         hover == Hit::Toggle,
         pressed == Hit::Toggle,
@@ -1327,7 +1327,7 @@ fn build_main_canvas(
     );
     draw_toggle(
         &mut cv,
-        l.fr(396.0, 533.0, 448.0, 563.0),
+        l.fr(396.0, 506.0, 448.0, 536.0),
         sn.start_with_windows,
         hover == Hit::ToggleStartup,
         pressed == Hit::ToggleStartup,
@@ -1336,7 +1336,7 @@ fn build_main_canvas(
 
     // --- Card 3: recessed transcript box ---
     {
-        let (x0, y0, x1, y1) = l.fr(28.0, 627.0, 452.0, 711.0);
+        let (x0, y0, x1, y1) = l.fr(28.0, 600.0, 452.0, 684.0);
         let r = 10.0 * s;
         cv.round_rect(x0, y0, x1, y1, r, C_EDIT_BG, C_EDIT_BG, 1.0);
         cv.round_rect_stroke(x0, y0, x1, y1, r, (1.0 * s).max(1.0), C_EDIT_BORDER, 1.0);
@@ -1345,7 +1345,7 @@ fn build_main_canvas(
         let _ = edit_visible;
 
         // Copy pill
-        let (px0, py0, px1, py1) = l.fr(368.0, 595.0, 448.0, 623.0);
+        let (px0, py0, px1, py1) = l.fr(368.0, 568.0, 448.0, 596.0);
         let pr = (py1 - py0) * 0.5;
         draw_secondary_button(
             &mut cv,
@@ -1363,7 +1363,7 @@ fn build_main_canvas(
 
     // --- Bottom action buttons ---
     {
-        let (x0, y0, x1, y1) = l.fr(16.0, 735.0, 236.0, 777.0);
+        let (x0, y0, x1, y1) = l.fr(16.0, 708.0, 236.0, 750.0);
         let r = (y1 - y0) * 0.5;
         let hov = hover == Hit::BtnPaste;
         let btn_pressed = pressed == Hit::BtnPaste;
@@ -1381,7 +1381,7 @@ fn build_main_canvas(
         cv.round_rect_stroke(x0, y0, x1, y1, r, (1.0 * s).max(1.0), [255, 255, 255], 0.14);
         cv.hline_fade(x0 + r, x1 - r, y0 + 1.6 * s, 1.2 * s, [255, 255, 255], 0.40, 30.0 * s);
 
-        let (sx0, sy0, sx1, sy1) = l.fr(244.0, 735.0, 464.0, 777.0);
+        let (sx0, sy0, sx1, sy1) = l.fr(244.0, 708.0, 464.0, 750.0);
         draw_secondary_button(
             &mut cv,
             sx0,
@@ -1422,9 +1422,16 @@ fn draw_brand_tile(cv: &mut Canvas, l: &Layout) {
 }
 
 /// Compact "History" chip in the header (inactive while on the main screen, lit while in History).
-fn draw_history_chip(cv: &mut Canvas, l: &Layout, active: bool, hov: bool, pressed: bool) {
+fn draw_nav_chip(
+    cv: &mut Canvas,
+    l: &Layout,
+    rect: (f32, f32, f32, f32),
+    active: bool,
+    hov: bool,
+    pressed: bool,
+) {
     let s = l.s;
-    let (x0, y0, x1, y1) = l.fr(302.0, 16.0, 374.0, 44.0);
+    let (x0, y0, x1, y1) = l.fr(rect.0, rect.1, rect.2, rect.3);
     let r = (y1 - y0) * 0.5;
     if active {
         cv.shadow_round_rect(x0, y0 + 2.0 * s, x1, y1 + 2.0 * s, r, 8.0 * s, [0, 0, 0], 0.32);
@@ -1434,6 +1441,16 @@ fn draw_history_chip(cv: &mut Canvas, l: &Layout, active: bool, hov: bool, press
     } else {
         draw_secondary_button(cv, x0, y0, x1, y1, r, hov, pressed, true, s);
     }
+}
+
+/// Compact "History" chip in the header (lit while the History view is open).
+fn draw_history_chip(cv: &mut Canvas, l: &Layout, active: bool, hov: bool, pressed: bool) {
+    draw_nav_chip(cv, l, CHIP_HISTORY, active, hov, pressed);
+}
+
+/// Compact "Proxy" chip right next to History (lit while the Proxy view is open).
+fn draw_proxy_chip(cv: &mut Canvas, l: &Layout, active: bool, hov: bool, pressed: bool) {
+    draw_nav_chip(cv, l, CHIP_PROXY, active, hov, pressed);
 }
 
 /// The v1.1.0 dark luxury toggle switch (anti-aliased track + shaded thumb).
@@ -1502,12 +1519,43 @@ fn draw_secondary_button(
     cv.hline_fade(x0 + r, x1 - r, y0 + 1.5 * s, 1.0 * s, [255, 255, 255], 0.10 * dim, 26.0 * s);
 }
 
+/// Accent (blue) primary button, matching the main screen's "Paste again" button.
+#[allow(clippy::too_many_arguments)]
+fn draw_primary_button(
+    cv: &mut Canvas,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    r: f32,
+    hov: bool,
+    pressed: bool,
+    enabled: bool,
+    s: f32,
+) {
+    let dim = if enabled { 1.0 } else { 0.55 };
+    cv.shadow_round_rect(x0, y0 + 4.0 * s, x1, y1 + 4.0 * s, r, 15.0 * s, [47, 111, 228], 0.34 * dim);
+    cv.shadow_round_rect(x0, y0 + 3.0 * s, x1, y1 + 3.0 * s, r, 9.0 * s, [0, 0, 0], 0.35);
+    let (top, bot) = if pressed {
+        ([58, 116, 230], [36, 88, 194])
+    } else if hov {
+        ([92, 156, 255], [59, 124, 240])
+    } else {
+        (C_ACCENT_TOP, C_ACCENT_BOT)
+    };
+    cv.round_rect(x0, y0, x1, y1, r, top, bot, dim);
+    cv.round_rect_stroke(x0, y0, x1, y1, r, (1.0 * s).max(1.0), [255, 255, 255], 0.14 * dim);
+    cv.hline_fade(x0 + r, x1 - r, y0 + 1.6 * s, 1.2 * s, [255, 255, 255], 0.40 * dim, 30.0 * s);
+}
+
 unsafe fn paint(hwnd: HWND) {
     let painted = try_with_ui(|ctx| {
         let mut ps = PAINTSTRUCT::default();
         let hdc = BeginPaint(hwnd, &mut ps);
         if ctx.view == 1 {
             paint_history_inner(ctx, hdc);
+        } else if ctx.view == 2 {
+            paint_proxy_inner(ctx, hdc);
         } else {
             paint_main_inner(ctx, hdc);
         }
@@ -1529,7 +1577,6 @@ unsafe fn paint_main_inner(ctx: &UiCtx, hdc: HDC) {
     let sn = snap(&ctx.state);
     let l = ctx.layout;
     let now = ctx.anim_start.elapsed().as_secs_f32();
-    let proxy_focused = GetFocus() == ctx.h_proxy_edit;
     let cv = build_main_canvas(
         cw,
         ch,
@@ -1539,7 +1586,6 @@ unsafe fn paint_main_inner(ctx: &UiCtx, hdc: HDC) {
         ctx.pressed,
         ctx.popup_kind,
         ctx.edit_visible,
-        proxy_focused,
         now,
     );
     let Some(buf) = backbuf_new(&cv) else {
@@ -1586,7 +1632,7 @@ unsafe fn paint_main_inner(ctx: &UiCtx, hdc: HDC) {
     draw_text(
         mem,
         "LANGUAGE",
-        l.rect(32, 252, 140, 270),
+        l.rect(32, 253, 140, 271),
         f.small,
         C_TEXT_MUTE,
         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
@@ -1594,7 +1640,7 @@ unsafe fn paint_main_inner(ctx: &UiCtx, hdc: HDC) {
     draw_text(
         mem,
         "HOTKEY",
-        l.rect(32, 290, 140, 308),
+        l.rect(32, 295, 140, 313),
         f.small,
         C_TEXT_MUTE,
         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
@@ -1602,7 +1648,7 @@ unsafe fn paint_main_inner(ctx: &UiCtx, hdc: HDC) {
     draw_text(
         mem,
         "MICROPHONE",
-        l.rect(32, 328, 144, 346),
+        l.rect(32, 337, 144, 355),
         f.small,
         C_TEXT_MUTE,
         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
@@ -1610,7 +1656,7 @@ unsafe fn paint_main_inner(ctx: &UiCtx, hdc: HDC) {
     draw_text(
         mem,
         "TRANSLATE",
-        l.rect(32, 366, 140, 384),
+        l.rect(32, 379, 140, 397),
         f.small,
         C_TEXT_MUTE,
         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
@@ -1618,26 +1664,10 @@ unsafe fn paint_main_inner(ctx: &UiCtx, hdc: HDC) {
     draw_text(
         mem,
         "TRANSLATE TO",
-        l.rect(32, 404, 140, 422),
+        l.rect(32, 421, 140, 439),
         f.small,
         C_TEXT_MUTE,
         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
-    );
-    draw_text(
-        mem,
-        "PROXY (OPTIONAL)",
-        l.rect(32, 446, 145, 464),
-        f.small,
-        C_TEXT_MUTE,
-        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
-    );
-    draw_text(
-        mem,
-        PROXY_HINT,
-        l.rect(32, 474, 448, 489),
-        f.hint,
-        C_TEXT_MUTE,
-        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
     );
     let mic_text = if sn.mic.trim().is_empty() {
         MIC_DEFAULT_LABEL.to_string()
@@ -1647,7 +1677,7 @@ unsafe fn paint_main_inner(ctx: &UiCtx, hdc: HDC) {
     draw_text(
         mem,
         &mic_text,
-        l.rect(162, 320, 422, 354),
+        l.rect(162, 328, 422, 364),
         f.h3,
         C_TEXT,
         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
@@ -1664,7 +1694,7 @@ unsafe fn paint_main_inner(ctx: &UiCtx, hdc: HDC) {
     draw_text(
         mem,
         lang_text,
-        l.rect(162, 244, 422, 278),
+        l.rect(162, 244, 422, 280),
         f.h3,
         C_TEXT,
         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
@@ -1672,7 +1702,7 @@ unsafe fn paint_main_inner(ctx: &UiCtx, hdc: HDC) {
     draw_text(
         mem,
         hotkey_text,
-        l.rect(162, 282, 422, 316),
+        l.rect(162, 286, 422, 322),
         f.h3,
         C_TEXT,
         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
@@ -1680,7 +1710,7 @@ unsafe fn paint_main_inner(ctx: &UiCtx, hdc: HDC) {
     draw_text(
         mem,
         tr_hotkey_text,
-        l.rect(162, 358, 422, 392),
+        l.rect(162, 370, 422, 406),
         f.h3,
         C_TEXT,
         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
@@ -1688,7 +1718,7 @@ unsafe fn paint_main_inner(ctx: &UiCtx, hdc: HDC) {
     draw_text(
         mem,
         tr_to_text,
-        l.rect(162, 396, 422, 430),
+        l.rect(162, 412, 422, 448),
         f.h3,
         C_TEXT,
         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
@@ -1696,7 +1726,7 @@ unsafe fn paint_main_inner(ctx: &UiCtx, hdc: HDC) {
     draw_text(
         mem,
         "Auto-paste (Ctrl+V) after transcription",
-        l.rect(32, 491, 388, 525),
+        l.rect(32, 462, 388, 496),
         f.h3,
         C_TEXT_DIM,
         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
@@ -1704,7 +1734,7 @@ unsafe fn paint_main_inner(ctx: &UiCtx, hdc: HDC) {
     draw_text(
         mem,
         "Start with Windows",
-        l.rect(32, 531, 388, 565),
+        l.rect(32, 504, 388, 538),
         f.h3,
         C_TEXT_DIM,
         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
@@ -1714,7 +1744,7 @@ unsafe fn paint_main_inner(ctx: &UiCtx, hdc: HDC) {
     draw_text(
         mem,
         "LAST TRANSCRIPT",
-        l.rect(32, 597, 320, 615),
+        l.rect(32, 570, 320, 588),
         f.small,
         C_TEXT_MUTE,
         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
@@ -1723,7 +1753,7 @@ unsafe fn paint_main_inner(ctx: &UiCtx, hdc: HDC) {
     draw_text(
         mem,
         "Copy",
-        l.rect(368, 595, 448, 623),
+        l.rect(368, 568, 448, 596),
         f.h3_semi,
         if copy_enabled { C_TEXT } else { C_TEXT_MUTE },
         DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
@@ -1732,7 +1762,7 @@ unsafe fn paint_main_inner(ctx: &UiCtx, hdc: HDC) {
         draw_text(
             mem,
             "Your transcript appears here…",
-            l.rect(36, 627, 444, 711),
+            l.rect(36, 600, 444, 684),
             f.h3,
             C_TEXT_MUTE,
             DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
@@ -1743,7 +1773,7 @@ unsafe fn paint_main_inner(ctx: &UiCtx, hdc: HDC) {
     draw_text(
         mem,
         "Paste again  ·  Ctrl+Shift+V",
-        l.rect(16, 735, 236, 777),
+        l.rect(16, 708, 236, 750),
         f.btn,
         [255, 255, 255],
         DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
@@ -1751,7 +1781,7 @@ unsafe fn paint_main_inner(ctx: &UiCtx, hdc: HDC) {
     draw_text(
         mem,
         "Copy last text",
-        l.rect(244, 735, 464, 777),
+        l.rect(244, 708, 464, 750),
         f.btn,
         C_TEXT,
         DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
@@ -1780,7 +1810,7 @@ unsafe fn draw_header_text(mem: HDC, ctx: &UiCtx, _sn: &Snap, l: &Layout, f: &Fo
     draw_text(
         mem,
         "Persian · English · Turkish",
-        l.rect(126, 22, 298, 46),
+        l.rect(120, 22, 274, 46),
         f.small,
         C_TEXT_MUTE,
         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
@@ -1789,18 +1819,27 @@ unsafe fn draw_header_text(mem: HDC, ctx: &UiCtx, _sn: &Snap, l: &Layout, f: &Fo
     draw_text(
         mem,
         &ver,
-        l.rect(380, 20, 456, 46),
+        l.rect(406, 20, 456, 46),
         f.small,
         C_TEXT_MUTE,
         DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
     );
-    let active = ctx.view == 1;
+    let history_active = ctx.view == 1;
+    let proxy_active = ctx.view == 2;
     draw_text(
         mem,
         "History",
-        l.rect(302, 16, 374, 44),
+        l.rect(CHIP_HISTORY.0 as f64, CHIP_HISTORY.1 as f64, CHIP_HISTORY.2 as f64, CHIP_HISTORY.3 as f64),
         f.h3_semi,
-        if active { [255, 255, 255] } else { C_TEXT },
+        if history_active { [255, 255, 255] } else { C_TEXT },
+        DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+    );
+    draw_text(
+        mem,
+        "Proxy",
+        l.rect(CHIP_PROXY.0 as f64, CHIP_PROXY.1 as f64, CHIP_PROXY.2 as f64, CHIP_PROXY.3 as f64),
+        f.h3_semi,
+        if proxy_active { [255, 255, 255] } else { C_TEXT },
         DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
     );
     draw_text(
@@ -1831,7 +1870,7 @@ unsafe fn draw_footer_text(mem: HDC, sn: &Snap, l: &Layout, f: &Fonts, update_ho
     draw_text(
         mem,
         "Closing this window keeps Nava in the tray  ·  Quit from the tray icon",
-        l.rect(16, 789, 464, 811),
+        l.rect(16, 762, 464, 784),
         f.small,
         C_TEXT_MUTE,
         DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
@@ -1845,7 +1884,7 @@ unsafe fn draw_footer_text(mem: HDC, sn: &Snap, l: &Layout, f: &Fonts, update_ho
     draw_text(
         mem,
         &label,
-        l.rect(16, 815, 464, 837),
+        l.rect(16, 788, 464, 810),
         f.small,
         col,
         DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
@@ -1977,7 +2016,8 @@ fn build_history_canvas(cw: i32, ch: i32, ctx: &UiCtx, l: &Layout) -> Canvas {
     let s = l.s;
 
     draw_brand_tile(&mut cv, l);
-    draw_history_chip(&mut cv, l, true, false, false);
+    draw_history_chip(&mut cv, l, true, ctx.hist_hover == HIST_HISTORY_CHIP, ctx.hist_pressed == HIST_HISTORY_CHIP);
+    draw_proxy_chip(&mut cv, l, false, ctx.hist_hover == HIST_PROXY_CHIP, ctx.hist_pressed == HIST_PROXY_CHIP);
 
     // History card
     let (x0, y0, x1, y1) = l.fr(16.0, 88.0, 464.0, 640.0);
@@ -2223,6 +2263,229 @@ unsafe fn paint_history_inner(ctx: &UiCtx, hdc: HDC) {
     );
 
     draw_footer_text(mem, &sn, &l, f, ctx.hist_hover == -4);
+
+    let _ = BitBlt(hdc, 0, 0, cw, ch, mem, 0, 0, SRCCOPY);
+    backbuf_free(buf);
+}
+
+// ---------------------------------------------------------------------------
+// Proxy view (view == 2): optional proxy input + helper text, opened from the
+// header "Proxy" chip next to "History". Same pattern as the History view.
+// ---------------------------------------------------------------------------
+
+fn build_proxy_canvas(cw: i32, ch: i32, ctx: &UiCtx, l: &Layout) -> Canvas {
+    let mut cv = Canvas::new(cw, ch, Some(C_BG_TOP));
+    cv.vgradient(C_BG_TOP, C_BG_BOT);
+    cv.top_glow(cw as f32 * 0.5, -40.0 * l.s, cw as f32 * 0.85, [70, 120, 220], 0.11);
+    let s = l.s;
+
+    draw_brand_tile(&mut cv, l);
+    draw_history_chip(
+        &mut cv,
+        l,
+        false,
+        ctx.hist_hover == HIST_HISTORY_CHIP,
+        ctx.hist_pressed == HIST_HISTORY_CHIP,
+    );
+    draw_proxy_chip(
+        &mut cv,
+        l,
+        true,
+        ctx.hist_hover == PX_PROXY_CHIP,
+        ctx.hist_pressed == PX_PROXY_CHIP,
+    );
+
+    // Proxy card
+    let (x0, y0, x1, y1) = l.fr(16.0, 88.0, 464.0, 640.0);
+    let r = 14.0 * s;
+    cv.shadow_round_rect(x0, y0 + 5.0 * s, x1, y1 + 5.0 * s, r, 16.0 * s, [0, 0, 0], 0.45);
+    cv.round_rect(x0, y0, x1, y1, r, C_CARD, C_CARD, 1.0);
+    cv.round_rect_stroke(x0, y0, x1, y1, r, (1.0 * s).max(1.0), C_CARD_BORDER, 1.0);
+    cv.hline_fade(x0 + r, x1 - r, y0 + 1.4 * s, (1.0 * s).max(1.0), [255, 255, 255], 0.06, 36.0 * s);
+
+    // Proxy input recessed box (the child EDIT control sits inside it at 34,142 – 446,178)
+    {
+        let (bx0, by0, bx1, by1) = l.fr(28.0, 136.0, 452.0, 184.0);
+        let br = 10.0 * s;
+        cv.shadow_round_rect(bx0, by0 + 2.0 * s, bx1, by1 + 2.0 * s, br, 8.0 * s, [0, 0, 0], 0.30);
+        cv.round_rect(bx0, by0, bx1, by1, br, C_EDIT_BG, C_EDIT_BG, 1.0);
+        let focused = unsafe { GetFocus() == ctx.h_proxy_edit };
+        let border = if focused {
+            [70, 108, 170]
+        } else {
+            C_EDIT_BORDER
+        };
+        cv.round_rect_stroke(
+            bx0,
+            by0,
+            bx1,
+            by1,
+            br,
+            ((if focused { 1.6 } else { 1.0 }) * s).max(1.0),
+            border,
+            1.0,
+        );
+        cv.hline_fade(bx0 + br, bx1 - br, by0 + 1.6 * s, 2.0 * s, [0, 0, 0], 0.45, 16.0 * s);
+    }
+
+    // Save (primary accent) + Clear (secondary)
+    let (sx0, sy0, sx1, sy1) = l.fr(28.0, 556.0, 238.0, 600.0);
+    draw_primary_button(
+        &mut cv,
+        sx0,
+        sy0,
+        sx1,
+        sy1,
+        (sy1 - sy0) * 0.5,
+        ctx.hist_hover == PX_SAVE,
+        ctx.hist_pressed == PX_SAVE,
+        true,
+        s,
+    );
+    let (cx0, cy0, cx1, cy1) = l.fr(242.0, 556.0, 452.0, 600.0);
+    draw_secondary_button(
+        &mut cv,
+        cx0,
+        cy0,
+        cx1,
+        cy1,
+        (cy1 - cy0) * 0.5,
+        ctx.hist_hover == PX_CLEAR,
+        ctx.hist_pressed == PX_CLEAR,
+        true,
+        s,
+    );
+
+    // Back button (same spot as the History view's back button)
+    let (bx0, by0, bx1, by1) = l.fr(16.0, 652.0, 464.0, 694.0);
+    draw_secondary_button(
+        &mut cv,
+        bx0,
+        by0,
+        bx1,
+        by1,
+        (by1 - by0) * 0.5,
+        ctx.hist_hover == PX_BACK,
+        ctx.hist_pressed == PX_BACK,
+        true,
+        s,
+    );
+
+    cv
+}
+
+unsafe fn paint_proxy_inner(ctx: &UiCtx, hdc: HDC) {
+    let mut rc = RECT::default();
+    let _ = GetClientRect(ctx.hwnd, &mut rc);
+    let (cw, ch) = (rc.right.max(1), rc.bottom.max(1));
+    let sn = snap(&ctx.state);
+    let l = ctx.layout;
+    let cv = build_proxy_canvas(cw, ch, ctx, &l);
+    let Some(buf) = backbuf_new(&cv) else {
+        return;
+    };
+    let mem = buf.mem;
+    let f = &ctx.fonts;
+
+    draw_header_text(mem, ctx, &sn, &l, f);
+
+    // Card title row + current state
+    draw_text(
+        mem,
+        "PROXY (OPTIONAL)",
+        l.rect(32, 104, 320, 120),
+        f.small,
+        C_TEXT_MUTE,
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+    );
+    let configured = !sn.proxy.trim().is_empty();
+    draw_text(
+        mem,
+        if configured {
+            "Proxy configured"
+        } else {
+            "Direct connection"
+        },
+        l.rect(300, 104, 448, 120),
+        f.small,
+        if configured { [140, 178, 255] } else { C_TEXT_DIM },
+        DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+    );
+
+    // Supported protocols + MTProto note (exact wording mirrored in README/release notes)
+    draw_text(
+        mem,
+        PROXY_HINT,
+        l.rect(32, 196, 448, 238),
+        f.small,
+        C_TEXT_DIM,
+        DT_LEFT | DT_WORDBREAK | DT_NOPREFIX,
+    );
+    draw_text(
+        mem,
+        "EXAMPLES",
+        l.rect(32, 264, 448, 280),
+        f.small,
+        C_TEXT_MUTE,
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+    );
+    draw_text(
+        mem,
+        PROXY_EXAMPLES,
+        l.rect(32, 286, 448, 372),
+        f.hint,
+        C_TEXT_MUTE,
+        DT_LEFT | DT_WORDBREAK | DT_NOPREFIX,
+    );
+    draw_text(
+        mem,
+        PROXY_SAVED_NOTE,
+        l.rect(32, 392, 448, 428),
+        f.hint,
+        C_TEXT_MUTE,
+        DT_LEFT | DT_WORDBREAK | DT_NOPREFIX,
+    );
+
+    // Save / Clear feedback line
+    if let Some((msg, ok, until)) = &ctx.proxy_notice {
+        if Instant::now() < *until {
+            draw_text(
+                mem,
+                msg,
+                l.rect(32, 500, 448, 524),
+                f.h3,
+                if *ok { C_EMERALD } else { C_CORAL },
+                DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+        }
+    }
+
+    draw_text(
+        mem,
+        "Save",
+        l.rect(28, 556, 238, 600),
+        f.btn,
+        [255, 255, 255],
+        DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+    );
+    draw_text(
+        mem,
+        "Clear",
+        l.rect(242, 556, 452, 600),
+        f.btn,
+        C_TEXT,
+        DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+    );
+    draw_text(
+        mem,
+        "Back to Nava",
+        l.rect(16, 652, 464, 694),
+        f.btn,
+        C_TEXT,
+        DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+    );
+
+    draw_footer_text(mem, &sn, &l, f, ctx.hist_hover == PX_UPDATE);
 
     let _ = BitBlt(hdc, 0, 0, cw, ch, mem, 0, 0, SRCCOPY);
     backbuf_free(buf);
@@ -2500,11 +2763,11 @@ unsafe fn open_popup(kind: u8) {
         let n = popup_count(ctx, kind);
         let (pw, ph) = popup_win_size(n, s);
         let anchor_y = match kind {
-            1 => 278.0,
-            2 => 316.0,
-            4 => 392.0,
-            5 => 430.0,
-            _ => 354.0,
+            1 => 280.0,
+            2 => 322.0,
+            4 => 406.0,
+            5 => 448.0,
+            _ => 364.0,
         };
         let mut origin = POINT {
             x: ctx.layout.i(146.0),
@@ -2909,20 +3172,9 @@ fn read_edit_text(h: HWND) -> String {
 }
 
 /// Notifications from the child PROXY EDIT box (LOWORD(wParam) == ID_PROXY_EDIT).
-/// EN_CHANGE updates + persists the proxy setting; focus changes repaint the focus ring.
+/// Saving is explicit (Save / Clear buttons), so typing only needs the focus ring repainted.
 unsafe fn on_proxy_edit_command(note: u32) {
     match note {
-        EN_CHANGE => {
-            let _ = try_with_ui(|ctx| {
-                let text = read_edit_text(ctx.h_proxy_edit);
-                let trimmed = text.trim().to_string();
-                let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
-                if st.proxy != trimmed {
-                    st.proxy = trimmed;
-                    save_settings(&st);
-                }
-            });
-        }
         EN_SETFOCUS | EN_KILLFOCUS => {
             let _ = try_with_ui(|ctx| {
                 let _ = InvalidateRect(ctx.hwnd, None, false);
@@ -2977,35 +3229,148 @@ unsafe extern "system" fn proxy_edit_proc(
     res
 }
 
+/// Open the Proxy view (from the main screen or the History screen).
+unsafe fn show_proxy_view(ctx: &mut UiCtx) {
+    ctx.proxy_back = if ctx.view == 1 { 1 } else { 0 };
+    ctx.view = 2;
+    ctx.hist_hover = PX_NONE;
+    ctx.hist_pressed = PX_NONE;
+    ctx.proxy_notice = None;
+    // Show the saved value in the input (unsaved edits from a previous visit are dropped).
+    let saved = {
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.proxy.clone()
+    };
+    let w = wide(&saved);
+    let _ = SetWindowTextW(ctx.h_proxy_edit, PCWSTR(w.as_ptr()));
+    let _ = ShowWindow(ctx.h_edit, SW_HIDE);
+    let _ = ShowWindow(ctx.h_proxy_edit, SW_SHOW);
+    let _ = InvalidateRect(ctx.hwnd, None, false);
+}
+
+/// Leave the Proxy view: target 0 = main screen, 1 = History screen.
+unsafe fn leave_proxy_view(ctx: &mut UiCtx, target: u8) {
+    ctx.view = target;
+    ctx.hist_hover = HIST_NONE;
+    ctx.hist_pressed = HIST_NONE;
+    ctx.proxy_notice = None;
+    let _ = ShowWindow(ctx.h_proxy_edit, SW_HIDE);
+    if target == 0 {
+        let _ = ShowWindow(ctx.h_edit, if ctx.edit_visible { SW_SHOW } else { SW_HIDE });
+    } else {
+        reload_history(ctx);
+        ctx.history_scroll = 0;
+        ctx.history_copied = None;
+    }
+    let _ = InvalidateRect(ctx.hwnd, None, false);
+}
+
+/// Save button: validate + persist the typed proxy (empty = direct connection).
+unsafe fn apply_proxy_fields(ctx: &mut UiCtx) {
+    let text = read_edit_text(ctx.h_proxy_edit);
+    let trimmed = text.trim().to_string();
+    if trimmed.is_empty() {
+        {
+            let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.proxy.clear();
+            save_settings(&st);
+            st.bump();
+        }
+        ctx.proxy_notice = Some((
+            "Saved — direct connection".to_string(),
+            true,
+            Instant::now() + Duration::from_millis(2600),
+        ));
+        let _ = InvalidateRect(ctx.hwnd, None, false);
+        return;
+    }
+    match crate::translate::parse_proxy(&trimmed) {
+        Ok(_) => {
+            {
+                let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.proxy = trimmed;
+                save_settings(&st);
+                st.bump();
+            }
+            ctx.proxy_notice = Some((
+                "Proxy saved ✓".to_string(),
+                true,
+                Instant::now() + Duration::from_millis(2600),
+            ));
+        }
+        Err(e) => {
+            let reason = e.trim_start_matches("proxy:").trim();
+            ctx.proxy_notice = Some((
+                format!("Invalid proxy — {reason}"),
+                false,
+                Instant::now() + Duration::from_millis(3200),
+            ));
+        }
+    }
+    let _ = InvalidateRect(ctx.hwnd, None, false);
+}
+
+/// Clear button: wipe the input and the saved proxy, back to a direct connection.
+unsafe fn clear_proxy_fields(ctx: &mut UiCtx) {
+    let w = wide("");
+    let _ = SetWindowTextW(ctx.h_proxy_edit, PCWSTR(w.as_ptr()));
+    {
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.proxy.clear();
+        save_settings(&st);
+        st.bump();
+    }
+    ctx.proxy_notice = Some((
+        "Cleared — direct connection".to_string(),
+        true,
+        Instant::now() + Duration::from_millis(2600),
+    ));
+    let _ = InvalidateRect(ctx.hwnd, None, false);
+}
+
 // ---------------------------------------------------------------------------
 // Mouse interaction
 // ---------------------------------------------------------------------------
 
+fn hit_chip(l: &Layout, x: i32, y: i32) -> u8 {
+    if l.contains(l.rect(CHIP_HISTORY.0 as f64, CHIP_HISTORY.1 as f64, CHIP_HISTORY.2 as f64, CHIP_HISTORY.3 as f64), x, y) {
+        1
+    } else if l.contains(l.rect(CHIP_PROXY.0 as f64, CHIP_PROXY.1 as f64, CHIP_PROXY.2 as f64, CHIP_PROXY.3 as f64), x, y) {
+        2
+    } else {
+        0
+    }
+}
+
 fn hit_test(l: &Layout, sn: &Snap, x: i32, y: i32) -> Hit {
     let _ = sn;
-    if l.contains(l.rect(396, 493, 448, 523), x, y) {
+    let chip = hit_chip(l, x, y);
+    if chip == 1 {
+        return Hit::HistoryBtn;
+    } else if chip == 2 {
+        return Hit::ProxyBtn;
+    }
+    if l.contains(l.rect(396, 464, 448, 494), x, y) {
         Hit::Toggle
-    } else if l.contains(l.rect(396, 533, 448, 563), x, y) {
+    } else if l.contains(l.rect(396, 506, 448, 536), x, y) {
         Hit::ToggleStartup
-    } else if l.contains(l.rect(302, 16, 374, 44), x, y) {
-        Hit::HistoryBtn
-    } else if l.contains(l.rect(16, 815, 464, 837), x, y) {
+    } else if l.contains(l.rect(16, 788, 464, 810), x, y) {
         Hit::UpdateLink
-    } else if l.contains(l.rect(368, 595, 448, 623), x, y) {
+    } else if l.contains(l.rect(368, 568, 448, 596), x, y) {
         Hit::CopyPill
-    } else if l.contains(l.rect(16, 735, 236, 777), x, y) {
+    } else if l.contains(l.rect(16, 708, 236, 750), x, y) {
         Hit::BtnPaste
-    } else if l.contains(l.rect(244, 735, 464, 777), x, y) {
+    } else if l.contains(l.rect(244, 708, 464, 750), x, y) {
         Hit::BtnCopy
-    } else if l.contains(l.rect(146, 244, 448, 278), x, y) {
+    } else if l.contains(l.rect(146, 244, 448, 280), x, y) {
         Hit::LangDD
-    } else if l.contains(l.rect(146, 282, 448, 316), x, y) {
+    } else if l.contains(l.rect(146, 286, 448, 322), x, y) {
         Hit::HotkeyDD
-    } else if l.contains(l.rect(146, 320, 448, 354), x, y) {
+    } else if l.contains(l.rect(146, 328, 448, 364), x, y) {
         Hit::MicDD
-    } else if l.contains(l.rect(146, 358, 448, 392), x, y) {
+    } else if l.contains(l.rect(146, 370, 448, 406), x, y) {
         Hit::TransKeyDD
-    } else if l.contains(l.rect(146, 396, 448, 430), x, y) {
+    } else if l.contains(l.rect(146, 412, 448, 448), x, y) {
         Hit::TransToDD
     } else {
         Hit::None
@@ -3013,7 +3378,13 @@ fn hit_test(l: &Layout, sn: &Snap, x: i32, y: i32) -> Hit {
 }
 
 fn hit_test_history(l: &Layout, count: usize, scroll: usize, x: i32, y: i32) -> i32 {
-    if l.contains(l.rect(16, 815, 464, 837), x, y) {
+    let chip = hit_chip(l, x, y);
+    if chip == 1 {
+        return HIST_HISTORY_CHIP;
+    } else if chip == 2 {
+        return HIST_PROXY_CHIP;
+    }
+    if l.contains(l.rect(16, 788, 464, 810), x, y) {
         return HIST_UPDATE;
     }
     if l.contains(l.rect(352, 96, 448, 128), x, y) {
@@ -3030,6 +3401,28 @@ fn hit_test_history(l: &Layout, count: usize, scroll: usize, x: i32, y: i32) -> 
         }
     }
     HIST_NONE
+}
+
+fn hit_test_proxy(l: &Layout, x: i32, y: i32) -> i32 {
+    let chip = hit_chip(l, x, y);
+    if chip == 2 {
+        return PX_PROXY_CHIP;
+    } else if chip == 1 {
+        return PX_HISTORY_CHIP;
+    }
+    if l.contains(l.rect(16, 788, 464, 810), x, y) {
+        return PX_UPDATE;
+    }
+    if l.contains(l.rect(28, 556, 238, 600), x, y) {
+        return PX_SAVE;
+    }
+    if l.contains(l.rect(242, 556, 452, 600), x, y) {
+        return PX_CLEAR;
+    }
+    if l.contains(l.rect(16, 652, 464, 694), x, y) {
+        return PX_BACK;
+    }
+    PX_NONE
 }
 
 unsafe fn do_update_link_click(ctx: &mut UiCtx) {
@@ -3091,6 +3484,14 @@ unsafe fn on_mouse_move(hwnd: HWND, lparam: LPARAM) {
             }
             return;
         }
+        if ctx.view == 2 {
+            let h = hit_test_proxy(&ctx.layout, x, y);
+            if h != ctx.hist_hover {
+                ctx.hist_hover = h;
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            return;
+        }
         let sn = snap(&ctx.state);
         let hit = hit_test(&ctx.layout, &sn, x, y);
         if hit != ctx.hover {
@@ -3103,7 +3504,7 @@ unsafe fn on_mouse_move(hwnd: HWND, lparam: LPARAM) {
 unsafe fn on_mouse_leave() {
     let _ = try_with_ui(|ctx| {
         ctx.tracking = false;
-        if ctx.view == 1 {
+        if ctx.view == 1 || ctx.view == 2 {
             if ctx.hist_hover != HIST_NONE {
                 ctx.hist_hover = HIST_NONE;
                 let h = ctx.hwnd;
@@ -3128,6 +3529,16 @@ unsafe fn on_lbutton_down(hwnd: HWND, lparam: LPARAM) {
             ctx.hist_pressed = h;
             ctx.hist_hover = h;
             if h != HIST_NONE {
+                SetCapture(hwnd);
+            }
+            let _ = InvalidateRect(hwnd, None, false);
+            return;
+        }
+        if ctx.view == 2 {
+            let h = hit_test_proxy(&ctx.layout, x, y);
+            ctx.hist_pressed = h;
+            ctx.hist_hover = h;
+            if h != PX_NONE {
                 SetCapture(hwnd);
             }
             let _ = InvalidateRect(hwnd, None, false);
@@ -3174,10 +3585,11 @@ unsafe fn on_lbutton_up(hwnd: HWND, lparam: LPARAM) {
                         ctx.h_edit,
                         if ctx.edit_visible { SW_SHOW } else { SW_HIDE },
                     );
-                    let _ = ShowWindow(ctx.h_proxy_edit, SW_SHOW);
                     let _ = InvalidateRect(hwnd, None, false);
                 }
                 HIST_UPDATE => do_update_link_click(ctx),
+                HIST_PROXY_CHIP => show_proxy_view(ctx),
+                HIST_HISTORY_CHIP => {},
                 idx if idx >= 0 => {
                     let idx = idx as usize;
                     if let Some(e) = ctx.history.get(idx) {
@@ -3189,6 +3601,29 @@ unsafe fn on_lbutton_up(hwnd: HWND, lparam: LPARAM) {
                     }
                     let _ = InvalidateRect(hwnd, None, false);
                 }
+                _ => {}
+            }
+            return;
+        }
+        if ctx.view == 2 {
+            let h = hit_test_proxy(&ctx.layout, x, y);
+            let pressed = ctx.hist_pressed;
+            ctx.hist_pressed = PX_NONE;
+            ctx.hist_hover = h;
+            let _ = InvalidateRect(hwnd, None, false);
+            if h == PX_NONE || h != pressed {
+                return;
+            }
+            match h {
+                PX_SAVE => apply_proxy_fields(ctx),
+                PX_CLEAR => clear_proxy_fields(ctx),
+                PX_BACK => {
+                    let back = ctx.proxy_back;
+                    leave_proxy_view(ctx, back);
+                }
+                PX_HISTORY_CHIP => leave_proxy_view(ctx, 1),
+                PX_PROXY_CHIP => {}
+                PX_UPDATE => do_update_link_click(ctx),
                 _ => {}
             }
             return;
@@ -3247,9 +3682,9 @@ unsafe fn on_lbutton_up(hwnd: HWND, lparam: LPARAM) {
                 ctx.hist_hover = HIST_NONE;
                 ctx.hist_pressed = HIST_NONE;
                 let _ = ShowWindow(ctx.h_edit, SW_HIDE);
-                let _ = ShowWindow(ctx.h_proxy_edit, SW_HIDE);
                 let _ = InvalidateRect(hwnd, None, false);
             }
+            Hit::ProxyBtn => show_proxy_view(ctx),
             Hit::UpdateLink => do_update_link_click(ctx),
             Hit::CopyPill | Hit::BtnCopy => {
                 let _ = ctx.cmd_tx.send(EngineCmd::CopyLast);
@@ -3308,6 +3743,12 @@ fn tick(hwnd: HWND) {
         if let Some((_, until)) = ctx.history_copied {
             if Instant::now() >= until {
                 ctx.history_copied = None;
+                repaint = true;
+            }
+        }
+        if let Some((_, _, until)) = ctx.proxy_notice {
+            if Instant::now() >= until {
+                ctx.proxy_notice = None;
                 repaint = true;
             }
         }
@@ -3385,7 +3826,7 @@ unsafe fn rebuild_for_dpi(ctx: &mut UiCtx, dpi: u32) {
         WPARAM(0x0001 | 0x0002),
         LPARAM((pad << 16) | (pad & 0xFFFF)),
     );
-    let er = ctx.layout.rect(32, 631, 448, 707);
+    let er = ctx.layout.rect(32, 604, 448, 680);
     let _ = SetWindowPos(
         ctx.h_edit,
         None,
@@ -3395,7 +3836,7 @@ unsafe fn rebuild_for_dpi(ctx: &mut UiCtx, dpi: u32) {
         er.bottom - er.top,
         SWP_NOZORDER | SWP_NOACTIVATE,
     );
-    // PROXY input (child EDIT inside the recessed box at 146,438 – 448,472).
+    // PROXY input (child EDIT inside the Proxy view's recessed box at 28,136 – 452,184).
     set_font(ctx.h_proxy_edit, ctx.fonts.edit_en);
     SendMessageW(
         ctx.h_proxy_edit,
@@ -3403,7 +3844,7 @@ unsafe fn rebuild_for_dpi(ctx: &mut UiCtx, dpi: u32) {
         WPARAM(0x0001 | 0x0002),
         LPARAM((pad << 16) | (pad & 0xFFFF)),
     );
-    let pr = ctx.layout.rect(150, 441, 444, 469);
+    let pr = ctx.layout.rect(34, 142, 446, 178);
     let _ = SetWindowPos(
         ctx.h_proxy_edit,
         None,
@@ -3786,7 +4227,7 @@ pub fn run(state: Arc<Mutex<AppState>>, cmd_tx: Sender<EngineCmd>, start_minimiz
 
         // Transcript edit box (hidden until there is text)
         let w_empty = wide("");
-        let er = layout.rect(32, 631, 448, 707);
+        let er = layout.rect(32, 604, 448, 680);
         let h_edit = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             w!("EDIT"),
@@ -3821,17 +4262,17 @@ pub fn run(state: Arc<Mutex<AppState>>, cmd_tx: Sender<EngineCmd>, start_minimiz
         H_COMBO_LANG.store(0, Ordering::Relaxed);
         H_COMBO_HOTKEY.store(0, Ordering::Relaxed);
 
-        // PROXY input box (child EDIT; the canvas draws the recessed rounded box around it)
+        // PROXY input box (child EDIT; hidden until the Proxy view is opened from the header)
         let init_proxy = {
             let st = state.lock().unwrap_or_else(|e| e.into_inner());
             st.proxy.clone()
         };
-        let pr = layout.rect(150, 441, 444, 469);
+        let pr = layout.rect(34, 142, 446, 178);
         let h_proxy_edit = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             w!("EDIT"),
             PCWSTR(w_empty.as_ptr()),
-            WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | (ES_AUTOHSCROLL | ES_LEFT) as u32),
+            WINDOW_STYLE(WS_CHILD.0 | (ES_AUTOHSCROLL | ES_LEFT) as u32),
             pr.left,
             pr.top,
             pr.right - pr.left,
@@ -3899,6 +4340,8 @@ pub fn run(state: Arc<Mutex<AppState>>, cmd_tx: Sender<EngineCmd>, start_minimiz
             history_copied: None,
             hist_hover: HIST_NONE,
             hist_pressed: HIST_NONE,
+            proxy_back: 0,
+            proxy_notice: None,
         };
         UI.with(|u| *u.borrow_mut() = Some(ctx));
 
