@@ -1,13 +1,13 @@
 [package]
-name = "tinyasr-win"
+name = "nava"
 version = "1.0.0"
 edition = "2021"
-description = "Hold-to-talk Persian/English dictation for Windows, powered by tinyasr"
+description = "Nava (نوا) — hold-to-talk Persian/English dictation for Windows, powered by tinyasr"
 license = "MIT"
-repository = "https://github.com/Aras72/tinyasr-win"
+repository = "https://github.com/Aras72/Tinyasr-win"
 
 [[bin]]
-name = "tinyasr-win"
+name = "nava"
 path = "src/main.rs"
 
 [dependencies]

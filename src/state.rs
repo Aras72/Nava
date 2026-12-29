@@ -4,7 +4,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::Instant;
 
-pub const APP_NAME: &str = "TinyASRWin";
+pub const APP_NAME: &str = "Nava";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum LangChoice {

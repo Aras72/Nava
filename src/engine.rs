@@ -74,7 +74,7 @@ fn worker_main(state: Arc<Mutex<AppState>>, rx: Receiver<EngineCmd>) {
         st.model_ready = true;
         st.phase = Phase::Ready;
         st.status_line = ready_line(st.hotkey);
-        st.overlay = Some("✓ TinyASR آماده است".into());
+        st.overlay = Some("✓ نوا آماده است".into());
         st.overlay_until = Some(Instant::now() + Duration::from_millis(1600));
         st.bump();
     }
@@ -491,7 +491,7 @@ fn parse_url(url: &str) -> Result<(&str, &str, bool), String> {
 
 fn http_open(url: &str) -> Result<(HttpReader, u64), String> {
     let (host, path, tls) = parse_url(url)?;
-    let agent = crate::util::wide("TinyASRWin/1.0");
+    let agent = crate::util::wide("Nava/1.0");
     let whost = crate::util::wide(host);
     let wpath = crate::util::wide(path);
     unsafe {

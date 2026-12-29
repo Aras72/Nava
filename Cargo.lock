@@ -441,6 +441,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "nava"
+version = "1.0.0"
+dependencies = [
+ "cpal",
+ "embed-resource",
+ "flate2",
+ "tinyasr",
+ "windows 0.58.0",
+]
+
+[[package]]
 name = "ndk"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -762,17 +773,6 @@ dependencies = [
 [[package]]
 name = "tinyasr"
 version = "0.1.0"
-
-[[package]]
-name = "tinyasr-win"
-version = "1.0.0"
-dependencies = [
- "cpal",
- "embed-resource",
- "flate2",
- "tinyasr",
- "windows 0.58.0",
-]
 
 [[package]]
 name = "tokio"

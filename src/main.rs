@@ -27,7 +27,7 @@ fn main() {
     }
 
     // Single instance: a second launch just exits (otherwise two hooks would both paste).
-    let _mutex = unsafe { CreateMutexW(None, true, w!("Local\\TinyASRWin.SingleInstance")) };
+    let _mutex = unsafe { CreateMutexW(None, true, w!("Local\\Nava.SingleInstance")) };
     if let Ok(_h) = &_mutex {
         if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
             return;
@@ -65,7 +65,7 @@ fn main() {
 }
 
 fn run_selftest() {
-    let log_path = std::env::temp_dir().join("tinyasrwin-selftest.log");
+    let log_path = std::env::temp_dir().join("nava-selftest.log");
     let res = std::panic::catch_unwind(engine::selftest);
     let (ok, text) = match res {
         Ok(Ok(log)) => (true, log),

@@ -472,7 +472,8 @@ fn paint(hwnd: HWND) {
             let _ = DeleteObject(b);
             let _ = DeleteObject(p);
         }
-        draw_text(mem, "TinyASR", l.rect(50, 16, 300, 54), f.title, TEXT, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+        draw_text(mem, "Nava", l.rect(50, 16, 240, 54), f.title, TEXT, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+        draw_text(mem, "Persian · English · offline dictation", l.rect(150, 26, 340, 50), f.h3, TEXT_DIM, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
         draw_text(mem, "v1.0 · Windows x64", l.rect(300, 20, 456, 48), f.small, TEXT_MUTE, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
 
         // cards
@@ -486,7 +487,7 @@ fn paint(hwnd: HWND) {
         draw_text(mem, "Hotkey", l.rect(32, 296, 140, 316), f.h3, TEXT_DIM, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
         draw_text(mem, "Auto-paste (Ctrl+V) after transcription", l.rect(32, 342, 392, 362), f.h3, TEXT_DIM, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
         draw_text(mem, "LAST TRANSCRIPT", l.rect(32, 412, 300, 426), f.small, TEXT_DIM, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
-        draw_text(mem, "Closing this window keeps TinyASR in the tray  ·  Quit from the tray icon", l.rect(16, 602, 464, 624), f.small, TEXT_MUTE, DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+        draw_text(mem, "Closing this window keeps Nava in the tray  ·  Quit from the tray icon", l.rect(16, 602, 464, 624), f.small, TEXT_MUTE, DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
 
         // progress
         if matches!(sn.phase, Phase::Downloading) {
@@ -535,7 +536,7 @@ unsafe fn show_tray_menu(hwnd: HWND) {
     let Ok(hmenu) = CreatePopupMenu() else {
         return;
     };
-    let s_show = wide("باز کردن پنجره TinyASR");
+    let s_show = wide("باز کردن پنجره Nava");
     let s_paste = wide("پیست دوباره متن آخر (Ctrl+Shift+V)");
     let s_quit = wide("خروج");
     let _ = AppendMenuW(hmenu, MF_STRING, ID_TRAY_SHOW, PCWSTR(s_show.as_ptr()));
@@ -580,7 +581,7 @@ unsafe fn add_tray(ctx: &UiCtx) -> bool {
     nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     nid.uCallbackMessage = WM_TRAY;
     nid.hIcon = ctx.icon_small;
-    let tip = "TinyASR — دیکته صوتی (نگه دار و بگو)";
+    let tip = "Nava — نوا (نگه دار و بگو)";
     for (i, c) in tip.encode_utf16().take(127).enumerate() {
         nid.szTip[i] = c;
     }
@@ -594,8 +595,8 @@ unsafe fn hide_to_tray() {
             ctx.balloon_shown = true;
             balloon(
                 ctx,
-                "TinyASR",
-                "در سینی سیستم اجرا می‌ماند. برای خروج، روی آیکون سینی کلیک راست کن.",
+                "Nava",
+                "نوا در سینی سیستم اجرا می‌ماند. برای خروج، روی آیکون سینی کلیک راست کن.",
             );
         }
     });
@@ -798,7 +799,7 @@ pub fn run(state: Arc<Mutex<AppState>>, cmd_tx: Sender<EngineCmd>) {
         };
 
         // register main window class
-        let cls_main = wide("TinyASRWinMain");
+        let cls_main = wide("NavaMain");
         let wc = WNDCLASSW {
             style: WNDCLASS_STYLES(0x0001 | 0x0002),
             lpfnWndProc: Some(main_wndproc),
@@ -816,7 +817,7 @@ pub fn run(state: Arc<Mutex<AppState>>, cmd_tx: Sender<EngineCmd>) {
         // register overlay class
         let ov_brush = CreateSolidBrush(OV_BG);
         OV_BRUSH.store(ov_brush.0 as isize, Ordering::Relaxed);
-        let cls_ov = wide("TinyASRWinOverlay");
+        let cls_ov = wide("NavaOverlay");
         let wc_ov = WNDCLASSW {
             style: WNDCLASS_STYLES(0x0001 | 0x0002),
             lpfnWndProc: Some(overlay_wndproc),
@@ -845,7 +846,7 @@ pub fn run(state: Arc<Mutex<AppState>>, cmd_tx: Sender<EngineCmd>) {
         let wh = wr.bottom - wr.top;
         let sw = GetSystemMetrics(SM_CXSCREEN);
         let sh = GetSystemMetrics(SM_CYSCREEN);
-        let wname = wide("TinyASR — دیکته صوتی");
+        let wname = wide("Nava — نوا");
         let Ok(hwnd) = CreateWindowExW(
             exstyle,
             PCWSTR(cls_main.as_ptr()),
