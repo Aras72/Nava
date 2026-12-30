@@ -4,6 +4,7 @@ mod audio;
 mod engine;
 mod history;
 mod hook;
+mod localtr;
 mod loopback;
 mod paste;
 mod startup;

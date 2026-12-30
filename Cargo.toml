@@ -1,6 +1,6 @@
 [package]
 name = "nava"
-version = "1.6.1"
+version = "1.7.0"
 edition = "2021"
 description = "Nava (نوا) — hold-to-talk Persian/English dictation for Windows, powered by tinyasr"
 license = "MIT"
@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 tinyasr = { path = "vendor/tinyasr" }
+tinytranslate = { path = "vendor/tinytranslate" }
 windows = { version = "0.58", features = [
   "Win32_Foundation",
   "Win32_Graphics_Gdi",

@@ -442,12 +442,13 @@ dependencies = [
 
 [[package]]
 name = "nava"
-version = "1.6.1"
+version = "1.7.0"
 dependencies = [
  "cpal",
  "embed-resource",
  "flate2",
  "tinyasr",
+ "tinytranslate",
  "windows 0.58.0",
 ]
 
@@ -773,6 +774,10 @@ dependencies = [
 [[package]]
 name = "tinyasr"
 version = "0.1.0"
+
+[[package]]
+name = "tinytranslate"
+version = "0.2.0"
 
 [[package]]
 name = "tokio"

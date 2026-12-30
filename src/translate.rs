@@ -1,9 +1,13 @@
-//! Direct Speak-to-Translate: online, text-only translation with a multi-provider fallback
-//! chain, using WinHTTP (no new crates).
+//! Direct Speak-to-Translate: Priority #1 is the on-device **tinytranslate** engine
+//! (`localtr.rs`, zero network once its model packs are on disk), followed by the optional
+//! user-key Gemini model and the free multi-provider online chain, using WinHTTP (no new crates).
 //!
 //! Providers are tried in order until one answers with a usable translation. The provider that
 //! answered successfully last time is cached (`LAST_GOOD_PROVIDER`) and tried FIRST on the next
 //! call; the remaining providers follow in the default order below:
+//!   0a. Local (tinytranslate, offline) — tried BEFORE any network call when the packs for
+//!                       `src -> target` are present in `%APPDATA%\Nava\models\tinytranslate\`;
+//!                       provider label `via Local`. Any failure falls straight through.
 //!   0. Gemini (optional) POST https://generativelanguage.googleapis.com/v1beta/models/<model>:generateContent?key=<key>
 //!                      → only when the user saved their own Gemini API key; the model is
 //!                        `GEMINI_MODEL` and the prompt asks for ONLY the idiomatic, spoken-style
@@ -1417,6 +1421,7 @@ fn translate_with(
     t: Timeouts,
     budget: Duration,
     gemini_budget: Duration,
+    live: bool,
 ) -> Result<Translation, String> {
     let text = text.trim();
     if text.is_empty() {
@@ -1427,6 +1432,24 @@ fn translate_with(
         return Err("missing target language".to_string());
     }
     let src = norm_lang(src_lang);
+
+    // Priority #1: tinytranslate on-device engine. When the packs for this direction are on
+    // disk this returns in ~50–150 ms with zero network; any Err (packs missing, engine busy
+    // or load failure) falls straight through to Gemini / the online chain below.
+    if let Some(s) = src {
+        if s != target.as_str() {
+            if let Ok(local_text) = crate::localtr::translate(text, s, &target, live) {
+                let local_text = local_text.trim();
+                if !local_text.is_empty() {
+                    return Ok(Translation {
+                        text: local_text.to_string(),
+                        provider: "Local",
+                    });
+                }
+            }
+        }
+    }
+
     let proxy = parse_proxy(proxy)?;
     let q = url_encode(text);
     let ua = format!("Nava/{}", env!("CARGO_PKG_VERSION"));
@@ -1544,6 +1567,7 @@ pub fn translate(
         Timeouts::standard(),
         TOTAL_BUDGET,
         GEMINI_STANDARD_BUDGET,
+        false,
     )
 }
 
@@ -1569,6 +1593,7 @@ pub fn translate_live(
         Timeouts::live(),
         LIVE_TOTAL_BUDGET,
         GEMINI_LIVE_BUDGET,
+        true,
     )
 }
 

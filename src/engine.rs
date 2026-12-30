@@ -560,6 +560,63 @@ fn handle_stop(state: &Arc<Mutex<AppState>>, loaded: &SharedLoaded, take: Option
 // Live System-Audio Subtitles (WASAPI loopback → transcribe → translate → dock)
 // ---------------------------------------------------------------------------
 
+/// True while the background tinytranslate pack download thread is running.
+static LOCAL_DL_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+/// Unix seconds of the last background download attempt (throttles retries after a failure).
+static LOCAL_DL_LAST_TRY: AtomicU64 = AtomicU64::new(0);
+
+/// Lazily download the tinytranslate offline-translation packs in the background the first time
+/// translation (hotkey or live subtitles) is triggered. Never blocks UI or dictation; failures
+/// leave the online chain working and are retried at most once per minute.
+fn trigger_local_translator_download(state: &Arc<Mutex<AppState>>) {
+    let dir = crate::localtr::models_dir();
+    if crate::localtr::all_ready(&dir) {
+        return;
+    }
+    if LOCAL_DL_IN_FLIGHT.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let last = LOCAL_DL_LAST_TRY.load(Ordering::Relaxed);
+    if now.saturating_sub(last) < 60 {
+        LOCAL_DL_IN_FLIGHT.store(false, Ordering::SeqCst);
+        return;
+    }
+    LOCAL_DL_LAST_TRY.store(now, Ordering::Relaxed);
+    let state = state.clone();
+    std::thread::spawn(move || {
+        let proxy = {
+            let st = lock(&state);
+            st.proxy.clone()
+        };
+        let res = {
+            let mut on_progress = |i: usize, n: usize, name: &str, _frac: f32| {
+                let mut st = lock(&state);
+                if st.phase == Phase::Ready {
+                    let short = name.trim_end_matches(".ttpack.gz");
+                    st.status_line = format!(
+                        "Downloading offline translator… ({}/{n}) {short}",
+                        i + 1
+                    );
+                    st.bump();
+                }
+            };
+            crate::localtr::ensure_models(&dir, &proxy, &mut on_progress)
+        };
+        if res.is_ok() {
+            let mut st = lock(&state);
+            if st.phase == Phase::Ready {
+                st.status_line = "Offline translator ready ✓".into();
+                st.bump();
+            }
+        }
+        LOCAL_DL_IN_FLIGHT.store(false, Ordering::SeqCst);
+    });
+}
+
 /// Turn live subtitles on: start the WASAPI loopback capture and the live worker thread.
 /// Nothing is captured until the user explicitly clicks the toggle.
 fn start_live(
@@ -649,6 +706,9 @@ fn start_live(
     st.bump();
     drop(st);
     *live = Some(session);
+    // Warm the offline translator packs in the background so live subtitles can switch to
+    // Priority #1 (Local, zero network) as soon as they are on disk.
+    trigger_local_translator_download(state);
 }
 
 /// Turn live subtitles off: the loopback stream is dropped immediately (zero capture while off).
@@ -1120,8 +1180,11 @@ fn translate_and_paste(
         st.overlay_until = None;
         st.bump();
     }
-    // Detected source language + target + optional proxy + optional Gemini key: Gemini first
-    // when a key is saved, then Google / MyMemory / Lingva.
+    // First use of translation lazily starts the tinytranslate pack download in the background;
+    // this call itself falls back to Gemini / the online chain if the packs are not ready yet.
+    trigger_local_translator_download(state);
+    // Priority #1 is the local tinytranslate engine (when its packs are on disk); then optional
+    // Gemini when a key is saved, then Google / MyMemory / Lingva.
     let result = crate::translate::translate(text, src, target.code(), proxy, gemini_key);
     let tag = format!("{src} → {}", target.code());
     match result {
@@ -1820,6 +1883,11 @@ pub fn selftest() -> Result<String, String> {
 
     // Offline check of the live ASR → translate FIFO queue (no audio device or network needed).
     log.push_str(&live_queue_selftest()?);
+    log.push('\n');
+
+    // Local tinytranslate engine: download/load packs, run real offline translations in
+    // en/fa/tr, verify Local is Priority #1 for both paths and that the online chain falls back.
+    log.push_str(&crate::localtr::selftest()?);
     log.push('\n');
 
     ensure_models(&state, &dir)?;
