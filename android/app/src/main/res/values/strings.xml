@@ -1,0 +1,67 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Nava</string>
+    <string name="header_subtitle">Offline speech · translation · live subtitles · v%1$s</string>
+
+    <string name="section_translate_to">TRANSLATE TO</string>
+    <string name="lang_persian">Persian</string>
+    <string name="lang_english">English</string>
+    <string name="lang_turkish">Turkish</string>
+    <string name="hint_translate_to">Target language for Speak-to-Translate and live subtitles. Persian is the default.</string>
+
+    <string name="section_edge_handle">EDGE HANDLE</string>
+    <string name="hint_edge_handle">A slim floating handle on the screen edge. Tap it for Mic (dictate), Tr (voice translate) and CC (live subtitles). Drag it up or down and it snaps to the nearest edge; long-press opens Nava.</string>
+    <string name="state_off">Off</string>
+    <string name="state_edge_running">Running — tap the handle on your screen edge</string>
+    <string name="start_edge">Start edge handle</string>
+    <string name="stop_edge">Stop edge handle</string>
+
+    <string name="section_live">LIVE SUBTITLES</string>
+    <string name="hint_live">Captures the audio playing on your phone (for example YouTube), transcribes it offline and shows a draggable subtitle bar. Needs Android 10 or newer. Always off when Nava starts; Android asks for screen-capture consent every time.</string>
+    <string name="state_live_off">Off — nothing is captured</string>
+    <string name="state_live_on">On — capturing playback audio</string>
+    <string name="start_live">Start live subtitles</string>
+    <string name="stop_live">Stop live subtitles</string>
+    <string name="live_needs_10">Requires Android 10+</string>
+
+    <string name="section_models">MODELS</string>
+    <string name="model_speech_ready">Speech models (EN · FA · VAD · language ID) — Ready</string>
+    <string name="model_speech_missing">Speech models (EN · FA · VAD · language ID) — Not downloaded</string>
+    <string name="model_turkish_ready">Turkish speech model (optional) — Ready</string>
+    <string name="model_turkish_missing">Turkish speech model (optional, ~31 MB) — Not downloaded</string>
+    <string name="model_translate_ready">Translation packs (EN · FA · TR, ~75 MB) — Ready</string>
+    <string name="model_translate_missing">Translation packs (EN · FA · TR, ~75 MB) — Not downloaded</string>
+    <string name="model_progress_idle">Models download once, then Nava works fully offline.</string>
+    <string name="model_progress_all_ready">All models ready — fully offline.</string>
+    <string name="model_progress_done">Download complete.</string>
+    <string name="download_models">Download models</string>
+    <string name="download_turkish">Turkish model (31 MB)</string>
+    <string name="action_models_ready">Models ready ✓</string>
+    <string name="action_turkish_ready">Turkish ready ✓</string>
+
+    <string name="section_permissions">PERMISSIONS</string>
+    <string name="perm_mic_title">Microphone</string>
+    <string name="perm_overlay_title">Display over other apps</string>
+    <string name="perm_a11y_title">Auto-paste (Accessibility)</string>
+    <string name="perm_notif_title">Notifications</string>
+    <string name="state_granted">Granted</string>
+    <string name="state_not_granted">Not granted</string>
+    <string name="state_allowed">Allowed</string>
+    <string name="state_not_allowed">Not allowed</string>
+    <string name="state_on_simple">On</string>
+    <string name="state_off_simple">Off</string>
+    <string name="action_grant">Grant</string>
+    <string name="action_open">Open</string>
+    <string name="action_allow">Allow</string>
+    <string name="action_done_check">Done ✓</string>
+
+    <string name="section_history">HISTORY · LAST 5 DAYS</string>
+    <string name="action_clear">Clear</string>
+    <string name="history_empty">Nothing yet — dictate or translate once and it appears here.</string>
+    <string name="history_tap_hint">tap to copy</string>
+
+    <string name="footer_note">All speech recognition and translation run on this phone. Nothing is uploaded.</string>
+
+    <string name="accessibility_label">Nava auto-paste</string>
+    <string name="accessibility_description">Lets Nava insert dictated and translated text straight into the field you are typing in. Text is always copied to the clipboard first, so nothing is ever lost.</string>
+</resources>
