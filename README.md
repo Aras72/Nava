@@ -7,11 +7,11 @@
 <p align="center">
   <a href="https://github.com/Aras72/Nava/releases/latest/download/Nava.exe"><img src="https://img.shields.io/badge/Windows-Download%20Nava.exe-E2C799?style=for-the-badge&logo=windows&logoColor=0B0C0E" alt="Download Nava.exe for Windows"></a>
   &nbsp;
-  <a href="https://github.com/Aras72/Nava/releases/download/android-v1.0.0/Nava.apk"><img src="https://img.shields.io/badge/Android-Download%20Nava.apk-7CC4FA?style=for-the-badge&logo=android&logoColor=0B0C0E" alt="Download Nava.apk for Android"></a>
+  <a href="https://github.com/Aras72/Nava/releases/download/android-v1.0.1/Nava.apk"><img src="https://img.shields.io/badge/Android-Download%20Nava.apk-7CC4FA?style=for-the-badge&logo=android&logoColor=0B0C0E" alt="Download Nava.apk for Android"></a>
 </p>
 
 <p align="center">
-  <sub>ویندوز: <a href="https://github.com/Aras72/Nava/releases/tag/v1.7.0"><code>v1.7.0</code> (<code>Nava.exe</code>)</a> &nbsp;·&nbsp; اندروید: <a href="https://github.com/Aras72/Nava/releases/tag/android-v1.0.0"><code>android-v1.0.0</code> (<code>Nava.apk</code>)</a> &nbsp;·&nbsp; <a href="https://github.com/Aras72/Nava/releases">همهٔ نسخه‌ها</a></sub>
+  <sub>ویندوز: <a href="https://github.com/Aras72/Nava/releases/tag/v1.7.0"><code>v1.7.0</code> (<code>Nava.exe</code>)</a> &nbsp;·&nbsp; اندروید: <a href="https://github.com/Aras72/Nava/releases/tag/android-v1.0.1"><code>android-v1.0.1</code> (<code>Nava.apk</code>)</a> &nbsp;·&nbsp; <a href="https://github.com/Aras72/Nava/releases">همهٔ نسخه‌ها</a></sub>
 </p>
 
 <p align="center">دیکتهٔ صوتی آفلاین برای ویندوز — فارسی، انگلیسی، ترکی و تشخیص خودکار زبان.<br>یک فایل اجرایی، بدون نصب‌کننده، بدون نیاز به دسترسی Administrator.</p>
@@ -116,11 +116,11 @@ https://github.com/Aras72/Nava/releases/latest
 - **خطای دستگاه صدا:** اگر هیچ دستگاه خروجی صدا وجود نداشته باشد، کپسول `No system audio device` را نشان می‌دهد و نوا هر چند ثانیه بی‌صدا دوباره تلاش می‌کند. اگر دستگاه وسط کار عوض/قطع شود، کپسول `Audio stream stopped` را نشان می‌دهد و نوا خودکار استریم را با دستگاه جدید باز می‌کند. هیچ‌کدام باعث کرش نمی‌شوند.
 - **حریم خصوصی:** فقط وقتی سوییچ روشن است صدای پخش‌شدهٔ سیستم خوانده می‌شود؛ این صدا فقط روی همان کامپیوتر و با مدل محلی رونویسی می‌شود و هرگز آپلود نمی‌شود. دقیقاً مثل دیکتهٔ معمولی، فقط متنِ رونویسی‌شده (نه صدا) در صورت نیاز برای ترجمه به همان زنجیرهٔ سرویس‌های ترجمهٔ بخش بالا می‌رود.
 
-## نوا برای اندروید (v1.0.0)
+## نوا برای اندروید (v1.0.1)
 
 نسخهٔ اندروید نوا همان موتور آفلاین ویندوز (`tinyasr` + `tinytranslate`) را داخل یک هستهٔ Rust/JNI به نام `nava-core` دارد؛ کد آن در پوشهٔ `android/` همین مخزن است و هیچ کد موتوری تکرار نشده است.
 
-- **فایل نصب:** `Nava.apk` (اندروید ۸ به بالا، ۶۴ بیتی arm64) — در بخش Releases با تگ `android-v1.0.0` و کاملاً جدا از نسخهٔ ویندوز (`v*`). این APK با کلید دیباگ اندروید امضا شده و مستقیم نصب می‌شود (اجازهٔ «نصب برنامه‌های ناشناس»). اولین `Nava.apk` به‌محض یک‌بار اجراشدن ورک‌فلوی `Build Android` در GitHub Actions ساخته و روی همان تگ منتشر می‌شود؛ نسخهٔ اندروید هیچ‌وقت نسخهٔ Latest ویندوز را عوض نمی‌کند.
+- **فایل نصب:** `Nava.apk` (اندروید ۸ به بالا، ۶۴ بیتی arm64) — در بخش Releases با تگ `android-v1.0.1` و کاملاً جدا از نسخهٔ ویندوز (`v*`). این APK با کلید دیباگ اندروید امضا شده و مستقیم نصب می‌شود (اجازهٔ «نصب برنامه‌های ناشناس»). اولین `Nava.apk` به‌محض یک‌بار اجراشدن ورک‌فلوی `Build Android` در GitHub Actions ساخته و روی همان تگ منتشر می‌شود؛ نسخهٔ اندروید هیچ‌وقت نسخهٔ Latest ویندوز را عوض نمی‌کند.
 - **لبهٔ شناور (Edge handle):** با روشن‌کردن `Start edge handle` یک کپسول باریک و تیره کنار لبهٔ صفحه می‌نشیند؛ آن را بکش (خودش به نزدیک‌ترین لبه می‌چسبد) یا نگه دار تا نوا باز شود. با یک ضربه سه دکمه باز می‌شود:
   - `Mic` — دیکتهٔ آفلاین (فارسی/انگلیسی، تشخیص خودکار زبان) → کپی در کلیپ‌بورد + پیست خودکار اگر Auto-paste روشن باشد
   - `Tr` — ترجمهٔ صوتی آفلاین به زبان انتخاب‌شده در `Translate To`
