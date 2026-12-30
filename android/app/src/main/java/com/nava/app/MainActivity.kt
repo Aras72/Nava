@@ -17,10 +17,14 @@ import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
+import android.view.WindowInsets
+import android.view.WindowInsetsController
 import android.widget.LinearLayout
 import android.widget.ProgressBar
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -58,10 +62,20 @@ class MainActivity : Activity() {
     private lateinit var btnClearHistory: TextView
     private lateinit var historyList: LinearLayout
     private lateinit var txtHistoryEmpty: TextView
+    private lateinit var rootScroll: ScrollView
+    private lateinit var txtUpdateVersion: TextView
+    private lateinit var btnUpdate: TextView
+    private lateinit var txtUpdateStatus: TextView
 
     private val main = Handler(Looper.getMainLooper())
     @Volatile
     private var busyDownload = false
+
+    // In-app updater state
+    private var latestRelease: AndroidRelease? = null
+    private var updateReadyFile: File? = null
+    private var updateBusy = false
+    private var updateAwaitingPermission = false
 
     private val tick = object : Runnable {
         override fun run() {
@@ -76,13 +90,13 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
         bindViews()
+        applySystemBarInsets()
 
-        val versionName = try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.0.1"
-        } catch (e: Exception) {
-            "1.0.1"
-        }
+        val versionName = UpdateChecker.currentVersion(this)
         txtVersion.text = getString(R.string.header_subtitle, versionName)
+        txtUpdateVersion.text = getString(R.string.footer_version, versionName)
+        txtUpdateStatus.text = getString(R.string.update_status_idle)
+        txtUpdateStatus.setTextColor(Ui.MUTED)
 
         segFa.setOnClickListener { setTranslateTo("fa") }
         segEn.setOnClickListener { setTranslateTo("en") }
@@ -100,6 +114,7 @@ class MainActivity : Activity() {
             refreshHistory()
             Toast.makeText(this, "History cleared", Toast.LENGTH_SHORT).show()
         }
+        btnUpdate.setOnClickListener { onUpdateButtonClick() }
 
         // Warm up the native library off the main thread (never blocks startup).
         Thread({
@@ -140,6 +155,57 @@ class MainActivity : Activity() {
         btnClearHistory = findViewById(R.id.btnClearHistory)
         historyList = findViewById(R.id.historyList)
         txtHistoryEmpty = findViewById(R.id.txtHistoryEmpty)
+        rootScroll = findViewById(R.id.rootScroll)
+        txtUpdateVersion = findViewById(R.id.txtUpdateVersion)
+        btnUpdate = findViewById(R.id.btnUpdate)
+        txtUpdateStatus = findViewById(R.id.txtUpdateStatus)
+    }
+
+    // -----------------------------------------------------------------------
+    // System-bar insets (Android 15 draws apps edge-to-edge by default)
+    // -----------------------------------------------------------------------
+
+    @Suppress("DEPRECATION")
+    private fun applySystemBarInsets() {
+        // On Android 15 (targetSdk 35) the window reaches under the status bar, the camera cutout
+        // and the navigation / gesture bar. Draw edge-to-edge on every version we control and pad
+        // the root scroll view by the exact system-bar + cutout insets, so the header never sits
+        // under the status bar and the bottom buttons never sit under the gesture bar.
+        if (Build.VERSION.SDK_INT >= 30) {
+            window.setDecorFitsSystemWindows(false)
+            window.insetsController?.setSystemBarsAppearance(
+                0,
+                WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                    WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+            )
+        }
+        rootScroll.setOnApplyWindowInsetsListener { v, insets ->
+            val left: Int
+            val top: Int
+            val right: Int
+            val bottom: Int
+            if (Build.VERSION.SDK_INT >= 30) {
+                val bars = insets.getInsets(
+                    WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout()
+                )
+                left = bars.left
+                top = bars.top
+                right = bars.right
+                bottom = bars.bottom
+            } else {
+                @Suppress("DEPRECATION")
+                left = insets.systemWindowInsetLeft
+                @Suppress("DEPRECATION")
+                top = insets.systemWindowInsetTop
+                @Suppress("DEPRECATION")
+                right = insets.systemWindowInsetRight
+                @Suppress("DEPRECATION")
+                bottom = insets.systemWindowInsetBottom
+            }
+            v.setPadding(left, top, right, bottom)
+            insets
+        }
+        rootScroll.requestApplyInsets()
     }
 
     override fun onResume() {
@@ -148,6 +214,12 @@ class MainActivity : Activity() {
         refreshHistory()
         main.removeCallbacks(tick)
         main.postDelayed(tick, 1500)
+        // The user may have just allowed "Install unknown apps" for Nava — finish the update.
+        if (updateAwaitingPermission && UpdateChecker.canInstallPackages(this)) {
+            updateAwaitingPermission = false
+            val apk = updateReadyFile
+            if (apk != null && apk.exists()) startInstall(apk)
+        }
     }
 
     override fun onPause() {
@@ -517,6 +589,154 @@ class MainActivity : Activity() {
             startActivity(i)
         } catch (_: Exception) {
             Toast.makeText(this, "Open Android Settings → Apps → Nava", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // In-app updates (GitHub Releases → download Nava.apk → install in place)
+    // -----------------------------------------------------------------------
+
+    private fun onUpdateButtonClick() {
+        if (updateBusy) return
+        val apk = updateReadyFile
+        if (apk != null && apk.exists()) {
+            startInstall(apk)
+            return
+        }
+        val rel = latestRelease
+        if (rel != null && UpdateChecker.compareVersions(rel.version, UpdateChecker.currentVersion(this)) > 0) {
+            startUpdateDownload(rel)
+            return
+        }
+        checkForUpdates()
+    }
+
+    private fun setUpdateStatus(text: String, color: Int) {
+        txtUpdateStatus.text = text
+        txtUpdateStatus.setTextColor(color)
+    }
+
+    private fun checkForUpdates() {
+        if (updateBusy) return
+        updateBusy = true
+        btnUpdate.isEnabled = false
+        btnUpdate.alpha = 0.6f
+        btnUpdate.text = getString(R.string.update_checking)
+        setUpdateStatus(getString(R.string.update_checking_status), Ui.MUTED)
+        Thread({
+            var release: AndroidRelease? = null
+            var error: String? = null
+            try {
+                release = UpdateChecker.fetchLatestAndroidRelease()
+            } catch (t: Throwable) {
+                error = t.message ?: t.javaClass.simpleName
+            }
+            val rel = release
+            val err = error
+            main.post {
+                updateBusy = false
+                if (isFinishing || isDestroyed) return@post
+                applyUpdateCheckResult(rel, err)
+            }
+        }, "nava-update-check").start()
+    }
+
+    private fun applyUpdateCheckResult(release: AndroidRelease?, error: String?) {
+        val current = UpdateChecker.currentVersion(this)
+        btnUpdate.isEnabled = true
+        btnUpdate.alpha = 1f
+        if (error != null || release == null) {
+            latestRelease = null
+            btnUpdate.text = getString(R.string.update_check)
+            setUpdateStatus(
+                if (error != null) getString(R.string.update_check_failed, error)
+                else getString(R.string.update_no_release),
+                Ui.AMBER
+            )
+            return
+        }
+        if (UpdateChecker.compareVersions(release.version, current) > 0) {
+            latestRelease = release
+            btnUpdate.text = getString(R.string.update_download_install)
+            setUpdateStatus(
+                getString(R.string.update_available, release.version) + " " + UpdateChecker.signatureHint(this),
+                Ui.SKY
+            )
+        } else {
+            latestRelease = null
+            btnUpdate.text = getString(R.string.update_check)
+            setUpdateStatus(getString(R.string.update_latest, current), Ui.SKY)
+        }
+    }
+
+    private fun startUpdateDownload(release: AndroidRelease) {
+        if (updateBusy) return
+        updateBusy = true
+        btnUpdate.isEnabled = false
+        btnUpdate.alpha = 0.6f
+        btnUpdate.text = getString(R.string.update_downloading_button)
+        setUpdateStatus(getString(R.string.update_downloading, 0), Ui.MUTED)
+        Thread({
+            var file: File? = null
+            var error: String? = null
+            try {
+                file = UpdateChecker.downloadApk(this, release) { pct ->
+                    main.post {
+                        if (!isFinishing && !isDestroyed) {
+                            setUpdateStatus(getString(R.string.update_downloading, pct), Ui.MUTED)
+                        }
+                    }
+                }
+            } catch (t: Throwable) {
+                error = t.message ?: t.javaClass.simpleName
+            }
+            val f = file
+            val err = error
+            main.post {
+                updateBusy = false
+                if (isFinishing || isDestroyed) return@post
+                btnUpdate.isEnabled = true
+                btnUpdate.alpha = 1f
+                if (f != null && f.exists()) {
+                    updateReadyFile = f
+                    btnUpdate.text = getString(R.string.update_install)
+                    setUpdateStatus(getString(R.string.update_downloaded), Ui.SKY)
+                    startInstall(f)
+                } else {
+                    btnUpdate.text = getString(R.string.update_download_install)
+                    setUpdateStatus(getString(R.string.update_download_failed, err ?: "unknown error"), Ui.AMBER)
+                }
+            }
+        }, "nava-update-download").start()
+    }
+
+    private fun startInstall(apk: File) {
+        if (!UpdateChecker.canInstallPackages(this)) {
+            updateAwaitingPermission = true
+            val opened = UpdateChecker.openInstallPermissionSettings(this)
+            if (opened) {
+                setUpdateStatus(getString(R.string.update_allow_installs), Ui.AMBER)
+                Toast.makeText(this, "Allow Nava to install updates, then come back", Toast.LENGTH_LONG).show()
+            } else {
+                fallbackToReleasePage()
+            }
+            return
+        }
+        updateAwaitingPermission = false
+        if (UpdateChecker.launchInstaller(this, apk)) {
+            setUpdateStatus(getString(R.string.update_installer_opened), Ui.SKY)
+            return
+        }
+        // The package installer could not be opened directly — let the browser handle it.
+        fallbackToReleasePage()
+    }
+
+    private fun fallbackToReleasePage() {
+        val rel = latestRelease
+        if (rel != null && UpdateChecker.openReleasePage(this, rel.pageUrl)) {
+            setUpdateStatus(getString(R.string.update_open_release_fallback), Ui.AMBER)
+        } else {
+            setUpdateStatus(getString(R.string.update_install_failed), Ui.AMBER)
         }
     }
 

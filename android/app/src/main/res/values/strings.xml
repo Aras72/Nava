@@ -10,14 +10,14 @@
     <string name="hint_translate_to">Target language for Speak-to-Translate and live subtitles. Persian is the default.</string>
 
     <string name="section_edge_handle">EDGE HANDLE</string>
-    <string name="hint_edge_handle">A slim floating handle on the screen edge. Tap it for Mic (dictate), Tr (voice translate) and CC (live subtitles). Drag it up or down and it snaps to the nearest edge; long-press opens Nava.</string>
+    <string name="hint_edge_handle">A slim floating handle on the screen edge. Tap it for Mic (dictate), Tr (voice translate) and CC (live subtitles). Drag to move it; long-press opens Nava.</string>
     <string name="state_off">Off</string>
     <string name="state_edge_running">Running — tap the handle on your screen edge</string>
     <string name="start_edge">Start edge handle</string>
     <string name="stop_edge">Stop edge handle</string>
 
     <string name="section_live">LIVE SUBTITLES</string>
-    <string name="hint_live">Captures the audio playing on your phone (for example YouTube), transcribes it offline and shows a draggable subtitle bar. Needs Android 10 or newer. Always off when Nava starts; Android asks for screen-capture consent every time.</string>
+    <string name="hint_live">Captures the audio playing on your phone (for example YouTube), transcribes it offline and shows a draggable subtitle bar. Needs Android 10+; off on every start and Android asks for capture consent each time.</string>
     <string name="state_live_off">Off — nothing is captured</string>
     <string name="state_live_on">On — capturing playback audio</string>
     <string name="start_live">Start live subtitles</string>
@@ -61,6 +61,27 @@
     <string name="history_tap_hint">tap to copy</string>
 
     <string name="footer_note">All speech recognition and translation run on this phone. Nothing is uploaded.</string>
+
+    <string name="footer_version">Nava v%1$s</string>
+    <string name="update_status_idle">Installs right over the current version — models and settings stay.</string>
+    <string name="update_check">Check for updates</string>
+    <string name="update_checking">Checking…</string>
+    <string name="update_checking_status">Checking GitHub for a newer version…</string>
+    <string name="update_download_install">Download &amp; install</string>
+    <string name="update_downloading_button">Downloading…</string>
+    <string name="update_downloading">Downloading update… %1$d%%</string>
+    <string name="update_install">Install update</string>
+    <string name="update_latest">You\'re on the latest version (%1$s)</string>
+    <string name="update_available">Update available: %1$s.</string>
+    <string name="update_signature_hint">Installs right over this version — if Android reports a signature conflict, uninstall the old Nava once.</string>
+    <string name="update_downloaded">Update downloaded — opening the installer…</string>
+    <string name="update_installer_opened">Installing over the current version — models and settings stay.</string>
+    <string name="update_allow_installs">Allow Nava to install updates, then come back to finish.</string>
+    <string name="update_open_release_fallback">Opened the release page in your browser to download the APK.</string>
+    <string name="update_install_failed">Could not open the installer. Open the GitHub release page to update.</string>
+    <string name="update_download_failed">Update download failed: %1$s</string>
+    <string name="update_check_failed">Update check failed: %1$s</string>
+    <string name="update_no_release">No Android release was found on GitHub.</string>
 
     <string name="accessibility_label">Nava auto-paste</string>
     <string name="accessibility_description">Lets Nava insert dictated and translated text straight into the field you are typing in. Text is always copied to the clipboard first, so nothing is ever lost.</string>
