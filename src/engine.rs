@@ -41,6 +41,10 @@ pub enum EngineCmd {
 
 const HF_BASE: &str = "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/";
 const GH_BASE: &str = "https://raw.githubusercontent.com/dkaraush/tinyasr/main/models/";
+/// Backup copy of the same model files archived in this repository's `models-backup-2026-12`
+/// release; used last so downloads still work even if both upstream sources disappear.
+const BACKUP_BASE: &str =
+    "https://github.com/Aras72/Nava/releases/download/models-backup-2026-12/";
 
 struct ModelFile {
     gz: &'static str,
@@ -1283,7 +1287,7 @@ fn ensure_models(state: &Arc<Mutex<AppState>>, dir: &Path) -> Result<(), String>
         let status = format!("Downloading models… ({}/{})", i + 1, FILES.len());
         let mut last_err = String::new();
         let mut ok = false;
-        for base in [HF_BASE, GH_BASE] {
+        for base in [HF_BASE, GH_BASE, BACKUP_BASE] {
             let url = format!("{base}{}", f.gz);
             match download_and_gunzip(state, &url, &dest, &label, &status) {
                 Ok(()) => {
@@ -1315,7 +1319,7 @@ fn ensure_tr_file(state: &Arc<Mutex<AppState>>, dir: &Path) -> Result<(), String
     }
     let dest = dir.join(TR_FILE_RAW);
     let mut last_err = String::new();
-    for base in [HF_BASE, GH_BASE] {
+    for base in [HF_BASE, GH_BASE, BACKUP_BASE] {
         let url = format!("{base}{TR_FILE_GZ}");
         match download_and_gunzip(
             state,

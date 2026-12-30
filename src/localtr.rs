@@ -17,8 +17,8 @@
 //! `curl.exe` for SOCKS5).
 //!
 //! A local backup copy of these exact packs lives in the `models-backup-2026-12` release of
-//! this repository as an archive; the app downloads them from the pinned upstream commit
-//! (`TINYTRANSLATE_COMMIT`) with the `main` branch as fallback URL.
+//! this repository as an archive and as the final fallback download URL, so translation keeps
+//! working even if the upstream repository disappears.
 //!
 //! If any pack is missing, corrupt, or loading fails, [`translate`] returns `Err` and the
 //! online chain in `translate.rs` (Gemini -> Google gtx -> Google dict -> MyMemory -> Lingva)
@@ -44,10 +44,13 @@ use windows::Win32::Networking::WinHttp::*;
 /// Upstream `dkaraush/tinytranslate` commit the vendored sources and model packs are pinned to.
 pub const TINYTRANSLATE_COMMIT: &str = "7a5531ca12c0712394664dd7dc9f94d888c9a6c5";
 
-/// Download bases, tried in order: pinned commit first (reproducible), then `main`.
-const BASES: [&str; 2] = [
+/// Download bases, tried in order: pinned upstream commit (reproducible), upstream `main`, then
+/// the `models-backup-2026-12` release of this repository (same files archived in the user's
+/// own GitHub account, so translation keeps working even if upstream disappears).
+const BASES: [&str; 3] = [
     "https://raw.githubusercontent.com/dkaraush/tinytranslate/7a5531ca12c0712394664dd7dc9f94d888c9a6c5/models/",
     "https://raw.githubusercontent.com/dkaraush/tinytranslate/main/models/",
+    "https://github.com/Aras72/Nava/releases/download/models-backup-2026-12/",
 ];
 
 /// All packs required for en/fa/tr translation in both directions: `(download name, local file)`.
