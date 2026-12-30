@@ -13,6 +13,7 @@ mod translate;
 mod ui;
 mod update;
 mod util;
+mod youtube;
 
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};

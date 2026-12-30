@@ -1,6 +1,6 @@
 [package]
 name = "nava"
-version = "1.7.1"
+version = "1.8.0"
 edition = "2021"
 description = "Nava (نوا) — hold-to-talk Persian/English dictation for Windows, powered by tinyasr"
 license = "MIT"

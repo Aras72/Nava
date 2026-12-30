@@ -14,8 +14,8 @@ android {
         applicationId = "com.nava.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 4
-        versionName = "1.0.3"
+        versionCode = 5
+        versionName = "1.1.0"
 
         ndk {
             // Only 64-bit ARM (virtually every Android phone since 2019).

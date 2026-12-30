@@ -253,6 +253,17 @@ pub struct AppState {
     /// Saved floating dock position (physical px, top-left of the dock window); None = default.
     pub sub_x: Option<i32>,
     pub sub_y: Option<i32>,
+
+    /// YouTube caption translator view state (never persisted):
+    /// phase 0 idle · 1 fetching captions · 2 translating · 3 ready · 4 error.
+    pub yt_phase: u8,
+    pub yt_progress: f32,
+    pub yt_status: String,
+    pub yt_detail: String,
+    pub yt_video_id: String,
+    pub yt_target: String,
+    /// Last YouTube link typed / pasted in the YouTube view.
+    pub yt_url: String,
     pub rev: u64,
 }
 
@@ -286,6 +297,13 @@ impl AppState {
             live_sub_state: LiveSubState::Listening,
             sub_x: None,
             sub_y: None,
+            yt_phase: 0,
+            yt_progress: 0.0,
+            yt_status: String::new(),
+            yt_detail: String::new(),
+            yt_video_id: String::new(),
+            yt_target: String::new(),
+            yt_url: String::new(),
             rev: 0,
         }
     }

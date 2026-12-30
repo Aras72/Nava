@@ -75,8 +75,11 @@ const ID_TRAY_PASTE: usize = 2002;
 const ID_TRAY_QUIT: usize = 2003;
 const ID_PROXY_EDIT: usize = 3001;
 const ID_GEMINI_EDIT: usize = 3002;
+const ID_YOUTUBE_EDIT: usize = 3003;
 const PROXY_PLACEHOLDER: &str = "HTTP/SOCKS5 or blank";
 const GEMINI_PLACEHOLDER: &str = "Gemini API key (blank = free fallback)";
+const YOUTUBE_PLACEHOLDER: &str = "Paste a YouTube link…";
+const YOUTUBE_HINT: &str = "Downloads YouTube's own captions with timestamps, merges fragments into clean sentences, and translates offline line by line with tinytranslate.";
 const GEMINI_HINT: &str = "Free key: aistudio.google.com/apikey · Blank = free fallback";
 const PROXY_HINT: &str =
     "Supports HTTP / HTTPS / SOCKS5 (e.g. 127.0.0.1:10809). MTProto not supported.";
@@ -108,6 +111,7 @@ const HIST_BACK: i32 = -3;
 const HIST_UPDATE: i32 = -4;
 const HIST_PROXY_CHIP: i32 = -5;
 const HIST_HISTORY_CHIP: i32 = -6;
+const HIST_YOUTUBE_CHIP: i32 = -7;
 
 // Proxy-view hit codes (view == 2)
 const PX_NONE: i32 = -1;
@@ -117,12 +121,26 @@ const PX_BACK: i32 = -4;
 const PX_UPDATE: i32 = -5;
 const PX_PROXY_CHIP: i32 = -6;
 const PX_HISTORY_CHIP: i32 = -7;
+const PX_YOUTUBE_CHIP: i32 = -8;
 
-// Header navigation chips (logical px): History + Net / AI, right next to each other.
-// Same slim 28 px height for both; Net / AI is 76 px wide (48 px label → 14 px inner padding
-// on each side, matching the pill radius) so the text never touches the rounded border.
-const CHIP_HISTORY: (f32, f32, f32, f32) = (271.0, 16.0, 333.0, 44.0);
-const CHIP_PROXY: (f32, f32, f32, f32) = (339.0, 16.0, 415.0, 44.0);
+// YouTube-view hit codes (view == 3)
+const YT_NONE: i32 = -1;
+const YT_PASTE: i32 = -2;
+const YT_TRANSLATE: i32 = -3;
+const YT_OPEN: i32 = -4;
+const YT_SAVE: i32 = -5;
+const YT_BACK: i32 = -6;
+const YT_UPDATE: i32 = -7;
+const YT_YOUTUBE_CHIP: i32 = -8;
+const YT_HISTORY_CHIP: i32 = -9;
+const YT_PROXY_CHIP: i32 = -10;
+
+// Header navigation chips (logical px): YouTube + History + Net / AI, slim 28 px high.
+// All three sit between the "Nava" title and the version badge, with 6 px gaps so no label
+// touches a rounded border or overlaps a neighbour.
+const CHIP_YOUTUBE: (f32, f32, f32, f32) = (180.0, 16.0, 264.0, 44.0);
+const CHIP_HISTORY: (f32, f32, f32, f32) = (270.0, 16.0, 332.0, 44.0);
+const CHIP_PROXY: (f32, f32, f32, f32) = (338.0, 16.0, 414.0, 44.0);
 
 // "Live subtitles" toggle row at the top-right of the STATUS card (logical px).
 const LIVE_TOGGLE: (f32, f32, f32, f32) = (396.0, 95.0, 448.0, 125.0);
@@ -148,8 +166,10 @@ static BR_EDIT: AtomicIsize = AtomicIsize::new(0);
 static H_EDIT: AtomicIsize = AtomicIsize::new(0);
 static H_PROXY_EDIT: AtomicIsize = AtomicIsize::new(0);
 static H_GEMINI_EDIT: AtomicIsize = AtomicIsize::new(0);
+static H_YT_EDIT: AtomicIsize = AtomicIsize::new(0);
 static PROXY_OLD_PROC: AtomicIsize = AtomicIsize::new(0);
 static GEMINI_OLD_PROC: AtomicIsize = AtomicIsize::new(0);
+static YT_OLD_PROC: AtomicIsize = AtomicIsize::new(0);
 static H_STATUS: AtomicIsize = AtomicIsize::new(0);
 static H_SUBTITLE: AtomicIsize = AtomicIsize::new(0);
 static H_COMBO_LANG: AtomicIsize = AtomicIsize::new(0);
@@ -870,6 +890,7 @@ enum Hit {
     ToggleStartup,
     HistoryBtn,
     ProxyBtn,
+    YoutubeBtn,
     UpdateLink,
     CopyPill,
     BtnPaste,
@@ -891,6 +912,7 @@ struct UiCtx {
     h_edit: HWND,
     h_proxy_edit: HWND,
     h_gemini_edit: HWND,
+    h_yt_edit: HWND,
     h_overlay: HWND,
     h_popup: HWND,
     h_subtitle: HWND,
@@ -932,6 +954,8 @@ struct UiCtx {
     // Proxy view (view == 2): where Back returns to + last Save/Clear notice (text, ok, until).
     proxy_back: u8,
     proxy_notice: Option<(String, bool, Instant)>,
+    // YouTube view (view == 3): transient notice (text, ok, until) — e.g. "Saved ✓".
+    yt_notice: Option<(String, bool, Instant)>,
 }
 
 thread_local! {
@@ -970,6 +994,10 @@ struct Snap {
     live_on: bool,
     sub_x: Option<i32>,
     sub_y: Option<i32>,
+    yt_phase: u8,
+    yt_progress: f32,
+    yt_status: String,
+    yt_detail: String,
 }
 
 fn snap(state: &Arc<Mutex<AppState>>) -> Snap {
@@ -998,6 +1026,10 @@ fn snap(state: &Arc<Mutex<AppState>>) -> Snap {
         live_on: st.live_on,
         sub_x: st.sub_x,
         sub_y: st.sub_y,
+        yt_phase: st.yt_phase,
+        yt_progress: st.yt_progress,
+        yt_status: st.yt_status.clone(),
+        yt_detail: st.yt_detail.clone(),
     }
 }
 
@@ -1266,7 +1298,8 @@ fn build_main_canvas(
 
     // Header: approved Nava icon tile (brushed silver ribbon on matte obsidian)
     draw_brand_tile(&mut cv, l);
-    // History chip (top-right, next to the version badge)
+    // Navigation chips (top-right, next to the version badge): YouTube · History · Net / AI
+    draw_youtube_chip(&mut cv, l, false, hover == Hit::YoutubeBtn, pressed == Hit::YoutubeBtn);
     draw_history_chip(&mut cv, l, false, hover == Hit::HistoryBtn, pressed == Hit::HistoryBtn);
     draw_proxy_chip(&mut cv, l, false, hover == Hit::ProxyBtn, pressed == Hit::ProxyBtn);
 
@@ -1509,6 +1542,11 @@ fn draw_proxy_chip(cv: &mut Canvas, l: &Layout, active: bool, hov: bool, pressed
     draw_nav_chip(cv, l, CHIP_PROXY, active, hov, pressed);
 }
 
+/// Compact "YouTube" chip in the header (lit while the YouTube subtitles view is open).
+fn draw_youtube_chip(cv: &mut Canvas, l: &Layout, active: bool, hov: bool, pressed: bool) {
+    draw_nav_chip(cv, l, CHIP_YOUTUBE, active, hov, pressed);
+}
+
 /// The v1.1.0 dark luxury toggle switch (anti-aliased track + shaded thumb).
 fn draw_toggle(
     cv: &mut Canvas,
@@ -1612,6 +1650,8 @@ unsafe fn paint(hwnd: HWND) {
             paint_history_inner(ctx, hdc);
         } else if ctx.view == 2 {
             paint_proxy_inner(ctx, hdc);
+        } else if ctx.view == 3 {
+            paint_youtube_inner(ctx, hdc);
         } else {
             paint_main_inner(ctx, hdc);
         }
@@ -1871,14 +1911,6 @@ unsafe fn draw_header_text(mem: HDC, ctx: &UiCtx, _sn: &Snap, l: &Layout, f: &Fo
         C_TEXT,
         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
     );
-    draw_text(
-        mem,
-        "Persian · English · Turkish",
-        l.rect(120, 22, 264, 46),
-        f.small,
-        C_TEXT_MUTE,
-        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
-    );
     let ver = version_badge();
     draw_text(
         mem,
@@ -1888,8 +1920,22 @@ unsafe fn draw_header_text(mem: HDC, ctx: &UiCtx, _sn: &Snap, l: &Layout, f: &Fo
         C_TEXT_MUTE,
         DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
     );
+    let youtube_active = ctx.view == 3;
     let history_active = ctx.view == 1;
     let proxy_active = ctx.view == 2;
+    draw_text(
+        mem,
+        "YouTube",
+        l.rect(
+            CHIP_YOUTUBE.0 as f64,
+            CHIP_YOUTUBE.1 as f64,
+            CHIP_YOUTUBE.2 as f64,
+            CHIP_YOUTUBE.3 as f64,
+        ),
+        f.h3_semi,
+        if youtube_active { [255, 255, 255] } else { C_TEXT },
+        DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+    );
     draw_text(
         mem,
         "History",
@@ -2583,6 +2629,355 @@ unsafe fn paint_proxy_inner(ctx: &UiCtx, hdc: HDC) {
     );
 
     draw_footer_text(mem, &sn, &l, f, ctx.hist_hover == PX_UPDATE);
+
+    let _ = BitBlt(hdc, 0, 0, cw, ch, mem, 0, 0, SRCCOPY);
+    backbuf_free(buf);
+}
+
+// ---------------------------------------------------------------------------
+// YouTube view (view == 3): paste a link → live progress → Open video / Save .srt.
+// Opened from the header "YouTube" chip next to "History" and "Net / AI".
+// ---------------------------------------------------------------------------
+
+fn build_youtube_canvas(cw: i32, ch: i32, ctx: &UiCtx, l: &Layout, sn: &Snap) -> Canvas {
+    let mut cv = Canvas::new(cw, ch, Some(C_BG_TOP));
+    cv.vgradient(C_BG_TOP, C_BG_BOT);
+    cv.top_glow(cw as f32 * 0.5, -40.0 * l.s, cw as f32 * 0.85, [70, 120, 220], 0.11);
+    let s = l.s;
+
+    draw_brand_tile(&mut cv, l);
+    draw_youtube_chip(
+        &mut cv,
+        l,
+        true,
+        ctx.hist_hover == YT_YOUTUBE_CHIP,
+        ctx.hist_pressed == YT_YOUTUBE_CHIP,
+    );
+    draw_history_chip(
+        &mut cv,
+        l,
+        false,
+        ctx.hist_hover == YT_HISTORY_CHIP,
+        ctx.hist_pressed == YT_HISTORY_CHIP,
+    );
+    draw_proxy_chip(
+        &mut cv,
+        l,
+        false,
+        ctx.hist_hover == YT_PROXY_CHIP,
+        ctx.hist_pressed == YT_PROXY_CHIP,
+    );
+
+    // Main card
+    let (x0, y0, x1, y1) = l.fr(16.0, 88.0, 464.0, 572.0);
+    let r = 14.0 * s;
+    cv.shadow_round_rect(x0, y0 + 5.0 * s, x1, y1 + 5.0 * s, r, 16.0 * s, [0, 0, 0], 0.45);
+    cv.round_rect(x0, y0, x1, y1, r, C_CARD, C_CARD, 1.0);
+    cv.round_rect_stroke(x0, y0, x1, y1, r, (1.0 * s).max(1.0), C_CARD_BORDER, 1.0);
+    cv.hline_fade(x0 + r, x1 - r, y0 + 1.4 * s, (1.0 * s).max(1.0), [255, 255, 255], 0.06, 36.0 * s);
+
+    // YouTube URL input: recessed box around the child EDIT at 34,140 – 446,172.
+    let (bx0, by0, bx1, by1) = l.fr(28.0, 134.0, 452.0, 178.0);
+    let br = 10.0 * s;
+    cv.shadow_round_rect(bx0, by0 + 2.0 * s, bx1, by1 + 2.0 * s, br, 8.0 * s, [0, 0, 0], 0.30);
+    cv.round_rect(bx0, by0, bx1, by1, br, C_EDIT_BG, C_EDIT_BG, 1.0);
+    let focused = unsafe { GetFocus() == ctx.h_yt_edit };
+    let border = if focused { [70, 108, 170] } else { C_EDIT_BORDER };
+    cv.round_rect_stroke(
+        bx0,
+        by0,
+        bx1,
+        by1,
+        br,
+        ((if focused { 1.6 } else { 1.0 }) * s).max(1.0),
+        border,
+        1.0,
+    );
+    cv.hline_fade(bx0 + br, bx1 - br, by0 + 1.6 * s, 2.0 * s, [0, 0, 0], 0.45, 16.0 * s);
+
+    // Paste (secondary) + Translate (primary)
+    let busy = sn.yt_phase == 1 || sn.yt_phase == 2;
+    let (px0, py0, px1, py1) = l.fr(28.0, 190.0, 136.0, 230.0);
+    draw_secondary_button(
+        &mut cv,
+        px0,
+        py0,
+        px1,
+        py1,
+        (py1 - py0) * 0.5,
+        ctx.hist_hover == YT_PASTE,
+        ctx.hist_pressed == YT_PASTE,
+        !busy,
+        s,
+    );
+    let (tx0, ty0, tx1, ty1) = l.fr(144.0, 190.0, 452.0, 230.0);
+    draw_primary_button(
+        &mut cv,
+        tx0,
+        ty0,
+        tx1,
+        ty1,
+        (ty1 - ty0) * 0.5,
+        ctx.hist_hover == YT_TRANSLATE,
+        ctx.hist_pressed == YT_TRANSLATE,
+        !busy,
+        s,
+    );
+
+    // Progress panel
+    let (qx0, qy0, qx1, qy1) = l.fr(28.0, 244.0, 452.0, 332.0);
+    let qr = 10.0 * s;
+    cv.round_rect(qx0, qy0, qx1, qy1, qr, C_EDIT_BG, C_EDIT_BG, 1.0);
+    cv.round_rect_stroke(qx0, qy0, qx1, qy1, qr, (1.0 * s).max(1.0), C_EDIT_BORDER, 1.0);
+    let (bx0, by0, bx1, by1) = l.fr(36.0, 256.0, 444.0, 264.0);
+    let bar_r = 4.0 * s;
+    cv.round_rect(bx0, by0, bx1, by1, bar_r, C_TRACK_OFF, C_TRACK_OFF, 1.0);
+    match sn.yt_phase {
+        1 => {
+            let span = bx1 - bx0;
+            let wfrac = 0.28f32;
+            let phase = (ctx.anim_start.elapsed().as_secs_f32() * 0.6).fract();
+            let xa = bx0 + span * phase * (1.0 - wfrac);
+            let xb = (xa + span * wfrac).min(bx1);
+            cv.round_rect(xa, by0, xb, by1, bar_r, C_ACCENT_TOP, C_ACCENT_BOT, 1.0);
+        }
+        2 => {
+            let fw = (bx1 - bx0) * sn.yt_progress.clamp(0.0, 1.0);
+            if fw > 1.0 {
+                cv.round_rect(
+                    bx0,
+                    by0,
+                    bx0 + fw.max(8.0 * s),
+                    by1,
+                    bar_r,
+                    C_ACCENT_TOP,
+                    C_ACCENT_BOT,
+                    1.0,
+                );
+            }
+        }
+        3 => {
+            cv.round_rect(bx0, by0, bx1, by1, bar_r, [52, 180, 124], C_EMERALD, 1.0);
+        }
+        4 => {
+            cv.round_rect(bx0, by0, bx1, by1, bar_r, C_CORAL, C_CORAL, 0.55);
+        }
+        _ => {}
+    }
+
+    // Result buttons: Open video (primary) + Save .srt (secondary)
+    let ready = sn.yt_phase == 3;
+    let (ox0, oy0, ox1, oy1) = l.fr(28.0, 404.0, 236.0, 446.0);
+    draw_primary_button(
+        &mut cv,
+        ox0,
+        oy0,
+        ox1,
+        oy1,
+        (oy1 - oy0) * 0.5,
+        ctx.hist_hover == YT_OPEN,
+        ctx.hist_pressed == YT_OPEN,
+        ready,
+        s,
+    );
+    let (sx0, sy0, sx1, sy1) = l.fr(242.0, 404.0, 452.0, 446.0);
+    draw_secondary_button(
+        &mut cv,
+        sx0,
+        sy0,
+        sx1,
+        sy1,
+        (sy1 - sy0) * 0.5,
+        ctx.hist_hover == YT_SAVE,
+        ctx.hist_pressed == YT_SAVE,
+        ready,
+        s,
+    );
+
+    // Back button (same spot as the History / Proxy views)
+    let (ax0, ay0, ax1, ay1) = l.fr(16.0, 652.0, 464.0, 694.0);
+    draw_secondary_button(
+        &mut cv,
+        ax0,
+        ay0,
+        ax1,
+        ay1,
+        (ay1 - ay0) * 0.5,
+        ctx.hist_hover == YT_BACK,
+        ctx.hist_pressed == YT_BACK,
+        true,
+        s,
+    );
+
+    cv
+}
+
+unsafe fn paint_youtube_inner(ctx: &UiCtx, hdc: HDC) {
+    let mut rc = RECT::default();
+    let _ = GetClientRect(ctx.hwnd, &mut rc);
+    let (cw, ch) = (rc.right.max(1), rc.bottom.max(1));
+    let sn = snap(&ctx.state);
+    let l = ctx.layout;
+    let cv = build_youtube_canvas(cw, ch, ctx, &l, &sn);
+    let Some(buf) = backbuf_new(&cv) else {
+        return;
+    };
+    let mem = buf.mem;
+    let f = &ctx.fonts;
+
+    draw_header_text(mem, ctx, &sn, &l, f);
+
+    draw_text(
+        mem,
+        "YOUTUBE SUBTITLES",
+        l.rect(32, 100, 300, 116),
+        f.small,
+        C_TEXT_MUTE,
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+    );
+    let target_label = format!("Translate to: {}", sn.translate_to.label());
+    draw_text(
+        mem,
+        &target_label,
+        l.rect(250, 100, 448, 116),
+        f.small,
+        C_TEXT_DIM,
+        DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+    );
+    draw_text(
+        mem,
+        "YOUTUBE LINK",
+        l.rect(32, 118, 300, 132),
+        f.small,
+        C_TEXT_MUTE,
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+    );
+
+    // Status + detail inside the progress panel
+    let (status_text, status_col, detail_text, wrap) = match sn.yt_phase {
+        1 => (
+            sn.yt_status.clone(),
+            C_AMBER,
+            sn.yt_detail.clone(),
+            false,
+        ),
+        2 => (
+            sn.yt_status.clone(),
+            C_AMBER,
+            sn.yt_detail.clone(),
+            false,
+        ),
+        3 => ("Ready!".to_string(), C_EMERALD, sn.yt_detail.clone(), false),
+        4 => (sn.yt_status.clone(), C_CORAL, String::new(), true),
+        _ => (
+            "No video translated yet".to_string(),
+            C_TEXT_DIM,
+            "Paste a YouTube link and tap Translate".to_string(),
+            false,
+        ),
+    };
+    if wrap {
+        draw_text(
+            mem,
+            &status_text,
+            l.rect(38, 268, 442, 326),
+            f.h3,
+            status_col,
+            DT_CENTER | DT_WORDBREAK | DT_NOPREFIX,
+        );
+    } else {
+        draw_text(
+            mem,
+            &status_text,
+            l.rect(36, 270, 444, 300),
+            f.h3,
+            status_col,
+            DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+        draw_text(
+            mem,
+            &detail_text,
+            l.rect(36, 300, 444, 322),
+            f.hint,
+            C_TEXT_MUTE,
+            DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+    }
+
+    draw_text(
+        mem,
+        YOUTUBE_HINT,
+        l.rect(32, 344, 448, 390),
+        f.hint,
+        C_TEXT_MUTE,
+        DT_LEFT | DT_WORDBREAK | DT_NOPREFIX,
+    );
+
+    if let Some((msg, ok, until)) = &ctx.yt_notice {
+        if Instant::now() < *until {
+            draw_text(
+                mem,
+                msg,
+                l.rect(32, 458, 448, 488),
+                f.h3,
+                if *ok { C_EMERALD } else { C_CORAL },
+                DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+        }
+    }
+    draw_text(
+        mem,
+        "The link is only sent to YouTube to fetch its public captions.",
+        l.rect(32, 500, 448, 530),
+        f.hint,
+        C_TEXT_MUTE,
+        DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+    );
+
+    let busy = sn.yt_phase == 1 || sn.yt_phase == 2;
+    let ready = sn.yt_phase == 3;
+    draw_text(
+        mem,
+        "Paste",
+        l.rect(28, 190, 136, 230),
+        f.btn,
+        if busy { C_TEXT_MUTE } else { C_TEXT },
+        DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+    );
+    draw_text(
+        mem,
+        "Translate",
+        l.rect(144, 190, 452, 230),
+        f.btn,
+        if busy { C_TEXT_MUTE } else { [255, 255, 255] },
+        DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+    );
+    draw_text(
+        mem,
+        "Open video",
+        l.rect(28, 404, 236, 446),
+        f.btn,
+        if ready { [255, 255, 255] } else { C_TEXT_MUTE },
+        DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+    );
+    draw_text(
+        mem,
+        "Save .srt",
+        l.rect(242, 404, 452, 446),
+        f.btn,
+        if ready { C_TEXT } else { C_TEXT_MUTE },
+        DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+    );
+    draw_text(
+        mem,
+        "Back to Nava",
+        l.rect(16, 652, 464, 694),
+        f.btn,
+        C_TEXT,
+        DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+    );
+
+    draw_footer_text(mem, &sn, &l, f, ctx.hist_hover == YT_UPDATE);
 
     let _ = BitBlt(hdc, 0, 0, cw, ch, mem, 0, 0, SRCCOPY);
     backbuf_free(buf);
@@ -3698,7 +4093,7 @@ unsafe fn on_command(wparam: WPARAM, lparam: LPARAM) {
     let id = (wparam.0 & 0xFFFF) as usize;
     let note = ((wparam.0 >> 16) & 0xFFFF) as u32;
     let _ = lparam;
-    if id == ID_PROXY_EDIT || id == ID_GEMINI_EDIT {
+    if id == ID_PROXY_EDIT || id == ID_GEMINI_EDIT || id == ID_YOUTUBE_EDIT {
         on_proxy_edit_command(note);
         return;
     }
@@ -3755,9 +4150,13 @@ unsafe extern "system" fn proxy_edit_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let is_gemini = hwnd.0 as isize == H_GEMINI_EDIT.load(Ordering::Relaxed);
+    let h = hwnd.0 as isize;
+    let is_gemini = h == H_GEMINI_EDIT.load(Ordering::Relaxed);
+    let is_youtube = h == H_YT_EDIT.load(Ordering::Relaxed);
     let old = if is_gemini {
         GEMINI_OLD_PROC.load(Ordering::Relaxed)
+    } else if is_youtube {
+        YT_OLD_PROC.load(Ordering::Relaxed)
     } else {
         PROXY_OLD_PROC.load(Ordering::Relaxed)
     };
@@ -3779,6 +4178,8 @@ unsafe extern "system" fn proxy_edit_proc(
                     rc.right -= (4.0 * s).round() as i32;
                     let mut txt = wide_nz(if is_gemini {
                         GEMINI_PLACEHOLDER
+                    } else if is_youtube {
+                        YOUTUBE_PLACEHOLDER
                     } else {
                         PROXY_PLACEHOLDER
                     });
@@ -3808,6 +4209,7 @@ unsafe fn show_proxy_view(ctx: &mut UiCtx) {
     ctx.hist_hover = PX_NONE;
     ctx.hist_pressed = PX_NONE;
     ctx.proxy_notice = None;
+    let _ = ShowWindow(ctx.h_yt_edit, SW_HIDE);
     // Show the saved values in the inputs (unsaved edits from a previous visit are dropped).
     let (saved_proxy, saved_key) = {
         let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -3818,8 +4220,49 @@ unsafe fn show_proxy_view(ctx: &mut UiCtx) {
     let wk = wide(&saved_key);
     let _ = SetWindowTextW(ctx.h_gemini_edit, PCWSTR(wk.as_ptr()));
     let _ = ShowWindow(ctx.h_edit, SW_HIDE);
+    let _ = ShowWindow(ctx.h_yt_edit, SW_HIDE);
     let _ = ShowWindow(ctx.h_proxy_edit, SW_SHOW);
     let _ = ShowWindow(ctx.h_gemini_edit, SW_SHOW);
+    let _ = InvalidateRect(ctx.hwnd, None, false);
+}
+
+/// Open the YouTube subtitles view (from the header chip on any screen).
+unsafe fn show_youtube_view(ctx: &mut UiCtx) {
+    if ctx.view == 3 {
+        return;
+    }
+    ctx.view = 3;
+    ctx.hist_hover = YT_NONE;
+    ctx.hist_pressed = YT_NONE;
+    ctx.yt_notice = None;
+    // Restore the last link typed / pasted in this session.
+    let saved_url = {
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.yt_url.clone()
+    };
+    let w = wide(&saved_url);
+    let _ = SetWindowTextW(ctx.h_yt_edit, PCWSTR(w.as_ptr()));
+    let _ = ShowWindow(ctx.h_edit, SW_HIDE);
+    let _ = ShowWindow(ctx.h_proxy_edit, SW_HIDE);
+    let _ = ShowWindow(ctx.h_gemini_edit, SW_HIDE);
+    let _ = ShowWindow(ctx.h_yt_edit, SW_SHOW);
+    let _ = InvalidateRect(ctx.hwnd, None, false);
+}
+
+/// Leave the YouTube view: target 0 = main screen, 1 = History screen.
+unsafe fn leave_youtube_view(ctx: &mut UiCtx, target: u8) {
+    ctx.view = target;
+    ctx.hist_hover = HIST_NONE;
+    ctx.hist_pressed = HIST_NONE;
+    ctx.yt_notice = None;
+    let _ = ShowWindow(ctx.h_yt_edit, SW_HIDE);
+    if target == 0 {
+        let _ = ShowWindow(ctx.h_edit, if ctx.edit_visible { SW_SHOW } else { SW_HIDE });
+    } else if target == 1 {
+        reload_history(ctx);
+        ctx.history_scroll = 0;
+        ctx.history_copied = None;
+    }
     let _ = InvalidateRect(ctx.hwnd, None, false);
 }
 
@@ -3904,6 +4347,117 @@ unsafe fn clear_proxy_fields(ctx: &mut UiCtx) {
 }
 
 // ---------------------------------------------------------------------------
+// YouTube view actions
+// ---------------------------------------------------------------------------
+
+unsafe fn set_yt_notice(ctx: &mut UiCtx, msg: String, ok: bool, ms: u64) {
+    ctx.yt_notice = Some((msg, ok, Instant::now() + Duration::from_millis(ms)));
+    let h = ctx.hwnd;
+    let _ = InvalidateRect(h, None, false);
+}
+
+unsafe fn yt_paste(ctx: &mut UiCtx) {
+    {
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.yt_phase == 1 || st.yt_phase == 2 {
+            return;
+        }
+    }
+    match crate::paste::get_clipboard_text() {
+        Some(text) if !text.trim().is_empty() => {
+            let trimmed = text.trim().to_string();
+            let w = wide(&trimmed);
+            let _ = SetWindowTextW(ctx.h_yt_edit, PCWSTR(w.as_ptr()));
+            {
+                let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.yt_url = trimmed;
+                st.bump();
+            }
+            set_yt_notice(ctx, "Pasted from clipboard".to_string(), true, 1800);
+        }
+        _ => set_yt_notice(ctx, "Clipboard is empty".to_string(), false, 2200),
+    }
+}
+
+unsafe fn yt_translate(ctx: &mut UiCtx) {
+    let raw = read_edit_text(ctx.h_yt_edit).trim().to_string();
+    {
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.yt_url = raw.clone();
+        if st.yt_phase == 1 || st.yt_phase == 2 {
+            return;
+        }
+    }
+    if raw.is_empty() {
+        set_yt_notice(ctx, "Paste a YouTube link first".to_string(), false, 2600);
+        return;
+    }
+    let Some(video_id) = crate::youtube::extract_video_id(&raw) else {
+        set_yt_notice(
+            ctx,
+            "Invalid YouTube link — paste a youtube.com/watch?v=… or youtu.be/… link".to_string(),
+            false,
+            4200,
+        );
+        return;
+    };
+    let (target, proxy, gemini_key) = {
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            st.translate_to.code().to_string(),
+            st.proxy.clone(),
+            st.gemini_key.clone(),
+        )
+    };
+    ctx.yt_notice = None;
+    crate::youtube::start_translation(ctx.state.clone(), video_id, target, proxy, gemini_key);
+    let _ = InvalidateRect(ctx.hwnd, None, false);
+}
+
+unsafe fn yt_open(ctx: &mut UiCtx) {
+    if ctx
+        .state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .yt_phase
+        != 3
+        || !crate::youtube::has_result()
+    {
+        set_yt_notice(ctx, "Translate a video first".to_string(), false, 2200);
+        return;
+    }
+    match crate::youtube::open_player() {
+        Ok(_) => set_yt_notice(ctx, "Opened in your browser ✓".to_string(), true, 3000),
+        Err(e) => set_yt_notice(ctx, e, false, 3600),
+    }
+}
+
+unsafe fn yt_save(ctx: &mut UiCtx) {
+    if ctx
+        .state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .yt_phase
+        != 3
+        || !crate::youtube::has_result()
+    {
+        set_yt_notice(ctx, "Translate a video first".to_string(), false, 2200);
+        return;
+    }
+    match crate::youtube::save_srt() {
+        Ok(path) => {
+            let name = path
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string());
+            crate::youtube::reveal_in_explorer(&path);
+            set_yt_notice(ctx, format!("Saved ✓ — {name}"), true, 4200);
+        }
+        Err(e) => set_yt_notice(ctx, e, false, 3600),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Mouse interaction
 // ---------------------------------------------------------------------------
 
@@ -3912,6 +4466,8 @@ fn hit_chip(l: &Layout, x: i32, y: i32) -> u8 {
         1
     } else if l.contains(l.rect(CHIP_PROXY.0 as f64, CHIP_PROXY.1 as f64, CHIP_PROXY.2 as f64, CHIP_PROXY.3 as f64), x, y) {
         2
+    } else if l.contains(l.rect(CHIP_YOUTUBE.0 as f64, CHIP_YOUTUBE.1 as f64, CHIP_YOUTUBE.2 as f64, CHIP_YOUTUBE.3 as f64), x, y) {
+        3
     } else {
         0
     }
@@ -3924,6 +4480,8 @@ fn hit_test(l: &Layout, sn: &Snap, x: i32, y: i32) -> Hit {
         return Hit::HistoryBtn;
     } else if chip == 2 {
         return Hit::ProxyBtn;
+    } else if chip == 3 {
+        return Hit::YoutubeBtn;
     }
     if l.contains(l.rect(396, 95, 448, 125), x, y) {
         Hit::LiveSubToggle
@@ -3960,6 +4518,8 @@ fn hit_test_history(l: &Layout, count: usize, scroll: usize, x: i32, y: i32) -> 
         return HIST_HISTORY_CHIP;
     } else if chip == 2 {
         return HIST_PROXY_CHIP;
+    } else if chip == 3 {
+        return HIST_YOUTUBE_CHIP;
     }
     if l.contains(l.rect(16, 788, 464, 810), x, y) {
         return HIST_UPDATE;
@@ -3986,6 +4546,8 @@ fn hit_test_proxy(l: &Layout, x: i32, y: i32) -> i32 {
         return PX_PROXY_CHIP;
     } else if chip == 1 {
         return PX_HISTORY_CHIP;
+    } else if chip == 3 {
+        return PX_YOUTUBE_CHIP;
     }
     if l.contains(l.rect(16, 788, 464, 810), x, y) {
         return PX_UPDATE;
@@ -4000,6 +4562,36 @@ fn hit_test_proxy(l: &Layout, x: i32, y: i32) -> i32 {
         return PX_BACK;
     }
     PX_NONE
+}
+
+fn hit_test_youtube(l: &Layout, x: i32, y: i32) -> i32 {
+    let chip = hit_chip(l, x, y);
+    if chip == 3 {
+        return YT_YOUTUBE_CHIP;
+    } else if chip == 1 {
+        return YT_HISTORY_CHIP;
+    } else if chip == 2 {
+        return YT_PROXY_CHIP;
+    }
+    if l.contains(l.rect(16, 788, 464, 810), x, y) {
+        return YT_UPDATE;
+    }
+    if l.contains(l.rect(28, 190, 136, 230), x, y) {
+        return YT_PASTE;
+    }
+    if l.contains(l.rect(144, 190, 452, 230), x, y) {
+        return YT_TRANSLATE;
+    }
+    if l.contains(l.rect(28, 404, 236, 446), x, y) {
+        return YT_OPEN;
+    }
+    if l.contains(l.rect(242, 404, 452, 446), x, y) {
+        return YT_SAVE;
+    }
+    if l.contains(l.rect(16, 652, 464, 694), x, y) {
+        return YT_BACK;
+    }
+    YT_NONE
 }
 
 unsafe fn do_update_link_click(ctx: &mut UiCtx) {
@@ -4069,6 +4661,14 @@ unsafe fn on_mouse_move(hwnd: HWND, lparam: LPARAM) {
             }
             return;
         }
+        if ctx.view == 3 {
+            let h = hit_test_youtube(&ctx.layout, x, y);
+            if h != ctx.hist_hover {
+                ctx.hist_hover = h;
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            return;
+        }
         let sn = snap(&ctx.state);
         let hit = hit_test(&ctx.layout, &sn, x, y);
         if hit != ctx.hover {
@@ -4081,7 +4681,7 @@ unsafe fn on_mouse_move(hwnd: HWND, lparam: LPARAM) {
 unsafe fn on_mouse_leave() {
     let _ = try_with_ui(|ctx| {
         ctx.tracking = false;
-        if ctx.view == 1 || ctx.view == 2 {
+        if ctx.view == 1 || ctx.view == 2 || ctx.view == 3 {
             if ctx.hist_hover != HIST_NONE {
                 ctx.hist_hover = HIST_NONE;
                 let h = ctx.hwnd;
@@ -4116,6 +4716,16 @@ unsafe fn on_lbutton_down(hwnd: HWND, lparam: LPARAM) {
             ctx.hist_pressed = h;
             ctx.hist_hover = h;
             if h != PX_NONE {
+                SetCapture(hwnd);
+            }
+            let _ = InvalidateRect(hwnd, None, false);
+            return;
+        }
+        if ctx.view == 3 {
+            let h = hit_test_youtube(&ctx.layout, x, y);
+            ctx.hist_pressed = h;
+            ctx.hist_hover = h;
+            if h != YT_NONE {
                 SetCapture(hwnd);
             }
             let _ = InvalidateRect(hwnd, None, false);
@@ -4166,6 +4776,7 @@ unsafe fn on_lbutton_up(hwnd: HWND, lparam: LPARAM) {
                 }
                 HIST_UPDATE => do_update_link_click(ctx),
                 HIST_PROXY_CHIP => show_proxy_view(ctx),
+                HIST_YOUTUBE_CHIP => show_youtube_view(ctx),
                 HIST_HISTORY_CHIP => {},
                 idx if idx >= 0 => {
                     let idx = idx as usize;
@@ -4199,8 +4810,35 @@ unsafe fn on_lbutton_up(hwnd: HWND, lparam: LPARAM) {
                     leave_proxy_view(ctx, back);
                 }
                 PX_HISTORY_CHIP => leave_proxy_view(ctx, 1),
+                PX_YOUTUBE_CHIP => show_youtube_view(ctx),
                 PX_PROXY_CHIP => {}
                 PX_UPDATE => do_update_link_click(ctx),
+                _ => {}
+            }
+            return;
+        }
+        if ctx.view == 3 {
+            let h = hit_test_youtube(&ctx.layout, x, y);
+            let pressed = ctx.hist_pressed;
+            ctx.hist_pressed = YT_NONE;
+            ctx.hist_hover = h;
+            let _ = InvalidateRect(hwnd, None, false);
+            if h == YT_NONE || h != pressed {
+                return;
+            }
+            match h {
+                YT_PASTE => yt_paste(ctx),
+                YT_TRANSLATE => yt_translate(ctx),
+                YT_OPEN => yt_open(ctx),
+                YT_SAVE => yt_save(ctx),
+                YT_BACK => leave_youtube_view(ctx, 0),
+                YT_HISTORY_CHIP => leave_youtube_view(ctx, 1),
+                YT_PROXY_CHIP => {
+                    leave_youtube_view(ctx, 0);
+                    show_proxy_view(ctx);
+                }
+                YT_YOUTUBE_CHIP => {}
+                YT_UPDATE => do_update_link_click(ctx),
                 _ => {}
             }
             return;
@@ -4262,6 +4900,7 @@ unsafe fn on_lbutton_up(hwnd: HWND, lparam: LPARAM) {
                 let _ = InvalidateRect(hwnd, None, false);
             }
             Hit::ProxyBtn => show_proxy_view(ctx),
+            Hit::YoutubeBtn => show_youtube_view(ctx),
             Hit::UpdateLink => do_update_link_click(ctx),
             Hit::CopyPill | Hit::BtnCopy => {
                 let _ = ctx.cmd_tx.send(EngineCmd::CopyLast);
@@ -4332,6 +4971,12 @@ fn tick(hwnd: HWND) {
                 repaint = true;
             }
         }
+        if let Some((_, _, until)) = ctx.yt_notice {
+            if Instant::now() >= until {
+                ctx.yt_notice = None;
+                repaint = true;
+            }
+        }
 
         // floating pill
         let now = Instant::now();
@@ -4394,7 +5039,10 @@ fn tick(hwnd: HWND) {
             ctx.last_rev = sn.rev;
             repaint = true;
         }
-        if matches!(sn.phase, Phase::Recording | Phase::Starting | Phase::Loading) {
+        if matches!(sn.phase, Phase::Recording | Phase::Starting | Phase::Loading)
+            || sn.yt_phase == 1
+            || sn.yt_phase == 2
+        {
             repaint = true;
         }
         if repaint {
@@ -4462,6 +5110,24 @@ unsafe fn rebuild_for_dpi(ctx: &mut UiCtx, dpi: u32) {
         gr.bottom - gr.top,
         SWP_NOZORDER | SWP_NOACTIVATE,
     );
+    // YOUTUBE link input (child EDIT inside the YouTube view's recessed box at 28,134 – 452,178).
+    set_font(ctx.h_yt_edit, ctx.fonts.edit_en);
+    SendMessageW(
+        ctx.h_yt_edit,
+        0x00D3, // EM_SETMARGINS
+        WPARAM(0x0001 | 0x0002),
+        LPARAM((pad << 16) | (pad & 0xFFFF)),
+    );
+    let yr = ctx.layout.rect(34, 140, 446, 172);
+    let _ = SetWindowPos(
+        ctx.h_yt_edit,
+        None,
+        yr.left,
+        yr.top,
+        yr.right - yr.left,
+        yr.bottom - yr.top,
+        SWP_NOZORDER | SWP_NOACTIVATE,
+    );
     if ctx.overlay_shown {
         render_overlay_ctx(ctx);
     }
@@ -4491,9 +5157,11 @@ unsafe fn on_ctlcolor(wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let edit = H_EDIT.load(Ordering::Relaxed);
     let proxy_edit = H_PROXY_EDIT.load(Ordering::Relaxed);
     let gemini_edit = H_GEMINI_EDIT.load(Ordering::Relaxed);
+    let yt_edit = H_YT_EDIT.load(Ordering::Relaxed);
     if (edit != 0 && ctrl == edit)
         || (proxy_edit != 0 && ctrl == proxy_edit)
         || (gemini_edit != 0 && ctrl == gemini_edit)
+        || (yt_edit != 0 && ctrl == yt_edit)
     {
         let _ = SetTextColor(hdc, cre(C_TEXT));
         let _ = SetBkColor(hdc, cre(C_EDIT_BG));
@@ -5022,6 +5690,45 @@ pub fn run(state: Arc<Mutex<AppState>>, cmd_tx: Sender<EngineCmd>, start_minimiz
             GEMINI_OLD_PROC.store(old_proc_g, Ordering::Relaxed);
         }
 
+        // YOUTUBE link input (hidden until the YouTube view is opened from the header)
+        let init_yt_url = {
+            let st = state.lock().unwrap_or_else(|e| e.into_inner());
+            st.yt_url.clone()
+        };
+        let yr = layout.rect(34, 140, 446, 172);
+        let h_yt_edit = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("EDIT"),
+            PCWSTR(w_empty.as_ptr()),
+            WINDOW_STYLE(WS_CHILD.0 | (ES_AUTOHSCROLL | ES_LEFT) as u32),
+            yr.left,
+            yr.top,
+            yr.right - yr.left,
+            yr.bottom - yr.top,
+            hwnd,
+            HMENU(ID_YOUTUBE_EDIT as *mut c_void),
+            hinstance,
+            None,
+        )
+        .unwrap_or_default();
+        set_font(h_yt_edit, fonts.edit_en);
+        SendMessageW(
+            h_yt_edit,
+            0x00D3, // EM_SETMARGINS
+            WPARAM(0x0001 | 0x0002),
+            LPARAM((pad << 16) | (pad & 0xFFFF)),
+        );
+        SendMessageW(h_yt_edit, 0x00C5, WPARAM(1024), LPARAM(0)); // EM_SETLIMITTEXT
+        if !init_yt_url.is_empty() {
+            let wy = wide(&init_yt_url);
+            let _ = SetWindowTextW(h_yt_edit, PCWSTR(wy.as_ptr()));
+        }
+        H_YT_EDIT.store(h_yt_edit.0 as isize, Ordering::Relaxed);
+        let old_proc_y = SetWindowLongPtrW(h_yt_edit, GWLP_WNDPROC, proxy_wndproc as isize);
+        if old_proc_y != 0 {
+            YT_OLD_PROC.store(old_proc_y, Ordering::Relaxed);
+        }
+
         let ctx = UiCtx {
             state,
             cmd_tx,
@@ -5031,6 +5738,7 @@ pub fn run(state: Arc<Mutex<AppState>>, cmd_tx: Sender<EngineCmd>, start_minimiz
             h_edit,
             h_proxy_edit,
             h_gemini_edit,
+            h_yt_edit,
             h_overlay,
             h_popup,
             h_subtitle,
@@ -5069,6 +5777,7 @@ pub fn run(state: Arc<Mutex<AppState>>, cmd_tx: Sender<EngineCmd>, start_minimiz
             hist_pressed: HIST_NONE,
             proxy_back: 0,
             proxy_notice: None,
+            yt_notice: None,
         };
         UI.with(|u| *u.borrow_mut() = Some(ctx));
 

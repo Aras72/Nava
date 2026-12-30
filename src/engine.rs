@@ -572,7 +572,7 @@ static LOCAL_DL_LAST_TRY: AtomicU64 = AtomicU64::new(0);
 /// Lazily download the tinytranslate offline-translation packs in the background the first time
 /// translation (hotkey or live subtitles) is triggered. Never blocks UI or dictation; failures
 /// leave the online chain working and are retried at most once per minute.
-fn trigger_local_translator_download(state: &Arc<Mutex<AppState>>) {
+pub(crate) fn trigger_local_translator_download(state: &Arc<Mutex<AppState>>) {
     let dir = crate::localtr::models_dir();
     if crate::localtr::all_ready(&dir) {
         return;
@@ -1883,6 +1883,10 @@ pub fn selftest() -> Result<String, String> {
 
     // Offline check of the live-subtitles VAD chunker (no audio output device needed).
     log.push_str(&crate::loopback::chunker_selftest()?);
+    log.push('\n');
+
+    // Offline check of the YouTube caption extractor / merger / SRT / player HTML builder.
+    log.push_str(&crate::youtube::selftest()?);
     log.push('\n');
 
     // Offline check of the live ASR → translate FIFO queue (no audio device or network needed).

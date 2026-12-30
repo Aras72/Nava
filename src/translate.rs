@@ -311,20 +311,71 @@ fn http_request(
     send_ms: i32,
     receive_ms: i32,
 ) -> Result<(u32, Vec<u8>), String> {
+    net_fetch(
+        url,
+        user_agent,
+        proxy,
+        body,
+        "",
+        connect_ms,
+        send_ms,
+        receive_ms,
+        MAX_BODY,
+    )
+}
+
+/// General-purpose GET/POST through the configured route (WinHTTP, or curl.exe for SOCKS5)
+/// with optional extra request headers (`Name: value\r\n…`) and a caller-chosen response size
+/// limit. Used by the YouTube caption fetcher, which needs browser-like headers and larger
+/// responses (the watch page is ~1.5 MB).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn net_fetch(
+    url: &str,
+    user_agent: &str,
+    proxy: &ProxyConfig,
+    body: Option<&[u8]>,
+    extra_headers: &str,
+    connect_ms: i32,
+    send_ms: i32,
+    receive_ms: i32,
+    max_body: usize,
+) -> Result<(u32, Vec<u8>), String> {
     match proxy.kind {
-        ProxyKind::Socks5 => curl_request(url, user_agent, proxy, body, connect_ms, receive_ms),
-        _ => winhttp_request(url, user_agent, proxy, body, connect_ms, send_ms, receive_ms),
+        ProxyKind::Socks5 => curl_request(
+            url,
+            user_agent,
+            proxy,
+            body,
+            extra_headers,
+            connect_ms,
+            receive_ms,
+            max_body,
+        ),
+        _ => winhttp_request(
+            url,
+            user_agent,
+            proxy,
+            body,
+            extra_headers,
+            connect_ms,
+            send_ms,
+            receive_ms,
+            max_body,
+        ),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn winhttp_request(
     url: &str,
     user_agent: &str,
     proxy: &ProxyConfig,
     body: Option<&[u8]>,
+    extra_headers: &str,
     connect_ms: i32,
     send_ms: i32,
     receive_ms: i32,
+    max_body: usize,
 ) -> Result<(u32, Vec<u8>), String> {
     let (host, path, tls) = parse_url(url)?;
     let agent = crate::util::wide(user_agent);
@@ -337,11 +388,15 @@ fn winhttp_request(
     } else {
         None
     };
-    let header_str = if body.is_some() {
-        "Content-Type: application/json\r\nAccept: application/json\r\n"
-    } else {
-        "Accept: application/json\r\n"
-    };
+    let eh_lower = extra_headers.to_ascii_lowercase();
+    let mut header_str = String::new();
+    if body.is_some() && !eh_lower.contains("content-type:") {
+        header_str.push_str("Content-Type: application/json\r\n");
+    }
+    if !eh_lower.contains("accept:") {
+        header_str.push_str("Accept: application/json\r\n");
+    }
+    header_str.push_str(extra_headers);
     let headers: Vec<u16> = header_str.encode_utf16().collect();
     unsafe {
         let mut session = if proxy.kind == ProxyKind::Http {
@@ -479,7 +534,7 @@ fn winhttp_request(
                     break;
                 }
                 body.extend_from_slice(&chunk[..got as usize]);
-                if body.len() > MAX_BODY {
+                if body.len() > max_body {
                     break;
                 }
             }
@@ -541,8 +596,10 @@ fn curl_request(
     user_agent: &str,
     proxy: &ProxyConfig,
     body: Option<&[u8]>,
+    extra_headers: &str,
     connect_ms: i32,
     receive_ms: i32,
+    max_body: usize,
 ) -> Result<(u32, Vec<u8>), String> {
     let mut cmd = Command::new(curl_exe());
     #[cfg(windows)]
@@ -556,11 +613,19 @@ fn curl_request(
         .arg("-K")
         .arg("-")
         .arg("-A")
-        .arg(user_agent)
-        .arg("-H")
-        .arg("Accept: application/json");
-    if body.is_some() {
+        .arg(user_agent);
+    let eh_lower = extra_headers.to_ascii_lowercase();
+    if !eh_lower.contains("accept:") {
+        cmd.arg("-H").arg("Accept: application/json");
+    }
+    if body.is_some() && !eh_lower.contains("content-type:") {
         cmd.arg("-H").arg("Content-Type: application/json");
+    }
+    for line in extra_headers.split(['\r', '\n']) {
+        let line = line.trim();
+        if !line.is_empty() {
+            cmd.arg("-H").arg(line);
+        }
     }
     cmd.arg("--connect-timeout")
         .arg(format!("{:.2}", connect_ms.max(100) as f64 / 1000.0))
@@ -605,7 +670,7 @@ fn curl_request(
         ));
     }
     let stdout = out.stdout;
-    if stdout.len() > MAX_BODY + 32 {
+    if stdout.len() > max_body + 32 {
         return Err("response too large".into());
     }
     let nl = stdout
@@ -644,7 +709,7 @@ fn url_encode(s: &str) -> String {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, PartialEq)]
-enum Json {
+pub(crate) enum Json {
     Str(String),
     Num(f64),
     Arr(Vec<Json>),
@@ -654,13 +719,25 @@ enum Json {
 }
 
 impl Json {
-    fn as_str(&self) -> Option<&str> {
+    pub(crate) fn as_str(&self) -> Option<&str> {
         match self {
             Json::Str(s) => Some(s),
             _ => None,
         }
     }
-    fn get(&self, key: &str) -> Option<&Json> {
+    pub(crate) fn as_num(&self) -> Option<f64> {
+        match self {
+            Json::Num(n) => Some(*n),
+            _ => None,
+        }
+    }
+    pub(crate) fn as_arr(&self) -> Option<&[Json]> {
+        match self {
+            Json::Arr(a) => Some(a),
+            _ => None,
+        }
+    }
+    pub(crate) fn get(&self, key: &str) -> Option<&Json> {
         match self {
             Json::Obj(items) => items.iter().find(|(k, _)| k == key).map(|(_, v)| v),
             _ => None,
@@ -864,7 +941,7 @@ impl<'a> Parser<'a> {
     }
 }
 
-fn parse_json(text: &str) -> Option<Json> {
+pub(crate) fn parse_json(text: &str) -> Option<Json> {
     let mut p = Parser::new(text);
     let v = p.parse_value()?;
     p.skip_ws();

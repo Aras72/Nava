@@ -24,12 +24,27 @@
         <activity
             android:name=".MainActivity"
             android:exported="true"
-            android:label="@string/app_name">
+            android:label="@string/app_name"
+            android:launchMode="singleTop">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <!-- Share → Nava from the YouTube app pre-fills the YouTube link field. -->
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
         </activity>
+
+        <!-- Synced YouTube subtitle player (WebView + native Vazirmatn overlay, fullscreen-ready) -->
+        <activity
+            android:name=".YouTubePlayerActivity"
+            android:exported="false"
+            android:configChanges="orientation|screenSize|keyboardHidden|screenLayout|smallestScreenSize"
+            android:label="Nava subtitles"
+            android:theme="@style/Theme.Nava.Player" />
 
         <activity
             android:name=".ProjectionConsentActivity"
@@ -70,6 +85,13 @@
         <provider
             android:name=".UpdateFileProvider"
             android:authorities="${applicationId}.updates"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+
+        <!-- Read-only provider that hands the generated .srt subtitle file to the share sheet. -->
+        <provider
+            android:name=".SrtFileProvider"
+            android:authorities="${applicationId}.srt"
             android:exported="false"
             android:grantUriPermissions="true" />
     </application>

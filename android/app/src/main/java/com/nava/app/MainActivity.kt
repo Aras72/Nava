@@ -19,6 +19,8 @@ import android.view.Gravity
 import android.view.View
 import android.view.WindowInsets
 import android.view.WindowInsetsController
+import android.view.inputmethod.InputMethodManager
+import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
@@ -66,10 +68,22 @@ class MainActivity : Activity() {
     private lateinit var txtUpdateVersion: TextView
     private lateinit var btnUpdate: TextView
     private lateinit var txtUpdateStatus: TextView
+    private lateinit var edtYoutubeUrl: EditText
+    private lateinit var btnYoutubePaste: TextView
+    private lateinit var btnYoutubeTranslate: TextView
+    private lateinit var btnYoutubeOpen: TextView
+    private lateinit var btnYoutubeShare: TextView
+    private lateinit var progressYoutube: ProgressBar
+    private lateinit var txtYoutubeStatus: TextView
+    private lateinit var rowYoutubeResult: LinearLayout
+    private lateinit var cardYoutube: View
 
     private val main = Handler(Looper.getMainLooper())
     @Volatile
     private var busyDownload = false
+    @Volatile
+    private var ytBusy = false
+    private var ytResult: YouTubeStore.Result? = null
 
     // In-app updater state
     private var latestRelease: AndroidRelease? = null
@@ -116,6 +130,12 @@ class MainActivity : Activity() {
         }
         btnUpdate.setOnClickListener { onUpdateButtonClick() }
 
+        btnYoutubePaste.setOnClickListener { pasteYouTubeLink() }
+        btnYoutubeTranslate.setOnClickListener { startYoutubeTranslation() }
+        btnYoutubeOpen.setOnClickListener { openYouTubePlayer() }
+        btnYoutubeShare.setOnClickListener { shareYouTubeSrt() }
+        if (savedInstanceState == null) handleIncomingIntent(intent)
+
         // Warm up the native library off the main thread (never blocks startup).
         Thread({
             try {
@@ -126,6 +146,13 @@ class MainActivity : Activity() {
 
         refreshAll()
         refreshHistory()
+        restoreYoutubeResult()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingIntent(intent)
     }
 
     private fun bindViews() {
@@ -159,6 +186,15 @@ class MainActivity : Activity() {
         txtUpdateVersion = findViewById(R.id.txtUpdateVersion)
         btnUpdate = findViewById(R.id.btnUpdate)
         txtUpdateStatus = findViewById(R.id.txtUpdateStatus)
+        edtYoutubeUrl = findViewById(R.id.edtYoutubeUrl)
+        btnYoutubePaste = findViewById(R.id.btnYoutubePaste)
+        btnYoutubeTranslate = findViewById(R.id.btnYoutubeTranslate)
+        btnYoutubeOpen = findViewById(R.id.btnYoutubeOpen)
+        btnYoutubeShare = findViewById(R.id.btnYoutubeShare)
+        progressYoutube = findViewById(R.id.progressYoutube)
+        txtYoutubeStatus = findViewById(R.id.txtYoutubeStatus)
+        rowYoutubeResult = findViewById(R.id.rowYoutubeResult)
+        cardYoutube = findViewById(R.id.cardYoutube)
     }
 
     // -----------------------------------------------------------------------
@@ -212,6 +248,7 @@ class MainActivity : Activity() {
         super.onResume()
         refreshAll()
         refreshHistory()
+        restoreYoutubeResult()
         main.removeCallbacks(tick)
         main.postDelayed(tick, 1500)
         // The user may have just allowed "Install unknown apps" for Nava — finish the update.
@@ -798,6 +835,237 @@ class MainActivity : Activity() {
                 }
             }
             historyList.addView(row)
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // YouTube subtitles (paste/share link → live progress → Open video / Share .srt)
+    // -----------------------------------------------------------------------
+
+    private fun handleIncomingIntent(intent: Intent?) {
+        if (intent == null || intent.action != Intent.ACTION_SEND) return
+        val type = intent.type ?: ""
+        if (!type.startsWith("text/")) return
+        val shared = intent.getStringExtra(Intent.EXTRA_TEXT) ?: return
+        val url = YouTubeCaptions.findFirstVideoUrl(shared) ?: return
+        edtYoutubeUrl.setText(url)
+        edtYoutubeUrl.setSelection(url.length)
+        Toast.makeText(this, getString(R.string.yt_shared_link), Toast.LENGTH_SHORT).show()
+        rootScroll.post { rootScroll.smoothScrollTo(0, cardYoutube.top) }
+    }
+
+    private fun hideKeyboard() {
+        try {
+            val imm = getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager
+            imm.hideSoftInputFromWindow(edtYoutubeUrl.windowToken, 0)
+            edtYoutubeUrl.clearFocus()
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun pasteYouTubeLink() {
+        if (ytBusy) return
+        try {
+            val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+            val clip = cm.primaryClip
+            val text = if (clip != null && clip.itemCount > 0) {
+                clip.getItemAt(0).coerceToText(this)?.toString() ?: ""
+            } else ""
+            if (text.isBlank()) {
+                Toast.makeText(this, "Clipboard is empty", Toast.LENGTH_SHORT).show()
+                return
+            }
+            val url = YouTubeCaptions.findFirstVideoUrl(text) ?: text.trim()
+            edtYoutubeUrl.setText(url)
+            edtYoutubeUrl.setSelection(edtYoutubeUrl.text.length)
+        } catch (t: Throwable) {
+            Toast.makeText(this, "Could not read clipboard: ${t.message}", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun setYtStatus(text: String, color: Int) {
+        txtYoutubeStatus.text = text
+        txtYoutubeStatus.setTextColor(color)
+    }
+
+    private fun restoreYoutubeResult() {
+        if (ytBusy) return
+        val cur = YouTubeStore.loadCurrent(this) ?: return
+        if (ytResult?.videoId != cur.videoId || ytResult?.targetLang != cur.targetLang) {
+            applyYtResult(cur, false)
+        }
+        if (txtYoutubeStatus.text.toString() == getString(R.string.yt_idle)) {
+            val detail = if (cur.alreadyTarget) {
+                getString(R.string.yt_ready_already, cur.cues.size, cur.targetLang.uppercase(Locale.US))
+            } else {
+                getString(
+                    R.string.yt_ready_detail,
+                    cur.cues.size,
+                    cur.sourceLang.uppercase(Locale.US),
+                    cur.targetLang.uppercase(Locale.US)
+                )
+            }
+            setYtStatus(detail, Ui.SKY)
+        }
+    }
+
+    private fun applyYtResult(res: YouTubeStore.Result, announceStatus: Boolean) {
+        ytResult = res
+        progressYoutube.visibility = View.VISIBLE
+        progressYoutube.progress = 1000
+        rowYoutubeResult.visibility = View.VISIBLE
+        if (announceStatus) {
+            val detail = if (res.alreadyTarget) {
+                getString(R.string.yt_ready_already, res.cues.size, res.targetLang.uppercase(Locale.US))
+            } else {
+                getString(
+                    R.string.yt_ready_detail,
+                    res.cues.size,
+                    res.sourceLang.uppercase(Locale.US),
+                    res.targetLang.uppercase(Locale.US)
+                )
+            }
+            setYtStatus(detail, Ui.SKY)
+        }
+    }
+
+    private fun startYoutubeTranslation() {
+        if (ytBusy) return
+        val input = edtYoutubeUrl.text?.toString()?.trim().orEmpty()
+        val videoId = YouTubeCaptions.extractVideoId(input)
+        if (videoId == null) {
+            progressYoutube.visibility = View.VISIBLE
+            progressYoutube.progress = 0
+            rowYoutubeResult.visibility = View.GONE
+            setYtStatus(getString(R.string.yt_invalid), Ui.AMBER)
+            return
+        }
+        val target = AppPrefs.translateTo(this)
+        ytBusy = true
+        ytResult = null
+        rowYoutubeResult.visibility = View.GONE
+        progressYoutube.visibility = View.VISIBLE
+        progressYoutube.progress = 0
+        setYtStatus(getString(R.string.yt_fetching), Ui.AMBER)
+        hideKeyboard()
+
+        Thread({
+            var okResult: YouTubeStore.Result? = null
+            var errMsg: String? = null
+            try {
+                val fetched = YouTubeCaptions.fetch(videoId, target)
+                val n = fetched.cues.size
+                val out = ArrayList<YouTubeCaptions.Cue>(n)
+                if (fetched.alreadyTarget) {
+                    for (c in fetched.cues) out.add(YouTubeCaptions.Cue(c.startMs, c.endMs, c.text, c.text))
+                } else {
+                    val src = YouTubeCaptions.normalizeLang(fetched.sourceLang)
+                        ?: throw YouTubeCaptions.CaptionException(
+                            "This video's captions are in '${fetched.sourceLang}' — the offline translator supports English, Persian and Turkish."
+                        )
+                    if (src == target) {
+                        for (c in fetched.cues) out.add(YouTubeCaptions.Cue(c.startMs, c.endMs, c.text, c.text))
+                    } else {
+                        if (!ModelManager.translatorReady(this)) {
+                            throw YouTubeCaptions.CaptionException(
+                                "Translation packs are not downloaded — tap Download models first."
+                            )
+                        }
+                        val initErr = NativeBridge.initTranslator(ModelManager.trDir(this).absolutePath)
+                        if (initErr.isNotEmpty()) {
+                            throw YouTubeCaptions.CaptionException("Translator init failed: $initErr")
+                        }
+                        var failed = 0
+                        var lastErr = ""
+                        for ((i, c) in fetched.cues.withIndex()) {
+                            val pct = ((i.toFloat() / n) * 100f).toInt().coerceIn(0, 100)
+                            val progress = i * 1000 / n
+                            main.post {
+                                if (!isFinishing && !isDestroyed) {
+                                    progressYoutube.progress = progress
+                                    setYtStatus(getString(R.string.yt_translating, pct, i, n), Ui.AMBER)
+                                }
+                            }
+                            val tr = try {
+                                NativeBridge.translateText(c.text, src, target, false)
+                            } catch (_: Throwable) {
+                                null
+                            }
+                            if (tr != null && tr.isNotBlank()) {
+                                out.add(YouTubeCaptions.Cue(c.startMs, c.endMs, tr.trim(), c.text))
+                            } else {
+                                failed++
+                                lastErr = try {
+                                    NativeBridge.lastError()
+                                } catch (_: Throwable) {
+                                    ""
+                                }
+                                out.add(YouTubeCaptions.Cue(c.startMs, c.endMs, c.text, c.text))
+                            }
+                        }
+                        if (failed == n) {
+                            throw YouTubeCaptions.CaptionException(
+                                "Translation failed — ${lastErr.ifBlank { "local engine unavailable" }}"
+                            )
+                        }
+                    }
+                }
+                val res = YouTubeStore.Result(
+                    videoId,
+                    fetched.title,
+                    fetched.sourceLang,
+                    target,
+                    fetched.alreadyTarget,
+                    out
+                )
+                YouTubeStore.persist(this, res)
+                okResult = res
+            } catch (t: Throwable) {
+                errMsg = t.message ?: t.javaClass.simpleName
+            }
+            val res = okResult
+            val err = errMsg
+            main.post {
+                if (isFinishing || isDestroyed) return@post
+                ytBusy = false
+                if (res != null) {
+                    applyYtResult(res, true)
+                } else {
+                    progressYoutube.progress = 0
+                    rowYoutubeResult.visibility = View.GONE
+                    setYtStatus(err ?: "Could not translate this video", Ui.AMBER)
+                }
+            }
+        }, "nava-youtube").start()
+    }
+
+    private fun openYouTubePlayer() {
+        val r = ytResult ?: YouTubeStore.current ?: return
+        try {
+            startActivity(Intent(this, YouTubePlayerActivity::class.java).putExtra("videoId", r.videoId))
+        } catch (t: Throwable) {
+            Toast.makeText(this, "Could not open video: ${t.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun shareYouTubeSrt() {
+        val r = ytResult ?: YouTubeStore.current ?: return
+        try {
+            val file = YouTubeStore.writeSrt(this, r)
+            val uri = SrtFileProvider.uriFor(this, file.name)
+            val send = Intent(Intent.ACTION_SEND).apply {
+                type = "application/x-subrip"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                putExtra(Intent.EXTRA_SUBJECT, "Nava subtitles — ${r.title}")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(Intent.createChooser(send, getString(R.string.yt_share_title)))
+        } catch (t: Throwable) {
+            Toast.makeText(
+                this,
+                getString(R.string.yt_share_failed, t.message ?: t.javaClass.simpleName),
+                Toast.LENGTH_LONG
+            ).show()
         }
     }
 }

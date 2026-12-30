@@ -2,9 +2,9 @@
 
 use std::time::Duration;
 
-use windows::Win32::Foundation::{HANDLE, HWND};
+use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Ole::CF_UNICODETEXT;
@@ -46,6 +46,37 @@ pub fn set_clipboard_text(text: &str) -> bool {
         }
     }
     false
+}
+
+/// Read CF_UNICODETEXT from the Windows clipboard (used by the YouTube view's Paste button).
+pub fn get_clipboard_text() -> Option<String> {
+    unsafe {
+        for attempt in 0..15 {
+            if OpenClipboard(None).is_ok() {
+                let mut out: Option<String> = None;
+                if let Ok(h) = GetClipboardData(CF_UNICODETEXT.0 as u32) {
+                    if !h.0.is_null() {
+                        let p = GlobalLock(HGLOBAL(h.0)) as *const u16;
+                        if !p.is_null() {
+                            let mut len = 0usize;
+                            while len < 2_000_000 && *p.add(len) != 0 {
+                                len += 1;
+                            }
+                            let slice = std::slice::from_raw_parts(p, len);
+                            out = Some(String::from_utf16_lossy(slice));
+                            let _ = GlobalUnlock(HGLOBAL(h.0));
+                        }
+                    }
+                }
+                let _ = CloseClipboard();
+                return out;
+            }
+            if attempt < 14 {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        None
+    }
 }
 
 fn key_input(vk: VIRTUAL_KEY, up: bool) -> INPUT {
