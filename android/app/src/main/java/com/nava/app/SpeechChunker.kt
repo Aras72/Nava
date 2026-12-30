@@ -82,9 +82,10 @@ private class FloatBuf(capacity: Int = 1024) {
 
 /**
  * Energy-VAD speech chunker for live subtitles (16 kHz mono float PCM).
- * A faithful Kotlin port of the Windows Nava loopback chunker, tuned for low latency:
- *  - flush after ~280 ms of silence once at least ~450 ms of speech was heard
- *  - never grow a chunk past ~1.4 s of continuous speech (rolling subtitles)
+ * A faithful Kotlin port of the Windows Nava loopback chunker, tuned for low latency while
+ * still giving offline tinytranslate whole-enough phrases to read naturally:
+ *  - flush after ~360 ms of silence once at least ~450 ms of speech was heard
+ *  - never grow a chunk past ~1.6 s of continuous speech (rolling subtitles)
  *  - short blips (< 450 ms) are dropped; a ~260 ms pre-roll keeps the first word intact
  */
 class SpeechChunker {
@@ -92,8 +93,8 @@ class SpeechChunker {
     companion object {
         const val TARGET_RATE = 16000
         const val FRAME_MS = 20
-        const val SILENCE_FLUSH_MS = 280
-        const val MAX_CHUNK_MS = 1400
+        const val SILENCE_FLUSH_MS = 360
+        const val MAX_CHUNK_MS = 1600
         const val MIN_SPEECH_MS = 450
         private const val PRE_ROLL_FRAMES = 13
         private const val TAIL_FRAMES = 8

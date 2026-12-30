@@ -13,6 +13,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.content.res.ColorStateList
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Typeface
@@ -31,6 +32,7 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.WindowInsets
 import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.ImageView
@@ -99,6 +101,11 @@ class EdgeOverlayService : Service() {
     private var sideRight = true
     private var screenW = 0
     private var screenH = 0
+    // Safe margins in the current rotation (system bars + display cutout), in pixels.
+    private var safeLeft = 0
+    private var safeRight = 0
+    private var safeTop = 0
+    private var safeBottom = 0
 
     private var mode = MODE_IDLE
     @Volatile
@@ -124,6 +131,41 @@ class EdgeOverlayService : Service() {
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    // -----------------------------------------------------------------------
+    // Rotation / screen-size changes
+    // -----------------------------------------------------------------------
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        handleScreenChanged()
+        // Some devices update WindowMetrics a beat after the callback: re-check once.
+        main.postDelayed({ handleScreenChanged() }, 250)
+    }
+
+    /**
+     * Recompute the real screen bounds after a rotation and re-snap the handle (or the
+     * expanded panel) cleanly onto the chosen edge, keeping its relative vertical position
+     * inside the new safe area — never leaving it stranded mid-screen on stale metrics.
+     */
+    private fun handleScreenChanged() {
+        val p = lp ?: return
+        val oldH = screenH
+        updateScreenMetrics()
+        if (!attached) return
+        val visible = if (expanded) panelView else handleView
+        val w = visible.width.takeIf { it > 0 } ?: root.width.takeIf { it > 0 } ?: dp(20f)
+        val h = visible.height.takeIf { it > 0 } ?: root.height.takeIf { it > 0 } ?: dp(76f)
+        val frac = if (oldH > 0) (p.y.toFloat() / oldH).coerceIn(0f, 1f) else 0.42f
+        val targetX = edgeX(w)
+        val targetY = (frac * screenH).toInt().coerceIn(minY(), maxY(h, dp(12f)))
+        if (p.x != targetX || p.y != targetY) {
+            p.x = targetX
+            p.y = targetY
+            moved = false
+            safeUpdate()
+        }
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
@@ -235,16 +277,43 @@ class EdgeOverlayService : Service() {
 
     private fun dp(v: Float): Int = (v * resources.displayMetrics.density + 0.5f).toInt()
 
+    @Suppress("DEPRECATION")
     private fun updateScreenMetrics() {
+        safeLeft = 0
+        safeRight = 0
+        safeTop = 0
+        safeBottom = 0
         try {
             if (Build.VERSION.SDK_INT >= 30) {
-                val b = wm.currentWindowMetrics.bounds
+                val metrics = wm.currentWindowMetrics
+                val b = metrics.bounds
                 screenW = b.width()
                 screenH = b.height()
+                try {
+                    // System bars + display cutout in the current rotation. Not available on
+                    // every API 30 device for a non-activity context (fixed in API 31+).
+                    val safe = metrics.windowInsets.getInsets(
+                        WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout()
+                    )
+                    safeLeft = safe.left.coerceAtLeast(0)
+                    safeRight = safe.right.coerceAtLeast(0)
+                    safeTop = safe.top.coerceAtLeast(0)
+                    safeBottom = safe.bottom.coerceAtLeast(0)
+                } catch (_: Throwable) {
+                }
             } else {
                 val dm = resources.displayMetrics
                 screenW = dm.widthPixels
                 screenH = dm.heightPixels
+                try {
+                    val real = android.util.DisplayMetrics()
+                    wm.defaultDisplay.getRealMetrics(real)
+                    if (real.widthPixels > 0 && real.heightPixels > 0) {
+                        screenW = real.widthPixels
+                        screenH = real.heightPixels
+                    }
+                } catch (_: Throwable) {
+                }
             }
         } catch (_: Exception) {
             val dm = resources.displayMetrics
@@ -253,7 +322,20 @@ class EdgeOverlayService : Service() {
         }
         if (screenW <= 0) screenW = 1080
         if (screenH <= 0) screenH = 1920
+        safeLeft = safeLeft.coerceIn(0, screenW / 4)
+        safeRight = safeRight.coerceIn(0, screenW / 4)
+        safeTop = safeTop.coerceIn(0, screenH / 6)
+        safeBottom = safeBottom.coerceIn(0, screenH / 6)
     }
+
+    /** X of the overlay when it is flush with the chosen edge, inside the safe margins. */
+    private fun edgeX(width: Int): Int =
+        if (sideRight) (screenW - width - safeRight).coerceAtLeast(safeLeft) else safeLeft
+
+    private fun minY(): Int = safeTop + dp(8f)
+
+    private fun maxY(height: Int, extraBottom: Int = dp(8f)): Int =
+        (screenH - safeBottom - height - extraBottom).coerceAtLeast(minY())
 
     private fun safeUpdate() {
         val p = lp ?: return
@@ -313,7 +395,7 @@ class EdgeOverlayService : Service() {
             if (moved) return@addOnLayoutChangeListener
             val w = root.width
             if (w > 0) {
-                val targetX = if (sideRight) (screenW - w).coerceAtLeast(0) else 0
+                val targetX = edgeX(w)
                 if (p.x != targetX) {
                     p.x = targetX
                     safeUpdate()
@@ -390,8 +472,8 @@ class EdgeOverlayService : Service() {
         val prefs = AppPrefs.get(this)
         sideRight = prefs.getBoolean("edge_right", true)
         val frac = prefs.getFloat("edge_frac", 0.42f)
-        params.y = (screenH * frac).toInt().coerceIn(dp(10f), (screenH - dp(110f)).coerceAtLeast(dp(10f)))
-        params.x = if (sideRight) (screenW - dp(20f)).coerceAtLeast(0) else 0
+        params.y = (screenH * frac).toInt().coerceIn(minY(), maxY(dp(76f), dp(20f)))
+        params.x = edgeX(dp(20f))
         lp = params
 
         updateButtonStates()
@@ -410,6 +492,13 @@ class EdgeOverlayService : Service() {
 
     private fun showOverlay() {
         val p = lp ?: return
+        // Fresh metrics: the service may start (or restart) while already in landscape.
+        updateScreenMetrics()
+        val visible = if (expanded) panelView else handleView
+        val w = visible.width.takeIf { it > 0 } ?: dp(20f)
+        val h = visible.height.takeIf { it > 0 } ?: root.height.takeIf { it > 0 } ?: dp(76f)
+        p.x = edgeX(w)
+        p.y = p.y.coerceIn(minY(), maxY(h, dp(20f)))
         if (!attached) {
             try {
                 wm.addView(root, p)
@@ -446,8 +535,9 @@ class EdgeOverlayService : Service() {
                 val dy = e.rawY - downRawY
                 if (abs(dx) > dp(6f) || abs(dy) > dp(6f)) moved = true
                 if (moved) {
-                    p.x = (startX + dx).toInt().coerceIn(0, (screenW - dp(20f)).coerceAtLeast(0))
-                    p.y = (startY + dy).toInt().coerceIn(dp(8f), (screenH - dp(90f)).coerceAtLeast(dp(8f)))
+                    p.x = (startX + dx).toInt()
+                        .coerceIn(safeLeft, (screenW - dp(20f) - safeRight).coerceAtLeast(safeLeft))
+                    p.y = (startY + dy).toInt().coerceIn(minY(), maxY(dp(76f), dp(8f)))
                     safeUpdate()
                 }
                 return true
@@ -475,9 +565,8 @@ class EdgeOverlayService : Service() {
         val w = root.width.coerceAtLeast(dp(20f))
         val centerX = p.x + w / 2f
         sideRight = centerX >= screenW / 2f
-        p.x = if (sideRight) (screenW - w).coerceAtLeast(0) else 0
-        val maxY = (screenH - root.height.coerceAtLeast(dp(76f)) - dp(36f)).coerceAtLeast(dp(8f))
-        p.y = p.y.coerceIn(dp(8f), maxY)
+        p.x = edgeX(w)
+        p.y = p.y.coerceIn(minY(), maxY(root.height.coerceAtLeast(dp(76f)), dp(36f)))
         moved = false
         safeUpdate()
         AppPrefs.get(this).edit()
@@ -512,13 +601,14 @@ class EdgeOverlayService : Service() {
         panelView.visibility = View.VISIBLE
         updateButtonStates()
         setWatchOutside(true)
+        updateScreenMetrics()
         root.post {
             val p = lp ?: return@post
             updateScreenMetrics()
             val w = root.width.coerceAtLeast(1)
             val h = root.height.coerceAtLeast(1)
-            p.x = if (sideRight) (screenW - w).coerceAtLeast(0) else 0
-            p.y = p.y.coerceIn(dp(8f), (screenH - h - dp(36f)).coerceAtLeast(dp(8f)))
+            p.x = edgeX(w)
+            p.y = p.y.coerceIn(minY(), maxY(h, dp(36f)))
             safeUpdate()
         }
         if (mode == MODE_IDLE) scheduleCollapse(5000)
@@ -534,10 +624,14 @@ class EdgeOverlayService : Service() {
         handleView.visibility = View.VISIBLE
         cancelPulse()
         setWatchOutside(false)
+        updateScreenMetrics()
         root.post {
             val p = lp ?: return@post
+            updateScreenMetrics()
             val w = root.width.coerceAtLeast(1)
-            p.x = if (sideRight) (screenW - w).coerceAtLeast(0) else 0
+            val h = root.height.coerceAtLeast(dp(76f))
+            p.x = edgeX(w)
+            p.y = p.y.coerceIn(minY(), maxY(h, dp(12f)))
             safeUpdate()
         }
     }

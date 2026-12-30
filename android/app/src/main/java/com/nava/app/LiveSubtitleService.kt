@@ -9,6 +9,7 @@ import android.app.Service
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Typeface
@@ -26,10 +27,12 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
+import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.WindowInsets
 import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -53,10 +56,15 @@ import kotlin.math.abs
  *  - Every platform/JNI step is wrapped in try/catch (Throwable): a failure shows a plain
  *    message (Toast + the bar / [lastError] for MainActivity) and stops the service instead
  *    of crashing the app process.
- *  - Resamples to 16 kHz mono float PCM, chunks with a low-latency energy VAD (~1.4 s max,
- *    ~280 ms silence flush, ~450 ms minimum speech). A dedicated single worker thread
+ *  - Resamples to 16 kHz mono float PCM, chunks with a low-latency energy VAD (~1.6 s max,
+ *    ~360 ms silence flush, ~450 ms minimum speech) so sentences come out fuller and the
+ *    offline tinytranslate output reads more naturally. A dedicated single worker thread
  *    transcribes (tinyasr) and translates (tinytranslate, greedy beam=1 for speed) each chunk;
  *    at most 3 chunks wait in FIFO order (oldest drops first) so subtitles never lag far behind.
+ *
+ *  - The subtitle pill stays horizontally centered (gravity TOP | CENTER_HORIZONTAL): x is a
+ *    symmetric offset from the center, reset to dead center on every rotation, and its width
+ *    and vertical position are recomputed for the new orientation's screen bounds.
  *
  * Live subtitles are ALWAYS off on every app launch: the state is never persisted.
  */
@@ -115,6 +123,14 @@ class LiveSubtitleService : Service() {
 
     private var screenW = 0
     private var screenH = 0
+    // Safe margins in the current rotation (system bars + display cutout), in pixels.
+    private var safeLeft = 0
+    private var safeRight = 0
+    private var safeTop = 0
+    private var safeBottom = 0
+    // Screen size the pill was last laid out for (so rotation is applied exactly once).
+    private var laidOutScreenW = 0
+    private var laidOutScreenH = 0
 
     override fun onCreate() {
         super.onCreate()
@@ -124,6 +140,51 @@ class LiveSubtitleService : Service() {
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    // -----------------------------------------------------------------------
+    // Rotation / screen-size changes
+    // -----------------------------------------------------------------------
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        repositionBar()
+        // WindowMetrics can settle a beat after the callback on some devices: re-check once.
+        main.postDelayed({ repositionBar() }, 250)
+    }
+
+    /**
+     * Rotation / landscape: recompute the real screen bounds, re-size the pill for the new
+     * orientation, snap it back to dead center and keep it inside the new safe area near the
+     * bottom of the screen.
+     */
+    private fun repositionBar() {
+        val p = barLp ?: return
+        val root = barRoot ?: return
+        updateMetrics()
+        if (screenW == laidOutScreenW && screenH == laidOutScreenH) return
+        val oldH = laidOutScreenH.takeIf { it > 0 } ?: screenH
+        val newW = computeBarWidth()
+        val barH = root.height.takeIf { it > 0 } ?: dp(42f)
+        val frac = if (oldH > 0) (p.y.toFloat() / oldH).coerceIn(0f, 1f) else 0.80f
+        // A subtitle bar parked in the lower half stays bottom-anchored (like captions);
+        // one the user moved to the top half keeps its relative height.
+        val desiredY = if (frac >= 0.5f) (screenH * 0.82f).toInt() else (screenH * frac).toInt()
+        p.width = newW
+        p.x = 0 // dead center in the new orientation
+        p.y = desiredY.coerceIn(minBarY(), maxBarY(barH))
+        barWidth = newW
+        laidOutScreenW = screenW
+        laidOutScreenH = screenH
+        try {
+            wm.updateViewLayout(root, p)
+        } catch (_: Throwable) {
+        }
+        try {
+            // The old drag offsets belonged to the previous orientation.
+            AppPrefs.get(this).edit().putInt("sub_dx", 0).putInt("sub_y", p.y).apply()
+        } catch (_: Throwable) {
+        }
+    }
 
     @Suppress("DEPRECATION")
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -578,16 +639,41 @@ class LiveSubtitleService : Service() {
 
     private fun dp(v: Float): Int = (v * resources.displayMetrics.density + 0.5f).toInt()
 
+    @Suppress("DEPRECATION")
     private fun updateMetrics() {
+        safeLeft = 0
+        safeRight = 0
+        safeTop = 0
+        safeBottom = 0
         try {
             if (Build.VERSION.SDK_INT >= 30) {
-                val b = wm.currentWindowMetrics.bounds
+                val metrics = wm.currentWindowMetrics
+                val b = metrics.bounds
                 screenW = b.width()
                 screenH = b.height()
+                try {
+                    val safe = metrics.windowInsets.getInsets(
+                        WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout()
+                    )
+                    safeLeft = safe.left.coerceAtLeast(0)
+                    safeRight = safe.right.coerceAtLeast(0)
+                    safeTop = safe.top.coerceAtLeast(0)
+                    safeBottom = safe.bottom.coerceAtLeast(0)
+                } catch (_: Throwable) {
+                }
             } else {
                 val dm = resources.displayMetrics
                 screenW = dm.widthPixels
                 screenH = dm.heightPixels
+                try {
+                    val real = android.util.DisplayMetrics()
+                    wm.defaultDisplay.getRealMetrics(real)
+                    if (real.widthPixels > 0 && real.heightPixels > 0) {
+                        screenW = real.widthPixels
+                        screenH = real.heightPixels
+                    }
+                } catch (_: Throwable) {
+                }
             }
         } catch (_: Throwable) {
             val dm = resources.displayMetrics
@@ -596,6 +682,35 @@ class LiveSubtitleService : Service() {
         }
         if (screenW <= 0) screenW = 1080
         if (screenH <= 0) screenH = 1920
+        safeLeft = safeLeft.coerceIn(0, screenW / 4)
+        safeRight = safeRight.coerceIn(0, screenW / 4)
+        safeTop = safeTop.coerceIn(0, screenH / 6)
+        safeBottom = safeBottom.coerceIn(0, screenH / 6)
+    }
+
+    private fun isLandscape(): Boolean = screenW > screenH
+
+    /**
+     * Pill width: ~86% of the screen in portrait; in landscape capped to a tidy centered
+     * caption width (~660dp) so it never stretches edge-to-edge across a video.
+     */
+    private fun computeBarWidth(): Int {
+        val usable = (screenW - safeLeft - safeRight).coerceAtLeast(dp(160f))
+        val raw = (screenW * 0.86f).toInt()
+        val capped = if (isLandscape()) raw.coerceAtMost(dp(660f)) else raw
+        return capped.coerceAtMost(usable).coerceAtLeast(minOf(dp(200f), usable))
+    }
+
+    private fun minBarY(): Int = safeTop + dp(8f)
+
+    private fun maxBarY(barH: Int): Int =
+        (screenH - safeBottom - barH - dp(12f)).coerceAtLeast(minBarY())
+
+    /** Clamp an x-offset-from-center so the pill stays inside the safe horizontal area. */
+    private fun clampBarDx(dx: Int, width: Int): Int {
+        val minDx = safeLeft + width / 2 - screenW / 2
+        val maxDx = (screenW - width) / 2 - safeRight
+        return if (maxDx < minDx) 0 else dx.coerceIn(minDx, maxDx)
     }
 
     private fun showBar(initialText: String): Boolean {
@@ -610,24 +725,31 @@ class LiveSubtitleService : Service() {
             val bar = LinearLayout(this)
             bar.orientation = LinearLayout.HORIZONTAL
             bar.gravity = Gravity.CENTER_VERTICAL
-            bar.setPadding(dp(16f), dp(11f), dp(6f), dp(11f))
+            bar.layoutDirection = View.LAYOUT_DIRECTION_LTR
+            bar.setPadding(dp(10f), dp(8f), dp(10f), dp(8f))
             bar.background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(18f).toFloat()
-                setColor(Color.parseColor("#F20B0C0E"))
-                setStroke(dp(1f), Color.parseColor("#40E2C799"))
+                cornerRadius = dp(21f).toFloat()
+                setColor(Color.parseColor("#D9111318"))
+                setStroke(dp(1f), Color.parseColor("#33F2ECE1"))
             }
-            bar.elevation = dp(8f).toFloat()
+            bar.elevation = dp(6f).toFloat()
+
+            // Equal 26dp spacers on both sides keep the caption text optically centered while
+            // the tidy small × sits tucked on the right without inflating the pill's height.
+            bar.addView(View(this), LinearLayout.LayoutParams(dp(26f), dp(1f)))
 
             val tv = TextView(this)
             tv.setTextColor(Ui.BONE)
-            tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-            tv.maxLines = 3
-            tv.setLineSpacing(0f, 1.12f)
-            tv.setPadding(dp(2f), 0, dp(6f), 0)
+            tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
+            tv.maxLines = 2
+            tv.ellipsize = TextUtils.TruncateAt.END
+            tv.setLineSpacing(0f, 1.1f)
+            tv.includeFontPadding = false
+            tv.setPadding(dp(4f), 0, dp(4f), 0)
             tv.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             tv.textDirection = View.TEXT_DIRECTION_LTR
-            tv.gravity = Gravity.LEFT or Gravity.CENTER_VERTICAL
+            tv.gravity = Gravity.CENTER
             tv.text = initialText
             bar.addView(
                 tv,
@@ -637,13 +759,14 @@ class LiveSubtitleService : Service() {
             val close = TextView(this)
             close.text = "×"
             close.setTextColor(Ui.MUTED)
-            close.setTextSize(TypedValue.COMPLEX_UNIT_SP, 24f)
+            close.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+            close.includeFontPadding = false
             close.gravity = Gravity.CENTER
             close.contentDescription = "Stop live subtitles"
             close.setOnClickListener { stopLive() }
-            bar.addView(close, LinearLayout.LayoutParams(dp(38f), dp(38f)))
+            bar.addView(close, LinearLayout.LayoutParams(dp(26f), dp(26f)))
 
-            barWidth = (screenW * 0.92f).toInt().coerceAtMost(dp(620f)).coerceAtLeast(dp(200f))
+            barWidth = computeBarWidth()
             val params = WindowManager.LayoutParams(
                 barWidth,
                 WindowManager.LayoutParams.WRAP_CONTENT,
@@ -651,12 +774,18 @@ class LiveSubtitleService : Service() {
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
                 PixelFormat.TRANSLUCENT
             )
-            params.gravity = Gravity.TOP or Gravity.START
+            // Centered in the current orientation; x is the offset from the center, so a
+            // rotation snaps the pill straight back to the middle of the screen.
+            params.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
             val prefs = AppPrefs.get(this)
-            val sx = prefs.getInt("sub_x", -1)
+            val dx = prefs.getInt("sub_dx", 0)
             val sy = prefs.getInt("sub_y", -1)
-            params.x = if (sx >= 0) sx.coerceIn(0, (screenW - barWidth).coerceAtLeast(0)) else (screenW - barWidth) / 2
-            params.y = if (sy >= 0) sy.coerceIn(dp(8f), (screenH - dp(80f)).coerceAtLeast(dp(8f))) else (screenH * 0.80f).toInt()
+            val estH = dp(42f)
+            params.x = clampBarDx(dx, barWidth)
+            params.y = if (sy >= 0) sy.coerceIn(minBarY(), maxBarY(estH))
+            else (screenH * 0.80f).toInt().coerceIn(minBarY(), maxBarY(estH))
+            laidOutScreenW = screenW
+            laidOutScreenH = screenH
 
             bar.setOnTouchListener(object : View.OnTouchListener {
                 private var downX = 0f
@@ -681,8 +810,10 @@ class LiveSubtitleService : Service() {
                             val dy = e.rawY - downY
                             if (dragging || abs(dx) > dp(6f) || abs(dy) > dp(6f)) {
                                 dragging = true
-                                p.x = (startX + dx).toInt().coerceIn(0, (screenW - barWidth).coerceAtLeast(0))
-                                p.y = (startY + dy).toInt().coerceIn(0, (screenH - dp(52f)).coerceAtLeast(0))
+                                val w = p.width.coerceAtLeast(dp(200f))
+                                val h = v.height.takeIf { it > 0 } ?: dp(42f)
+                                p.x = clampBarDx((startX + dx).toInt(), w)
+                                p.y = (startY + dy).toInt().coerceIn(minBarY(), maxBarY(h))
                                 try {
                                     wm.updateViewLayout(v, p)
                                 } catch (_: Throwable) {
@@ -694,7 +825,7 @@ class LiveSubtitleService : Service() {
                             if (dragging) {
                                 try {
                                     AppPrefs.get(this@LiveSubtitleService).edit()
-                                        .putInt("sub_x", p.x)
+                                        .putInt("sub_dx", p.x)
                                         .putInt("sub_y", p.y)
                                         .apply()
                                 } catch (_: Throwable) {
@@ -716,6 +847,22 @@ class LiveSubtitleService : Service() {
             barRoot = bar
             barText = tv
             barLp = params
+            // Once the pill is measured, make sure it still sits fully inside the safe area.
+            bar.post {
+                val p = barLp ?: return@post
+                if (barRoot !== bar) return@post
+                val h = bar.height.takeIf { it > 0 } ?: estH
+                val ny = p.y.coerceIn(minBarY(), maxBarY(h))
+                val nx = clampBarDx(p.x, p.width)
+                if (ny != p.y || nx != p.x) {
+                    p.y = ny
+                    p.x = nx
+                    try {
+                        wm.updateViewLayout(bar, p)
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
             return true
         } catch (t: Throwable) {
             lastError = "Overlay failed: ${describe(t)}"
@@ -733,7 +880,7 @@ class LiveSubtitleService : Service() {
             tv.alpha = 1f
             tv.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             tv.textDirection = View.TEXT_DIRECTION_LTR
-            tv.gravity = Gravity.LEFT or Gravity.CENTER_VERTICAL
+            tv.gravity = Gravity.CENTER
             tv.text = text
             if (force) lastSubtitleAt = SystemClock.uptimeMillis()
         } catch (_: Throwable) {
@@ -748,11 +895,11 @@ class LiveSubtitleService : Service() {
             if (persian) {
                 tv.typeface = Ui.vazir(this)
                 tv.textDirection = View.TEXT_DIRECTION_RTL
-                tv.gravity = Gravity.RIGHT or Gravity.CENTER_VERTICAL
+                tv.gravity = Gravity.CENTER
             } else {
                 tv.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
                 tv.textDirection = View.TEXT_DIRECTION_LTR
-                tv.gravity = Gravity.LEFT or Gravity.CENTER_VERTICAL
+                tv.gravity = Gravity.CENTER
             }
             tv.animate().cancel()
             tv.alpha = 0f
