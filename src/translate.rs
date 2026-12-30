@@ -8,7 +8,10 @@
 //!                      → only when the user saved their own Gemini API key; the model is
 //!                        `GEMINI_MODEL` and the prompt asks for ONLY the idiomatic, spoken-style
 //!                        translation (with the last live lines as context). Any failure falls
-//!                        straight through to the free chain below.
+//!                        straight through to the free chain below, and a short cooldown
+//!                        (`GEMINI_COOLDOWN_UNTIL`) skips Gemini for the next calls: 60 s after
+//!                        HTTP 429, 180 s after 400/401/403/404, 20 s after a timeout, network
+//!                        error or 5xx. Saving a key in Net / AI resets the cooldown.
 //!   1. Google (gtx)    GET https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=<target>&dt=t&q=<text>
 //!                      → `[[["translated chunk","source",...], ...], ...]`
 //!   2. Google (dict)   GET https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=auto&tl=<target>&q=<text>
@@ -42,7 +45,7 @@ use std::io::Write;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::time::{Duration, Instant};
 
 use windows::core::{w, PCWSTR};
@@ -73,6 +76,15 @@ pub const GEMINI_MODEL: &str = "gemini-3.5-flash-lite";
 /// Hard cap for the optional Gemini attempt in live subtitles (~3 s) and speak-to-translate (~5 s).
 const GEMINI_LIVE_BUDGET: Duration = Duration::from_millis(3000);
 const GEMINI_STANDARD_BUDGET: Duration = Duration::from_millis(5000);
+/// Gemini cooldown lengths (seconds) by failure class.
+const GEMINI_COOLDOWN_QUOTA_SECS: u64 = 60; // HTTP 429: rate / quota limit
+const GEMINI_COOLDOWN_AUTH_SECS: u64 = 180; // 400/401/403/404: bad or revoked key, missing model
+const GEMINI_COOLDOWN_TRANSIENT_SECS: u64 = 20; // timeout, network / proxy error, 5xx
+
+/// Epoch-seconds timestamp until which Gemini is skipped (`0` = no cooldown). A failed Gemini
+/// call still falls through to the free chain immediately; the cooldown only stops the next
+/// sentences from paying for the same broken key / exhausted quota again.
+static GEMINI_COOLDOWN_UNTIL: AtomicU64 = AtomicU64::new(0);
 
 // ---------------------------------------------------------------------------
 // Proxy configuration
@@ -273,7 +285,7 @@ fn http_get(
     http_request(url, user_agent, proxy, None, connect_ms, send_ms, receive_ms)
 }
 
-/// One HTTPS POST (JSON body) through the same configured route as `http_get`.
+/// One HTTPS POST (JSON body) through the same route as `http_get`.
 fn http_post(
     url: &str,
     user_agent: &str,
@@ -551,10 +563,14 @@ fn curl_request(
         .arg("--max-time")
         .arg(format!("{:.2}", receive_ms.max(100) as f64 / 1000.0))
         .arg("-w")
-        .arg("\n%{http_code}")
-        .arg("--")
-        .arg(url);
-    let mut cfg = format!("proxy = \"{}\"\n", curl_quote(&proxy.proxy_url));
+        .arg("\n%{http_code}");
+    // The URL also goes through curl's config on stdin (not the command line): the Gemini key is
+    // a query parameter, so it must never show up in a process listing.
+    let mut cfg = format!(
+        "url = \"{}\"\nproxy = \"{}\"\n",
+        curl_quote(url),
+        curl_quote(&proxy.proxy_url)
+    );
     if let Some(u) = &proxy.user {
         let creds = format!("{}:{}", u, proxy.pass.as_deref().unwrap_or(""));
         cfg.push_str(&format!("proxy-user = \"{}\"\n", curl_quote(&creds)));
@@ -1063,6 +1079,122 @@ fn parse_reply_typed(body: &[u8], kind: ReplyKind) -> Result<String, String> {
 }
 
 // ---------------------------------------------------------------------------
+// Gemini cooldown
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GeminiFailureKind {
+    /// HTTP 429 rate / quota limit.
+    Quota,
+    /// HTTP 400/401/403/404: bad or revoked key, or a missing model.
+    Auth,
+    /// Timeout, network / proxy failure or 5xx.
+    Transient,
+    /// A 200 reply we could not use (malformed JSON, empty candidate, safety block). The next
+    /// line may be fine, so this class does not start a cooldown.
+    Response,
+}
+
+impl GeminiFailureKind {
+    fn cooldown_secs(self) -> u64 {
+        match self {
+            GeminiFailureKind::Quota => GEMINI_COOLDOWN_QUOTA_SECS,
+            GeminiFailureKind::Auth => GEMINI_COOLDOWN_AUTH_SECS,
+            GeminiFailureKind::Transient => GEMINI_COOLDOWN_TRANSIENT_SECS,
+            GeminiFailureKind::Response => 0,
+        }
+    }
+}
+
+fn gemini_failure_for_status(status: u32) -> GeminiFailureKind {
+    match status {
+        429 => GeminiFailureKind::Quota,
+        400 | 401 | 403 | 404 => GeminiFailureKind::Auth,
+        _ => GeminiFailureKind::Transient,
+    }
+}
+
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn gemini_cooldown_remaining_at(now: u64) -> u64 {
+    GEMINI_COOLDOWN_UNTIL
+        .load(AtomicOrdering::Relaxed)
+        .saturating_sub(now)
+}
+
+/// Skip Gemini until `secs` after `now` (epoch seconds). `secs == 0` leaves the state alone.
+fn set_gemini_cooldown_at(secs: u64, now: u64) {
+    if secs > 0 {
+        GEMINI_COOLDOWN_UNTIL.store(now.saturating_add(secs), AtomicOrdering::Relaxed);
+    }
+}
+
+fn set_gemini_cooldown(secs: u64) {
+    set_gemini_cooldown_at(secs, now_unix_secs());
+}
+
+/// Clear the Gemini cooldown: called whenever the user saves or changes `gemini_key` in the
+/// Net / AI view so a fresh key is tried on the very next sentence.
+pub fn reset_gemini_cooldown() {
+    GEMINI_COOLDOWN_UNTIL.store(0, AtomicOrdering::Relaxed);
+}
+
+/// Whether this call should attempt Gemini: a key is set and any cooldown has expired.
+fn gemini_should_try(key: &str, now: u64) -> bool {
+    !key.trim().is_empty() && gemini_cooldown_remaining_at(now) == 0
+}
+
+/// Classify one Gemini generateContent answer. Non-200 statuses become a short key-free error
+/// plus the cooldown class; a 200 is parsed with the strict Gemini reply parser.
+fn gemini_reply_result(status: u32, body: &[u8]) -> Result<String, (GeminiFailureKind, String)> {
+    if status != 200 {
+        let kind = gemini_failure_for_status(status);
+        return Err((kind, format!("Gemini: HTTP {status}")));
+    }
+    match parse_reply_typed(body, ReplyKind::Gemini) {
+        Ok(text) => Ok(text),
+        Err(parse_err) => Err((
+            GeminiFailureKind::Response,
+            format!("Gemini: {}", gemini_response_reason(body, &parse_err)),
+        )),
+    }
+}
+
+/// Short content-free reason why a 200 Gemini reply was unusable (never echoes the response or
+/// the API key).
+fn gemini_response_reason(body: &[u8], parse_err: &str) -> String {
+    let Ok(text) = std::str::from_utf8(body) else {
+        return "unexpected response".into();
+    };
+    let Some(json) = parse_json(text) else {
+        if parse_err == "invalid JSON" {
+            return "invalid JSON".into();
+        }
+        return "unexpected response".into();
+    };
+    if json.get("error").is_some() {
+        return "error payload".into();
+    }
+    let Some(Json::Arr(cands)) = json.get("candidates") else {
+        return "unexpected response".into();
+    };
+    let Some(first) = cands.first() else {
+        return "empty candidates".into();
+    };
+    match first.get("finishReason").and_then(|v| v.as_str()) {
+        Some("SAFETY") | Some("RECITATION") | Some("BLOCKLIST") | Some("PROHIBITED_CONTENT")
+        | Some("SPII") => "blocked by safety filter".into(),
+        _ if parse_err == "empty translation" => "empty translation".into(),
+        _ => "unexpected response".into(),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Provider chain
 // ---------------------------------------------------------------------------
 
@@ -1300,7 +1432,8 @@ fn translate_with(
     let ua = format!("Nava/{}", env!("CARGO_PKG_VERSION"));
     let start = Instant::now();
     let key = gemini_key.trim();
-    let use_gemini = !key.is_empty();
+    // Skip Gemini entirely during a cooldown: the free chain then gets the whole budget.
+    let use_gemini = gemini_should_try(key, now_unix_secs());
     // The optional Gemini attempt gets its own short slice; the free chain keeps its full budget
     // after it, so a bad key / quota / timeout falls straight through without eating the chain.
     let gemini_deadline = start + gemini_budget;
@@ -1357,26 +1490,36 @@ fn try_gemini(
     let body = build_gemini_body(text, src, target, context);
     let now = Instant::now();
     if now >= deadline {
+        set_gemini_cooldown(GEMINI_COOLDOWN_TRANSIENT_SECS);
         return Err("Gemini: timeout".into());
     }
     let left = (deadline - now).as_millis().clamp(100, i32::MAX as u128) as i32;
     let conn = t.connect_ms.min(left).max(100);
     let send = t.send_ms.min(left).max(100);
     let recv = t.receive_ms.min(left).max(100);
-    let (status, resp) = http_post(&url, ua, proxy, body.as_bytes(), conn, send, recv)
-        .map_err(|e| format!("Gemini: {e}"))?;
+    let (status, resp) = match http_post(&url, ua, proxy, body.as_bytes(), conn, send, recv) {
+        Ok(v) => v,
+        Err(e) => {
+            // Timeout, DNS, TLS or proxy failure: back off briefly so every following line does
+            // not wait out the same dead route before falling through to the free chain.
+            set_gemini_cooldown(GEMINI_COOLDOWN_TRANSIENT_SECS);
+            return Err(format!("Gemini: {e}"));
+        }
+    };
     if status == 407 && proxy.kind != ProxyKind::Direct {
+        set_gemini_cooldown(GEMINI_COOLDOWN_TRANSIENT_SECS);
         return Err("Gemini: HTTP 407 proxy authentication required".into());
     }
-    if status != 200 {
-        return Err(format!("Gemini: HTTP {status}"));
+    match gemini_reply_result(status, &resp) {
+        Ok(text) => Ok(Translation {
+            text,
+            provider: "Gemini",
+        }),
+        Err((kind, msg)) => {
+            set_gemini_cooldown(kind.cooldown_secs());
+            Err(msg)
+        }
     }
-    let text = parse_reply_typed(&resp, ReplyKind::Gemini)
-        .map_err(|_| "Gemini: unexpected response".to_string())?;
-    Ok(Translation {
-        text,
-        provider: "Gemini",
-    })
 }
 
 /// Translate `text` into `target_lang` (`"tr"`, `"en"`, `"fa"`), passing the detected source
@@ -1606,6 +1749,108 @@ pub fn parser_selftest() -> Result<String, String> {
     ok(
         GEMINI_MODEL == "gemini-3.5-flash-lite",
         "gemini default model id",
+    )?;
+
+    // --- Gemini fallback classification and cooldown ---
+    // Every error must be a clean Err so translate_with falls through to the free chain at once;
+    // the message must never carry the API key.
+    let e = gemini_reply_result(429, b"").unwrap_err();
+    ok(
+        e.0 == GeminiFailureKind::Quota
+            && e.0.cooldown_secs() == 60
+            && e.1 == "Gemini: HTTP 429"
+            && !e.1.contains("key"),
+        "gemini 429 = quota, 60s cooldown, key-free message",
+    )?;
+    for status in [400u32, 401, 403, 404] {
+        let e = gemini_reply_result(status, b"").unwrap_err();
+        ok(
+            e.0 == GeminiFailureKind::Auth
+                && e.0.cooldown_secs() == 180
+                && e.1 == format!("Gemini: HTTP {status}"),
+            "gemini 4xx auth/key error = 180s cooldown",
+        )?;
+    }
+    for status in [500u32, 503, 408] {
+        let e = gemini_reply_result(status, b"").unwrap_err();
+        ok(
+            e.0 == GeminiFailureKind::Transient && e.0.cooldown_secs() == 20,
+            "gemini 5xx/timeout = 20s cooldown",
+        )?;
+    }
+    let e = gemini_reply_result(200, gm_err.as_bytes()).unwrap_err();
+    ok(
+        e.0 == GeminiFailureKind::Response && e.1 == "Gemini: error payload",
+        "gemini 200 error payload rejected without cooldown",
+    )?;
+    let e = gemini_reply_result(200, gm_empty.as_bytes()).unwrap_err();
+    ok(
+        e.0 == GeminiFailureKind::Response
+            && e.0.cooldown_secs() == 0
+            && e.1 == "Gemini: blocked by safety filter",
+        "gemini safety block reported and falls back without cooldown",
+    )?;
+    let e = gemini_reply_result(200, br#"{"candidates":[]}"#).unwrap_err();
+    ok(
+        e.0 == GeminiFailureKind::Response && e.1 == "Gemini: empty candidates",
+        "gemini empty candidates reported",
+    )?;
+    let e = gemini_reply_result(200, b"not json").unwrap_err();
+    ok(
+        e.0 == GeminiFailureKind::Response && e.1 == "Gemini: invalid JSON",
+        "gemini malformed JSON reported",
+    )?;
+    ok(
+        gemini_reply_result(200, gm.as_bytes()).ok().as_deref() == Some("سلام دنیا"),
+        "gemini 200 normal reply succeeds",
+    )?;
+
+    // Cooldown state (pure math on epoch seconds, no sleeping).
+    reset_gemini_cooldown();
+    ok(
+        gemini_should_try("test-key", 1_000_000) && !gemini_should_try("   ", 1_000_000),
+        "gemini tried only with a key and no cooldown",
+    )?;
+    set_gemini_cooldown_at(GEMINI_COOLDOWN_QUOTA_SECS, 1_000_000);
+    ok(
+        gemini_cooldown_remaining_at(1_000_000) == 60
+            && gemini_cooldown_remaining_at(1_000_030) == 30
+            && !gemini_should_try("test-key", 1_000_030),
+        "quota cooldown skips gemini for 60s",
+    )?;
+    ok(
+        gemini_cooldown_remaining_at(1_000_060) == 0
+            && gemini_should_try("test-key", 1_000_060),
+        "gemini retried after cooldown expires",
+    )?;
+    reset_gemini_cooldown();
+    ok(
+        gemini_cooldown_remaining_at(1_000_001) == 0
+            && gemini_should_try("test-key", 1_000_001),
+        "reset_gemini_cooldown clears the cooldown immediately",
+    )?;
+    set_gemini_cooldown_at(GEMINI_COOLDOWN_AUTH_SECS, 2_000_000);
+    ok(
+        gemini_cooldown_remaining_at(2_000_179) == 1
+            && gemini_cooldown_remaining_at(2_000_180) == 0,
+        "auth cooldown lasts 180s",
+    )?;
+    set_gemini_cooldown_at(GEMINI_COOLDOWN_TRANSIENT_SECS, 3_000_000);
+    ok(
+        gemini_cooldown_remaining_at(3_000_019) == 1
+            && gemini_cooldown_remaining_at(3_000_020) == 0,
+        "transient cooldown lasts 20s",
+    )?;
+    set_gemini_cooldown_at(0, 4_000_000);
+    ok(
+        GEMINI_COOLDOWN_UNTIL.load(AtomicOrdering::Relaxed)
+            == 3_000_000 + GEMINI_COOLDOWN_TRANSIENT_SECS,
+        "response failures do not extend the cooldown",
+    )?;
+    reset_gemini_cooldown();
+    ok(
+        gemini_cooldown_remaining_at(now_unix_secs()) == 0,
+        "cooldown cleared after selftest",
     )?;
 
     // --- Cached good provider order ---

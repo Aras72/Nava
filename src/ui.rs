@@ -118,9 +118,11 @@ const PX_UPDATE: i32 = -5;
 const PX_PROXY_CHIP: i32 = -6;
 const PX_HISTORY_CHIP: i32 = -7;
 
-// Header navigation chips (logical px): History + Proxy, right next to each other.
-const CHIP_HISTORY: (f32, f32, f32, f32) = (280.0, 16.0, 342.0, 44.0);
-const CHIP_PROXY: (f32, f32, f32, f32) = (347.0, 16.0, 403.0, 44.0);
+// Header navigation chips (logical px): History + Net / AI, right next to each other.
+// Same slim 28 px height for both; Net / AI is 76 px wide (48 px label → 14 px inner padding
+// on each side, matching the pill radius) so the text never touches the rounded border.
+const CHIP_HISTORY: (f32, f32, f32, f32) = (271.0, 16.0, 333.0, 44.0);
+const CHIP_PROXY: (f32, f32, f32, f32) = (339.0, 16.0, 415.0, 44.0);
 
 // "Live subtitles" toggle row at the top-right of the STATUS card (logical px).
 const LIVE_TOGGLE: (f32, f32, f32, f32) = (396.0, 95.0, 448.0, 125.0);
@@ -1872,7 +1874,7 @@ unsafe fn draw_header_text(mem: HDC, ctx: &UiCtx, _sn: &Snap, l: &Layout, f: &Fo
     draw_text(
         mem,
         "Persian · English · Turkish",
-        l.rect(120, 22, 274, 46),
+        l.rect(120, 22, 264, 46),
         f.small,
         C_TEXT_MUTE,
         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
@@ -1881,7 +1883,7 @@ unsafe fn draw_header_text(mem: HDC, ctx: &UiCtx, _sn: &Snap, l: &Layout, f: &Fo
     draw_text(
         mem,
         &ver,
-        l.rect(406, 20, 456, 46),
+        l.rect(420, 20, 456, 46),
         f.small,
         C_TEXT_MUTE,
         DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
@@ -3865,6 +3867,8 @@ unsafe fn apply_proxy_fields(ctx: &mut UiCtx) {
         save_settings(&st);
         st.bump();
     }
+    // A saved or changed key gets tried right away instead of waiting out an old Gemini cooldown.
+    crate::translate::reset_gemini_cooldown();
     let msg = if trimmed.is_empty() && gemini_key.is_empty() {
         "Saved — direct connection, free chain".to_string()
     } else if !gemini_key.is_empty() {

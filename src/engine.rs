@@ -943,7 +943,7 @@ fn live_translate_thread(
             (st.translate_to, st.proxy.clone(), st.gemini_key.clone())
         };
         // Previous source lines (cleared whenever subtitles stop) give Gemini context for
-        // idiomatic translations across short 1.6 s chunks.
+        // idiomatic translations across short 1.2 s chunks.
         let context = if gemini_key.trim().is_empty() {
             Vec::new()
         } else {
@@ -1043,7 +1043,7 @@ fn transcribe_live_chunk(
                 transcribe(l, &padded, choice)
             }
             // Continuous video: reuse the last tinylid pick instead of re-running it on
-            // every short ~1.6 s chunk.
+            // every short ~1.2 s chunk.
             LangChoice::Auto | LangChoice::Auto3 => {
                 transcribe_live_auto(l, &padded, choice, lang_cache)
             }
