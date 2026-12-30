@@ -7,11 +7,11 @@
 <p align="center">
   <a href="https://github.com/Aras72/Nava/releases/latest/download/Nava.exe"><img src="https://img.shields.io/badge/Windows-Download%20Nava.exe-E2C799?style=for-the-badge&logo=windows&logoColor=0B0C0E" alt="Download Nava.exe for Windows"></a>
   &nbsp;
-  <a href="https://github.com/Aras72/Nava/releases?q=android"><img src="https://img.shields.io/badge/Android-Download%20Nava.apk-7CC4FA?style=for-the-badge&logo=android&logoColor=0B0C0E" alt="Download Nava.apk for Android"></a>
+  <a href="https://github.com/Aras72/Nava/releases/download/android-v1.0.0/Nava.apk"><img src="https://img.shields.io/badge/Android-Download%20Nava.apk-7CC4FA?style=for-the-badge&logo=android&logoColor=0B0C0E" alt="Download Nava.apk for Android"></a>
 </p>
 
 <p align="center">
-  <sub>ویندوز: <a href="https://github.com/Aras72/Nava/releases/latest/download/Nava.exe"><code>Nava.exe</code> آخرین نسخه</a> &nbsp;·&nbsp; اندروید: اولین <code>Nava.apk</code> به‌محض یک‌بار اجراشدن ورک‌فلوی <code>Build Android</code> در <a href="https://github.com/Aras72/Nava/releases?q=android">Releases با تگ <code>android-v1.0.0</code></a> ظاهر می‌شود</sub>
+  <sub>ویندوز: <a href="https://github.com/Aras72/Nava/releases/tag/v1.7.0"><code>v1.7.0</code> (<code>Nava.exe</code>)</a> &nbsp;·&nbsp; اندروید: <a href="https://github.com/Aras72/Nava/releases/tag/android-v1.0.0"><code>android-v1.0.0</code> (<code>Nava.apk</code>)</a> &nbsp;·&nbsp; <a href="https://github.com/Aras72/Nava/releases">همهٔ نسخه‌ها</a></sub>
 </p>
 
 <p align="center">دیکتهٔ صوتی آفلاین برای ویندوز — فارسی، انگلیسی، ترکی و تشخیص خودکار زبان.<br>یک فایل اجرایی، بدون نصب‌کننده، بدون نیاز به دسترسی Administrator.</p>
