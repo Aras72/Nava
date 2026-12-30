@@ -4,6 +4,11 @@
 //! Providers are tried in order until one answers with a usable translation. The provider that
 //! answered successfully last time is cached (`LAST_GOOD_PROVIDER`) and tried FIRST on the next
 //! call; the remaining providers follow in the default order below:
+//!   0. Gemini (optional) POST https://generativelanguage.googleapis.com/v1beta/models/<model>:generateContent?key=<key>
+//!                      → only when the user saved their own Gemini API key; the model is
+//!                        `GEMINI_MODEL` and the prompt asks for ONLY the idiomatic, spoken-style
+//!                        translation (with the last live lines as context). Any failure falls
+//!                        straight through to the free chain below.
 //!   1. Google (gtx)    GET https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=<target>&dt=t&q=<text>
 //!                      → `[[["translated chunk","source",...], ...], ...]`
 //!   2. Google (dict)   GET https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=auto&tl=<target>&q=<text>
@@ -60,6 +65,14 @@ const LIVE_RECEIVE_TIMEOUT_MS: i32 = 2200;
 const LIVE_TOTAL_BUDGET: Duration = Duration::from_millis(6000);
 /// CreateProcess flag: never flash a console window when spawning curl.exe.
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Default Gemini model for the optional user-key AI translation path: Gemini 3.5 Flash-Lite is
+/// fast (best for live subtitles) and has a much higher free-tier quota than the full Flash models.
+/// `gemini-2.0-flash` was shut down in June 2026 and `gemini-2.5-flash` now routes to this model.
+pub const GEMINI_MODEL: &str = "gemini-3.5-flash-lite";
+/// Hard cap for the optional Gemini attempt in live subtitles (~3 s) and speak-to-translate (~5 s).
+const GEMINI_LIVE_BUDGET: Duration = Duration::from_millis(3000);
+const GEMINI_STANDARD_BUDGET: Duration = Duration::from_millis(5000);
 
 // ---------------------------------------------------------------------------
 // Proxy configuration
@@ -257,16 +270,42 @@ fn http_get(
     send_ms: i32,
     receive_ms: i32,
 ) -> Result<(u32, Vec<u8>), String> {
-    match proxy.kind {
-        ProxyKind::Socks5 => curl_get(url, user_agent, proxy, connect_ms, receive_ms),
-        _ => winhttp_get(url, user_agent, proxy, connect_ms, send_ms, receive_ms),
-    }
+    http_request(url, user_agent, proxy, None, connect_ms, send_ms, receive_ms)
 }
 
-fn winhttp_get(
+/// One HTTPS POST (JSON body) through the same configured route as `http_get`.
+fn http_post(
     url: &str,
     user_agent: &str,
     proxy: &ProxyConfig,
+    body: &[u8],
+    connect_ms: i32,
+    send_ms: i32,
+    receive_ms: i32,
+) -> Result<(u32, Vec<u8>), String> {
+    http_request(url, user_agent, proxy, Some(body), connect_ms, send_ms, receive_ms)
+}
+
+fn http_request(
+    url: &str,
+    user_agent: &str,
+    proxy: &ProxyConfig,
+    body: Option<&[u8]>,
+    connect_ms: i32,
+    send_ms: i32,
+    receive_ms: i32,
+) -> Result<(u32, Vec<u8>), String> {
+    match proxy.kind {
+        ProxyKind::Socks5 => curl_request(url, user_agent, proxy, body, connect_ms, receive_ms),
+        _ => winhttp_request(url, user_agent, proxy, body, connect_ms, send_ms, receive_ms),
+    }
+}
+
+fn winhttp_request(
+    url: &str,
+    user_agent: &str,
+    proxy: &ProxyConfig,
+    body: Option<&[u8]>,
     connect_ms: i32,
     send_ms: i32,
     receive_ms: i32,
@@ -282,7 +321,12 @@ fn winhttp_get(
     } else {
         None
     };
-    let headers: Vec<u16> = "Accept: application/json\r\n".encode_utf16().collect();
+    let header_str = if body.is_some() {
+        "Content-Type: application/json\r\nAccept: application/json\r\n"
+    } else {
+        "Accept: application/json\r\n"
+    };
+    let headers: Vec<u16> = header_str.encode_utf16().collect();
     unsafe {
         let mut session = if proxy.kind == ProxyKind::Http {
             WinHttpOpen(
@@ -354,7 +398,7 @@ fn winhttp_get(
         };
         let request = WinHttpOpenRequest(
             connect,
-            w!("GET"),
+            if body.is_some() { w!("POST") } else { w!("GET") },
             PCWSTR(wpath.as_ptr()),
             PCWSTR::null(),
             PCWSTR::null(),
@@ -371,7 +415,18 @@ fn winhttp_get(
             let _ = WinHttpCloseHandle(connect);
             let _ = WinHttpCloseHandle(session);
         };
-        if let Err(e) = WinHttpSendRequest(request, Some(&headers), None, 0, 0, 0) {
+        let send_res = match body {
+            Some(b) => WinHttpSendRequest(
+                request,
+                Some(&headers),
+                Some(b.as_ptr() as *const c_void),
+                b.len() as u32,
+                b.len() as u32,
+                0,
+            ),
+            None => WinHttpSendRequest(request, Some(&headers), None, 0, 0, 0),
+        };
+        if let Err(e) = send_res {
             close_all(request, connect, session);
             return Err(format!("WinHttpSendRequest: {e}"));
         }
@@ -445,13 +500,31 @@ fn curl_quote(s: &str) -> String {
     out
 }
 
+/// Escape a value for a curl config line (`data = "…"`): backslash, double quote and control
+/// characters are escaped so a JSON body survives intact.
+fn curl_cfg_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\r' => out.push_str("\\r"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 /// SOCKS5 route: spawn the built-in Windows curl.exe (`socks5h://`, remote DNS, Schannel TLS).
-/// The proxy URL and optional credentials are passed through curl's config on stdin so the
-/// password never appears on the command line.
-fn curl_get(
+/// The proxy URL, optional credentials and any POST body are passed through curl's config on
+/// stdin so neither the password nor the request body appears on the command line.
+fn curl_request(
     url: &str,
     user_agent: &str,
     proxy: &ProxyConfig,
+    body: Option<&[u8]>,
     connect_ms: i32,
     receive_ms: i32,
 ) -> Result<(u32, Vec<u8>), String> {
@@ -469,8 +542,11 @@ fn curl_get(
         .arg("-A")
         .arg(user_agent)
         .arg("-H")
-        .arg("Accept: application/json")
-        .arg("--connect-timeout")
+        .arg("Accept: application/json");
+    if body.is_some() {
+        cmd.arg("-H").arg("Content-Type: application/json");
+    }
+    cmd.arg("--connect-timeout")
         .arg(format!("{:.2}", connect_ms.max(100) as f64 / 1000.0))
         .arg("--max-time")
         .arg(format!("{:.2}", receive_ms.max(100) as f64 / 1000.0))
@@ -482,6 +558,10 @@ fn curl_get(
     if let Some(u) = &proxy.user {
         let creds = format!("{}:{}", u, proxy.pass.as_deref().unwrap_or(""));
         cfg.push_str(&format!("proxy-user = \"{}\"\n", curl_quote(&creds)));
+    }
+    if let Some(b) = body {
+        let b = String::from_utf8_lossy(b);
+        cfg.push_str(&format!("data = \"{}\"\n", curl_cfg_quote(&b)));
     }
     let mut child = cmd
         .spawn()
@@ -549,8 +629,8 @@ enum Json {
     Num(f64),
     Arr(Vec<Json>),
     Obj(Vec<(String, Json)>),
+    Bool(bool),
     Null,
-    Other,
 }
 
 impl Json {
@@ -682,11 +762,11 @@ impl<'a> Parser<'a> {
             }
             b't' => {
                 self.literal(b"true")?;
-                Some(Json::Other)
+                Some(Json::Bool(true))
             }
             b'f' => {
                 self.literal(b"false")?;
-                Some(Json::Other)
+                Some(Json::Bool(false))
             }
             b'-' | b'0'..=b'9' => self.parse_number(),
             _ => None,
@@ -851,12 +931,116 @@ fn extract_lingva(json: &Json) -> Option<String> {
     json.get("translation")?.as_str().map(|s| s.to_string())
 }
 
+/// Gemini generateContent: `{"candidates":[{"content":{"parts":[{"text":"…"}]}}]}`.
+/// An `{"error":{…}}` payload (bad key, quota, blocked) or a missing candidate is rejected; any
+/// `thought` parts (internal reasoning) are skipped so only the translation text is returned.
+fn extract_gemini(json: &Json) -> Option<String> {
+    if json.get("error").is_some() {
+        return None;
+    }
+    let Json::Arr(cands) = json.get("candidates")? else {
+        return None;
+    };
+    let parts = match cands.first()?.get("content")?.get("parts")? {
+        Json::Arr(p) => p,
+        _ => return None,
+    };
+    let mut out = String::new();
+    for p in parts {
+        if matches!(p.get("thought"), Some(Json::Bool(true))) {
+            continue;
+        }
+        if let Some(t) = p.get("text").and_then(|v| v.as_str()) {
+            out.push_str(t);
+        }
+    }
+    Some(out)
+}
+
+/// Strip what the model was told not to add anyway: code fences, surrounding quotes and stray
+/// whitespace around a single-line translation.
+fn clean_gemini_output(raw: &str) -> String {
+    let mut s = raw.trim();
+    if let Some(rest) = s.strip_prefix("```") {
+        // ```text\n…\n``` → drop the fence line and the closing fence
+        let body = rest.split_once('\n').map(|(_, b)| b).unwrap_or("");
+        s = body.trim_end().strip_suffix("```").unwrap_or(body).trim();
+    }
+    for (open, close) in [("\"", "\""), ("«", "»"), ("“", "”")] {
+        if let (Some(inner), true) = (s.strip_prefix(open), s.ends_with(close)) {
+            if let Some(inner) = inner.strip_suffix(close) {
+                let inner = inner.trim();
+                if !inner.is_empty() && !inner.contains(open) {
+                    s = inner;
+                }
+            }
+        }
+    }
+    s.trim().to_string()
+}
+
+fn lang_name(code: &str) -> &str {
+    match code {
+        "fa" => "Persian (Farsi)",
+        "en" => "English",
+        "tr" => "Turkish",
+        "auto" => "the target language",
+        other => other,
+    }
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Minimal generateContent request: a strict system instruction (idiomatic spoken translation
+/// only, no quotes / notes / markdown) plus the text to translate and optional previous lines
+/// for context. No sampling parameters, so the body stays valid across Gemini model generations.
+fn build_gemini_body(text: &str, src: Option<&'static str>, target: &str, context: &[String]) -> String {
+    let target_name = lang_name(target);
+    let system = format!(
+        "You are a translation engine for spoken dictation and live subtitles. Translate the user's line from {} into {}. Output ONLY the natural, idiomatic, spoken-style translation: no quotes, no explanations, no markdown, no notes, no transliteration, no original text. Match the tone and register of the speaker, and make slang and idioms sound native. If the line is already in {}, repeat it unchanged. Translate only the line after 'Line:', using earlier lines only as context.",
+        src.map(lang_name).unwrap_or("the source language"),
+        target_name,
+        target_name
+    );
+    let mut user = String::new();
+    if !context.is_empty() {
+        user.push_str("Previous lines:\n");
+        for line in context {
+            user.push_str("- ");
+            user.push_str(line.trim());
+            user.push('\n');
+        }
+    }
+    user.push_str("Line: ");
+    user.push_str(text.trim());
+    format!(
+        "{{\"systemInstruction\":{{\"parts\":[{{\"text\":\"{}\"}}]}},\"contents\":[{{\"role\":\"user\",\"parts\":[{{\"text\":\"{}\"}}]}}]}}",
+        json_escape(&system),
+        json_escape(&user)
+    )
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReplyKind {
     Primary,
     Fallback,
     MyMemory,
     Lingva,
+    Gemini,
 }
 
 fn parse_reply_typed(body: &[u8], kind: ReplyKind) -> Result<String, String> {
@@ -867,6 +1051,7 @@ fn parse_reply_typed(body: &[u8], kind: ReplyKind) -> Result<String, String> {
         ReplyKind::Fallback => extract_fallback(&json),
         ReplyKind::MyMemory => extract_mymemory(&json),
         ReplyKind::Lingva => extract_lingva(&json),
+        ReplyKind::Gemini => extract_gemini(&json).map(|s| clean_gemini_output(&s)),
     }
     .ok_or_else(|| "unexpected translation response".to_string())?;
     let out = out.trim().to_string();
@@ -1095,8 +1280,11 @@ fn translate_with(
     src_lang: &str,
     target_lang: &str,
     proxy: &str,
+    gemini_key: &str,
+    context: &[String],
     t: Timeouts,
     budget: Duration,
+    gemini_budget: Duration,
 ) -> Result<Translation, String> {
     let text = text.trim();
     if text.is_empty() {
@@ -1110,8 +1298,21 @@ fn translate_with(
     let proxy = parse_proxy(proxy)?;
     let q = url_encode(text);
     let ua = format!("Nava/{}", env!("CARGO_PKG_VERSION"));
-    let deadline = Instant::now() + budget;
+    let start = Instant::now();
+    let key = gemini_key.trim();
+    let use_gemini = !key.is_empty();
+    // The optional Gemini attempt gets its own short slice; the free chain keeps its full budget
+    // after it, so a bad key / quota / timeout falls straight through without eating the chain.
+    let gemini_deadline = start + gemini_budget;
+    let deadline = start + budget + if use_gemini { gemini_budget } else { Duration::ZERO };
     let mut errors: Vec<String> = Vec::new();
+
+    if use_gemini {
+        match try_gemini(key, text, &target, src, context, &ua, &proxy, gemini_deadline, t) {
+            Ok(tr) => return Ok(tr),
+            Err(e) => errors.push(e),
+        }
+    }
 
     // Cached good provider first, then the rest in default order. A success promotes that
     // provider for every following call; a failure simply rotates on to the next one.
@@ -1134,42 +1335,97 @@ fn translate_with(
     }
 }
 
+/// Optional user-key Gemini translation: one short generateContent POST through the same
+/// HTTP / curl proxy route as the free providers. Any failure is a plain `Err` so the caller
+/// keeps going down the free chain.
+#[allow(clippy::too_many_arguments)]
+fn try_gemini(
+    key: &str,
+    text: &str,
+    target: &str,
+    src: Option<&'static str>,
+    context: &[String],
+    ua: &str,
+    proxy: &ProxyConfig,
+    deadline: Instant,
+    t: Timeouts,
+) -> Result<Translation, String> {
+    let url = format!(
+        "https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent?key={}",
+        url_encode(key)
+    );
+    let body = build_gemini_body(text, src, target, context);
+    let now = Instant::now();
+    if now >= deadline {
+        return Err("Gemini: timeout".into());
+    }
+    let left = (deadline - now).as_millis().clamp(100, i32::MAX as u128) as i32;
+    let conn = t.connect_ms.min(left).max(100);
+    let send = t.send_ms.min(left).max(100);
+    let recv = t.receive_ms.min(left).max(100);
+    let (status, resp) = http_post(&url, ua, proxy, body.as_bytes(), conn, send, recv)
+        .map_err(|e| format!("Gemini: {e}"))?;
+    if status == 407 && proxy.kind != ProxyKind::Direct {
+        return Err("Gemini: HTTP 407 proxy authentication required".into());
+    }
+    if status != 200 {
+        return Err(format!("Gemini: HTTP {status}"));
+    }
+    let text = parse_reply_typed(&resp, ReplyKind::Gemini)
+        .map_err(|_| "Gemini: unexpected response".to_string())?;
+    Ok(Translation {
+        text,
+        provider: "Gemini",
+    })
+}
+
 /// Translate `text` into `target_lang` (`"tr"`, `"en"`, `"fa"`), passing the detected source
 /// language `src_lang` (`"fa"`, `"en"`, `"tr"`, or empty if unknown) so non-Google providers
 /// translate accurately. `proxy` is the raw setting text (blank = direct connection).
+/// `gemini_key` is the optional user Gemini API key (blank = free chain only).
 /// Blocking; call from the worker thread.
 pub fn translate(
     text: &str,
     src_lang: &str,
     target_lang: &str,
     proxy: &str,
+    gemini_key: &str,
 ) -> Result<Translation, String> {
     translate_with(
         text,
         src_lang,
         target_lang,
         proxy,
+        gemini_key,
+        &[],
         Timeouts::standard(),
         TOTAL_BUDGET,
+        GEMINI_STANDARD_BUDGET,
     )
 }
 
-/// Live-subtitles translation: the same provider chain and cached good provider, but with
-/// tight ~2.2 s per-provider timeouts and a short overall budget so a hiccup never stalls
-/// subtitles behind the video. Blocking; call from the live worker thread.
+/// Live-subtitles translation: the optional Gemini path first (with the last 1–2 spoken lines as
+/// `context`), then the same provider chain and cached good provider with tight ~2.2 s per-provider
+/// timeouts and a short overall budget so a hiccup never stalls subtitles behind the video.
+/// Blocking; call from the live worker thread.
 pub fn translate_live(
     text: &str,
     src_lang: &str,
     target_lang: &str,
     proxy: &str,
+    gemini_key: &str,
+    context: &[String],
 ) -> Result<Translation, String> {
     translate_with(
         text,
         src_lang,
         target_lang,
         proxy,
+        gemini_key,
+        context,
         Timeouts::live(),
         LIVE_TOTAL_BUDGET,
+        GEMINI_LIVE_BUDGET,
     )
 }
 
@@ -1282,6 +1538,74 @@ pub fn parser_selftest() -> Result<String, String> {
     ok(
         parse_reply_typed(g3.as_bytes(), ReplyKind::Fallback).ok().as_deref() == Some("Merhaba"),
         "google dict flat reply",
+    )?;
+
+    // --- Gemini generateContent replies ---
+    let gm = r#"{"candidates":[{"content":{"parts":[{"text":"سلام دنیا"}],"role":"model"},"finishReason":"STOP"}],"modelVersion":"gemini-3.5-flash-lite"}"#;
+    ok(
+        parse_reply_typed(gm.as_bytes(), ReplyKind::Gemini).ok().as_deref() == Some("سلام دنیا"),
+        "gemini normal reply",
+    )?;
+    let gm_esc = r#"{"candidates":[{"content":{"parts":[{"text":"He said \"hi\"\nand left"}]}}]}"#;
+    ok(
+        parse_reply_typed(gm_esc.as_bytes(), ReplyKind::Gemini).ok().as_deref()
+            == Some("He said \"hi\"\nand left"),
+        "gemini escaped quotes and newlines",
+    )?;
+    let gm_quote = r#"{"candidates":[{"content":{"parts":[{"text":"\"سلام\""}]}}]}"#;
+    ok(
+        parse_reply_typed(gm_quote.as_bytes(), ReplyKind::Gemini).ok().as_deref() == Some("سلام"),
+        "gemini surrounding quotes stripped",
+    )?;
+    let gm_thought = r#"{"candidates":[{"content":{"parts":[{"text":"internal reasoning","thought":true},{"text":"Merhaba"}]}}]}"#;
+    ok(
+        parse_reply_typed(gm_thought.as_bytes(), ReplyKind::Gemini).ok().as_deref() == Some("Merhaba"),
+        "gemini thought parts skipped",
+    )?;
+    let gm_err = r#"{"error":{"code":400,"message":"API key not valid. Please pass a valid API key.","status":"INVALID_ARGUMENT"}}"#;
+    ok(
+        parse_reply_typed(gm_err.as_bytes(), ReplyKind::Gemini).is_err(),
+        "gemini error payload rejected",
+    )?;
+    let gm_empty = r#"{"candidates":[{"finishReason":"SAFETY"}]}"#;
+    ok(
+        parse_reply_typed(gm_empty.as_bytes(), ReplyKind::Gemini).is_err(),
+        "gemini empty candidate rejected",
+    )?;
+
+    // --- Gemini request body: context lines included, JSON-escaped, no key inside ---
+    let body = build_gemini_body(
+        "Say \"what\"?",
+        Some("en"),
+        "fa",
+        &["First line".to_string(), "Second line".to_string()],
+    );
+    let parsed = parse_json(&body).ok_or_else(|| "gemini body is not valid JSON".to_string())?;
+    let user_text = parsed
+        .get("contents")
+        .and_then(|c| match c {
+            Json::Arr(a) => a.first(),
+            _ => None,
+        })
+        .and_then(|c| c.get("parts"))
+        .and_then(|p| match p {
+            Json::Arr(a) => a.first(),
+            _ => None,
+        })
+        .and_then(|p| p.get("text"))
+        .and_then(|t| t.as_str())
+        .unwrap_or("");
+    ok(
+        parsed.get("systemInstruction").is_some()
+            && user_text.contains("First line")
+            && user_text.contains("Second line")
+            && user_text.contains("Say \"what\"?")
+            && body.contains("Persian"),
+        "gemini request body carries context and escapes quotes",
+    )?;
+    ok(
+        GEMINI_MODEL == "gemini-3.5-flash-lite",
+        "gemini default model id",
     )?;
 
     // --- Cached good provider order ---

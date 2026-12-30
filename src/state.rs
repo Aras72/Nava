@@ -229,6 +229,9 @@ pub struct AppState {
     pub mic: String,
     /// Optional translation proxy (raw setting text). Empty = direct connection.
     pub proxy: String,
+    /// Optional user-provided Gemini API key for natural, context-aware translation.
+    /// Empty = use only the free translation chain. Never logged.
+    pub gemini_key: String,
     /// Mirrors the HKCU Run registry value (the registry itself is the source of truth).
     pub start_with_windows: bool,
     pub update: UpdateState,
@@ -267,6 +270,7 @@ impl AppState {
             auto_paste: true,
             mic: String::new(),
             proxy: String::new(),
+            gemini_key: String::new(),
             start_with_windows: false,
             update: UpdateState::Idle,
             last_text: String::new(),
@@ -337,6 +341,7 @@ pub fn load_settings(st: &mut AppState) {
             "autopaste" => st.auto_paste = v.trim() != "0",
             "mic" => st.mic = v.trim().to_string(),
             "proxy" => st.proxy = v.trim().to_string(),
+            "gemini_key" => st.gemini_key = v.trim().to_string(),
             "sub_x" => {
                 if let Ok(x) = v.trim().parse::<i32>() {
                     st.sub_x = Some(x);
@@ -357,15 +362,17 @@ pub fn save_settings(st: &AppState) {
     let _ = fs::create_dir_all(&dir);
     let mic: String = st.mic.replace(['\r', '\n'], " ").trim().to_string();
     let proxy: String = st.proxy.replace(['\r', '\n'], " ").trim().to_string();
+    let gemini_key: String = st.gemini_key.replace(['\r', '\n'], "").trim().to_string();
     let mut body = format!(
-        "lang={}\nhotkey={}\ntranslate_hotkey={}\ntranslate_to={}\nautopaste={}\nmic={}\nproxy={}\n",
+        "lang={}\nhotkey={}\ntranslate_hotkey={}\ntranslate_to={}\nautopaste={}\nmic={}\nproxy={}\ngemini_key={}\n",
         st.lang.as_str(),
         st.hotkey.as_str(),
         st.translate_hotkey.as_str(),
         st.translate_to.code(),
         if st.auto_paste { 1 } else { 0 },
         mic,
-        proxy
+        proxy,
+        gemini_key
     );
     // Only the floating subtitle dock's position is saved — never whether subtitles were on.
     if let (Some(x), Some(y)) = (st.sub_x, st.sub_y) {

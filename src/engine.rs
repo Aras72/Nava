@@ -496,9 +496,15 @@ fn handle_stop(state: &Arc<Mutex<AppState>>, loaded: &SharedLoaded, take: Option
     padded.extend_from_slice(&pcm);
     padded.extend(std::iter::repeat(0.0f32).take(4800));
 
-    let (choice, auto_paste, target, proxy) = {
+    let (choice, auto_paste, target, proxy, gemini_key) = {
         let st = lock(state);
-        (st.lang, st.auto_paste, st.translate_to, st.proxy.clone())
+        (
+            st.lang,
+            st.auto_paste,
+            st.translate_to,
+            st.proxy.clone(),
+            st.gemini_key.clone(),
+        )
     };
 
     let transcribed = {
@@ -532,7 +538,7 @@ fn handle_stop(state: &Arc<Mutex<AppState>>, loaded: &SharedLoaded, take: Option
                 return;
             }
             if translate && src != target.code() {
-                translate_and_paste(state, &text, &src, target, auto_paste, &proxy);
+                translate_and_paste(state, &text, &src, target, auto_paste, &proxy, &gemini_key);
             } else {
                 // Normal offline dictation (also used when the source already equals the target).
                 finish_dictation(state, &text, &src, auto_paste);
@@ -716,12 +722,17 @@ struct LiveSentence {
     text: String,
 }
 
+/// How many previous source lines are kept as Gemini context.
+const LIVE_CONTEXT_LINES: usize = 2;
+
 /// Bounded FIFO hand-off between the live ASR thread and the live translate thread.
 #[derive(Default)]
 struct LiveQueue {
     pending: VecDeque<LiveSentence>,
     /// Highest sentence sequence number already shown on the dock.
     displayed: u64,
+    /// Last 1–2 source lines already handled, for context-aware Gemini translation.
+    recent: VecDeque<String>,
     closed: bool,
 }
 
@@ -754,10 +765,31 @@ impl LiveQueue {
         true
     }
 
-    /// Stop subtitles: drop every pending sentence and refuse new ones.
+    /// Stop subtitles: drop every pending sentence, clear the Gemini context and refuse new ones.
     fn close(&mut self) {
         self.closed = true;
         self.pending.clear();
+        self.recent.clear();
+    }
+
+    /// Remember a handled source line as context for the next translation (newest last).
+    fn push_context(&mut self, line: String) {
+        if self.closed {
+            return;
+        }
+        let line = line.trim().to_string();
+        if line.is_empty() {
+            return;
+        }
+        while self.recent.len() >= LIVE_CONTEXT_LINES {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(line);
+    }
+
+    /// Previous source lines (oldest first), or empty right after a start / stop.
+    fn context(&self) -> Vec<String> {
+        self.recent.iter().cloned().collect()
     }
 }
 
@@ -786,6 +818,14 @@ impl LivePipeline {
     fn close(&self) {
         self.lock().close();
         self.ready.notify_all();
+    }
+
+    fn push_context(&self, line: String) {
+        self.lock().push_context(line);
+    }
+
+    fn context(&self) -> Vec<String> {
+        self.lock().context()
     }
 }
 
@@ -898,22 +938,39 @@ fn live_translate_thread(
         if !alive() {
             return;
         }
-        let (target, proxy) = {
+        let (target, proxy, gemini_key) = {
             let st = lock(&state);
-            (st.translate_to, st.proxy.clone())
+            (st.translate_to, st.proxy.clone(), st.gemini_key.clone())
         };
+        // Previous source lines (cleared whenever subtitles stop) give Gemini context for
+        // idiomatic translations across short 1.6 s chunks.
+        let context = if gemini_key.trim().is_empty() {
+            Vec::new()
+        } else {
+            pipeline.context()
+        };
+        let context_line = job.text.clone();
         let (out_text, offline) = if job.src.eq_ignore_ascii_case(target.code()) {
             (job.text, false) // already in the target language: show the transcript directly
         } else {
             // Slow HTTP happens on this thread only; the ASR thread keeps transcribing and
             // queuing sentences while it waits for the response.
-            let res = crate::translate::translate_live(&job.text, &job.src, target.code(), &proxy);
+            let res = crate::translate::translate_live(
+                &job.text,
+                &job.src,
+                target.code(),
+                &proxy,
+                &gemini_key,
+                &context,
+            );
             match res {
                 Ok(t) if !t.text.trim().is_empty() => (t.text.trim().to_string(), false),
                 // Offline / rate-limited: keep the original line with the subtle `• offline` tag.
                 _ => (job.text, true),
             }
         };
+        // This source line becomes context for the next chunk.
+        pipeline.push_context(context_line);
         if !alive() {
             return;
         }
@@ -1045,6 +1102,7 @@ fn finish_dictation(state: &Arc<Mutex<AppState>>, text: &str, src: &str, auto_pa
 }
 
 /// Direct Speak-to-Translate tail: online, text-only. Never blocks or breaks offline dictation.
+#[allow(clippy::too_many_arguments)]
 fn translate_and_paste(
     state: &Arc<Mutex<AppState>>,
     text: &str,
@@ -1052,6 +1110,7 @@ fn translate_and_paste(
     target: TranslateTo,
     auto_paste: bool,
     proxy: &str,
+    gemini_key: &str,
 ) {
     {
         let mut st = lock(state);
@@ -1061,8 +1120,9 @@ fn translate_and_paste(
         st.overlay_until = None;
         st.bump();
     }
-    // Detected source language + target + optional proxy: Google first, then MyMemory / Lingva.
-    let result = crate::translate::translate(text, src, target.code(), proxy);
+    // Detected source language + target + optional proxy + optional Gemini key: Gemini first
+    // when a key is saved, then Google / MyMemory / Lingva.
+    let result = crate::translate::translate(text, src, target.code(), proxy, gemini_key);
     let tag = format!("{src} → {}", target.code());
     match result {
         Ok(tr) if !tr.text.trim().is_empty() => {
@@ -1085,7 +1145,10 @@ fn translate_and_paste(
                 )
             } else if copied {
                 (
-                    format!("Translated ({tag}) — copied, press Ctrl+Shift+V to paste"),
+                    format!(
+                        "Translated ({tag} · via {}) — copied, press Ctrl+Shift+V to paste",
+                        tr.provider
+                    ),
                     "Copied ✓".to_string(),
                 )
             } else {
@@ -1716,6 +1779,23 @@ pub fn live_queue_selftest() -> Result<String, String> {
     q.push(10, "en".into(), "line 10".into());
     if q.pop().is_some() {
         return Err("closed queue accepted a new sentence".into());
+    }
+
+    // 6) Gemini context keeps only the last 2 source lines and is cleared when subtitles stop.
+    let mut cq = LiveQueue::default();
+    for line in ["one", "two", "three"] {
+        cq.push_context(line.into());
+    }
+    if cq.context() != vec!["two".to_string(), "three".to_string()] {
+        return Err(format!("context kept {:?} instead of [two, three]", cq.context()));
+    }
+    cq.close();
+    if !cq.context().is_empty() {
+        return Err("context not cleared on stop".into());
+    }
+    cq.push_context("late".into());
+    if !cq.context().is_empty() {
+        return Err("closed queue accepted context".into());
     }
 
     Ok("live_queue_ok fifo=3 overflow_kept=3 ordered_dock=seq7 chunk_queue_kept=3 drained=ok\n"

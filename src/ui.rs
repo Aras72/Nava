@@ -74,7 +74,10 @@ const ID_TRAY_SHOW: usize = 2001;
 const ID_TRAY_PASTE: usize = 2002;
 const ID_TRAY_QUIT: usize = 2003;
 const ID_PROXY_EDIT: usize = 3001;
+const ID_GEMINI_EDIT: usize = 3002;
 const PROXY_PLACEHOLDER: &str = "HTTP/SOCKS5 or blank";
+const GEMINI_PLACEHOLDER: &str = "Gemini API key (blank = free fallback)";
+const GEMINI_HINT: &str = "Free key: aistudio.google.com/apikey · Blank = free fallback";
 const PROXY_HINT: &str =
     "Supports HTTP / HTTPS / SOCKS5 (e.g. 127.0.0.1:10809). MTProto not supported.";
 const PROXY_EXAMPLES: &str = "HTTP / HTTPS:  host:port · http://user:pass@host:port · https://host:port\nSOCKS5:  socks5://user:pass@host:port · tg://socks?server=…&port=…&user=…&pass=…";
@@ -142,7 +145,9 @@ static BR_CARD: AtomicIsize = AtomicIsize::new(0);
 static BR_EDIT: AtomicIsize = AtomicIsize::new(0);
 static H_EDIT: AtomicIsize = AtomicIsize::new(0);
 static H_PROXY_EDIT: AtomicIsize = AtomicIsize::new(0);
+static H_GEMINI_EDIT: AtomicIsize = AtomicIsize::new(0);
 static PROXY_OLD_PROC: AtomicIsize = AtomicIsize::new(0);
+static GEMINI_OLD_PROC: AtomicIsize = AtomicIsize::new(0);
 static H_STATUS: AtomicIsize = AtomicIsize::new(0);
 static H_SUBTITLE: AtomicIsize = AtomicIsize::new(0);
 static H_COMBO_LANG: AtomicIsize = AtomicIsize::new(0);
@@ -883,6 +888,7 @@ struct UiCtx {
     hwnd: HWND,
     h_edit: HWND,
     h_proxy_edit: HWND,
+    h_gemini_edit: HWND,
     h_overlay: HWND,
     h_popup: HWND,
     h_subtitle: HWND,
@@ -951,6 +957,7 @@ struct Snap {
     start_with_windows: bool,
     mic: String,
     proxy: String,
+    gemini_key: String,
     update: UpdateState,
     dl_file: String,
     dl_detail: String,
@@ -978,6 +985,7 @@ fn snap(state: &Arc<Mutex<AppState>>) -> Snap {
         start_with_windows: st.start_with_windows,
         mic: st.mic.clone(),
         proxy: st.proxy.clone(),
+        gemini_key: st.gemini_key.clone(),
         update: st.update.clone(),
         dl_file: st.dl_file.clone(),
         dl_detail: st.dl_detail.clone(),
@@ -1494,7 +1502,7 @@ fn draw_history_chip(cv: &mut Canvas, l: &Layout, active: bool, hov: bool, press
     draw_nav_chip(cv, l, CHIP_HISTORY, active, hov, pressed);
 }
 
-/// Compact "Proxy" chip right next to History (lit while the Proxy view is open).
+/// Compact "Net / AI" chip right next to History (lit while the Proxy / AI view is open).
 fn draw_proxy_chip(cv: &mut Canvas, l: &Layout, active: bool, hov: bool, pressed: bool) {
     draw_nav_chip(cv, l, CHIP_PROXY, active, hov, pressed);
 }
@@ -1890,7 +1898,7 @@ unsafe fn draw_header_text(mem: HDC, ctx: &UiCtx, _sn: &Snap, l: &Layout, f: &Fo
     );
     draw_text(
         mem,
-        "Proxy",
+        "Net / AI",
         l.rect(CHIP_PROXY.0 as f64, CHIP_PROXY.1 as f64, CHIP_PROXY.2 as f64, CHIP_PROXY.3 as f64),
         f.h3_semi,
         if proxy_active { [255, 255, 255] } else { C_TEXT },
@@ -2349,21 +2357,25 @@ fn build_proxy_canvas(cw: i32, ch: i32, ctx: &UiCtx, l: &Layout) -> Canvas {
         ctx.hist_pressed == PX_PROXY_CHIP,
     );
 
-    // Proxy card
-    let (x0, y0, x1, y1) = l.fr(16.0, 88.0, 464.0, 640.0);
+    // Proxy + Gemini card
+    let (x0, y0, x1, y1) = l.fr(16.0, 88.0, 464.0, 578.0);
     let r = 14.0 * s;
     cv.shadow_round_rect(x0, y0 + 5.0 * s, x1, y1 + 5.0 * s, r, 16.0 * s, [0, 0, 0], 0.45);
     cv.round_rect(x0, y0, x1, y1, r, C_CARD, C_CARD, 1.0);
     cv.round_rect_stroke(x0, y0, x1, y1, r, (1.0 * s).max(1.0), C_CARD_BORDER, 1.0);
     cv.hline_fade(x0 + r, x1 - r, y0 + 1.4 * s, (1.0 * s).max(1.0), [255, 255, 255], 0.06, 36.0 * s);
 
-    // Proxy input recessed box (the child EDIT control sits inside it at 34,142 – 446,178)
-    {
-        let (bx0, by0, bx1, by1) = l.fr(28.0, 136.0, 452.0, 184.0);
+    // Recessed input boxes: proxy (child EDIT at 34,138 – 446,170) and Gemini key
+    // (ES_PASSWORD child EDIT at 34,386 – 446,418).
+    for (edit, (bx0f, by0f, bx1f, by1f)) in [
+        (ctx.h_proxy_edit, (28.0, 132.0, 452.0, 176.0)),
+        (ctx.h_gemini_edit, (28.0, 380.0, 452.0, 424.0)),
+    ] {
+        let (bx0, by0, bx1, by1) = l.fr(bx0f, by0f, bx1f, by1f);
         let br = 10.0 * s;
         cv.shadow_round_rect(bx0, by0 + 2.0 * s, bx1, by1 + 2.0 * s, br, 8.0 * s, [0, 0, 0], 0.30);
         cv.round_rect(bx0, by0, bx1, by1, br, C_EDIT_BG, C_EDIT_BG, 1.0);
-        let focused = unsafe { GetFocus() == ctx.h_proxy_edit };
+        let focused = unsafe { GetFocus() == edit };
         let border = if focused {
             [70, 108, 170]
         } else {
@@ -2381,9 +2393,11 @@ fn build_proxy_canvas(cw: i32, ch: i32, ctx: &UiCtx, l: &Layout) -> Canvas {
         );
         cv.hline_fade(bx0 + br, bx1 - br, by0 + 1.6 * s, 2.0 * s, [0, 0, 0], 0.45, 16.0 * s);
     }
+    // Divider between the proxy block and the Gemini key block
+    cv.hline_fade(x0 + 16.0 * s, x1 - 16.0 * s, 352.0 * s, (1.0 * s).max(1.0), [255, 255, 255], 0.07, 30.0 * s);
 
     // Save (primary accent) + Clear (secondary)
-    let (sx0, sy0, sx1, sy1) = l.fr(28.0, 556.0, 238.0, 600.0);
+    let (sx0, sy0, sx1, sy1) = l.fr(28.0, 508.0, 238.0, 552.0);
     draw_primary_button(
         &mut cv,
         sx0,
@@ -2396,7 +2410,7 @@ fn build_proxy_canvas(cw: i32, ch: i32, ctx: &UiCtx, l: &Layout) -> Canvas {
         true,
         s,
     );
-    let (cx0, cy0, cx1, cy1) = l.fr(242.0, 556.0, 452.0, 600.0);
+    let (cx0, cy0, cx1, cy1) = l.fr(242.0, 508.0, 452.0, 552.0);
     draw_secondary_button(
         &mut cv,
         cx0,
@@ -2470,7 +2484,7 @@ unsafe fn paint_proxy_inner(ctx: &UiCtx, hdc: HDC) {
     draw_text(
         mem,
         PROXY_HINT,
-        l.rect(32, 196, 448, 238),
+        l.rect(32, 186, 448, 226),
         f.small,
         C_TEXT_DIM,
         DT_LEFT | DT_WORDBREAK | DT_NOPREFIX,
@@ -2478,7 +2492,7 @@ unsafe fn paint_proxy_inner(ctx: &UiCtx, hdc: HDC) {
     draw_text(
         mem,
         "EXAMPLES",
-        l.rect(32, 264, 448, 280),
+        l.rect(32, 232, 448, 246),
         f.small,
         C_TEXT_MUTE,
         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
@@ -2486,7 +2500,7 @@ unsafe fn paint_proxy_inner(ctx: &UiCtx, hdc: HDC) {
     draw_text(
         mem,
         PROXY_EXAMPLES,
-        l.rect(32, 286, 448, 372),
+        l.rect(32, 248, 448, 306),
         f.hint,
         C_TEXT_MUTE,
         DT_LEFT | DT_WORDBREAK | DT_NOPREFIX,
@@ -2494,10 +2508,37 @@ unsafe fn paint_proxy_inner(ctx: &UiCtx, hdc: HDC) {
     draw_text(
         mem,
         PROXY_SAVED_NOTE,
-        l.rect(32, 392, 448, 428),
+        l.rect(32, 308, 448, 344),
         f.hint,
         C_TEXT_MUTE,
         DT_LEFT | DT_WORDBREAK | DT_NOPREFIX,
+    );
+
+    // Optional Gemini API key block
+    draw_text(
+        mem,
+        "GEMINI API KEY (OPTIONAL)",
+        l.rect(32, 360, 300, 374),
+        f.small,
+        C_TEXT_MUTE,
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+    );
+    let gemini_on = !sn.gemini_key.trim().is_empty();
+    draw_text(
+        mem,
+        if gemini_on { "Gemini on" } else { "Free chain only" },
+        l.rect(300, 360, 448, 374),
+        f.small,
+        if gemini_on { [140, 178, 255] } else { C_TEXT_DIM },
+        DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+    );
+    draw_text(
+        mem,
+        GEMINI_HINT,
+        l.rect(32, 430, 448, 446),
+        f.hint,
+        C_TEXT_MUTE,
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
     );
 
     // Save / Clear feedback line
@@ -2506,7 +2547,7 @@ unsafe fn paint_proxy_inner(ctx: &UiCtx, hdc: HDC) {
             draw_text(
                 mem,
                 msg,
-                l.rect(32, 500, 448, 524),
+                l.rect(32, 466, 448, 490),
                 f.h3,
                 if *ok { C_EMERALD } else { C_CORAL },
                 DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
@@ -2517,7 +2558,7 @@ unsafe fn paint_proxy_inner(ctx: &UiCtx, hdc: HDC) {
     draw_text(
         mem,
         "Save",
-        l.rect(28, 556, 238, 600),
+        l.rect(28, 508, 238, 552),
         f.btn,
         [255, 255, 255],
         DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
@@ -2525,7 +2566,7 @@ unsafe fn paint_proxy_inner(ctx: &UiCtx, hdc: HDC) {
     draw_text(
         mem,
         "Clear",
-        l.rect(242, 556, 452, 600),
+        l.rect(242, 508, 452, 552),
         f.btn,
         C_TEXT,
         DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
@@ -3655,7 +3696,7 @@ unsafe fn on_command(wparam: WPARAM, lparam: LPARAM) {
     let id = (wparam.0 & 0xFFFF) as usize;
     let note = ((wparam.0 >> 16) & 0xFFFF) as u32;
     let _ = lparam;
-    if id == ID_PROXY_EDIT {
+    if id == ID_PROXY_EDIT || id == ID_GEMINI_EDIT {
         on_proxy_edit_command(note);
         return;
     }
@@ -3703,15 +3744,21 @@ unsafe fn on_proxy_edit_command(note: u32) {
     }
 }
 
-/// Subclass for the proxy EDIT box: paints the faint placeholder while the field is empty.
+/// Subclass for the proxy / Gemini key EDIT boxes: paints the faint placeholder while empty.
 /// (A classic EDIT control shows no cue banner without ComCtl32 v6, so we draw it ourselves.)
+/// The Gemini key box is created with ES_PASSWORD, so its text is masked on screen.
 unsafe extern "system" fn proxy_edit_proc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let old = PROXY_OLD_PROC.load(Ordering::Relaxed);
+    let is_gemini = hwnd.0 as isize == H_GEMINI_EDIT.load(Ordering::Relaxed);
+    let old = if is_gemini {
+        GEMINI_OLD_PROC.load(Ordering::Relaxed)
+    } else {
+        PROXY_OLD_PROC.load(Ordering::Relaxed)
+    };
     let old_proc: WNDPROC = std::mem::transmute(old);
     let res = CallWindowProcW(old_proc, hwnd, msg, wparam, lparam);
     match msg {
@@ -3728,7 +3775,11 @@ unsafe extern "system" fn proxy_edit_proc(
                     SetTextColor(hdc, cre(C_TEXT_MUTE));
                     rc.left += (8.0 * s).round() as i32;
                     rc.right -= (4.0 * s).round() as i32;
-                    let mut txt = wide_nz(PROXY_PLACEHOLDER);
+                    let mut txt = wide_nz(if is_gemini {
+                        GEMINI_PLACEHOLDER
+                    } else {
+                        PROXY_PLACEHOLDER
+                    });
                     DrawTextW(
                         hdc,
                         &mut txt,
@@ -3755,25 +3806,29 @@ unsafe fn show_proxy_view(ctx: &mut UiCtx) {
     ctx.hist_hover = PX_NONE;
     ctx.hist_pressed = PX_NONE;
     ctx.proxy_notice = None;
-    // Show the saved value in the input (unsaved edits from a previous visit are dropped).
-    let saved = {
+    // Show the saved values in the inputs (unsaved edits from a previous visit are dropped).
+    let (saved_proxy, saved_key) = {
         let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.proxy.clone()
+        (st.proxy.clone(), st.gemini_key.clone())
     };
-    let w = wide(&saved);
+    let w = wide(&saved_proxy);
     let _ = SetWindowTextW(ctx.h_proxy_edit, PCWSTR(w.as_ptr()));
+    let wk = wide(&saved_key);
+    let _ = SetWindowTextW(ctx.h_gemini_edit, PCWSTR(wk.as_ptr()));
     let _ = ShowWindow(ctx.h_edit, SW_HIDE);
     let _ = ShowWindow(ctx.h_proxy_edit, SW_SHOW);
+    let _ = ShowWindow(ctx.h_gemini_edit, SW_SHOW);
     let _ = InvalidateRect(ctx.hwnd, None, false);
 }
 
-/// Leave the Proxy view: target 0 = main screen, 1 = History screen.
+/// Leave the Proxy / AI view: target 0 = main screen, 1 = History screen.
 unsafe fn leave_proxy_view(ctx: &mut UiCtx, target: u8) {
     ctx.view = target;
     ctx.hist_hover = HIST_NONE;
     ctx.hist_pressed = HIST_NONE;
     ctx.proxy_notice = None;
     let _ = ShowWindow(ctx.h_proxy_edit, SW_HIDE);
+    let _ = ShowWindow(ctx.h_gemini_edit, SW_HIDE);
     if target == 0 {
         let _ = ShowWindow(ctx.h_edit, if ctx.edit_visible { SW_SHOW } else { SW_HIDE });
     } else {
@@ -3784,52 +3839,49 @@ unsafe fn leave_proxy_view(ctx: &mut UiCtx, target: u8) {
     let _ = InvalidateRect(ctx.hwnd, None, false);
 }
 
-/// Save button: validate + persist the typed proxy (empty = direct connection).
+/// Save button: validate + persist the typed proxy (empty = direct connection) and the optional
+/// trimmed Gemini API key (empty = free chain only). Nothing is saved when the proxy is invalid.
 unsafe fn apply_proxy_fields(ctx: &mut UiCtx) {
     let text = read_edit_text(ctx.h_proxy_edit);
     let trimmed = text.trim().to_string();
-    if trimmed.is_empty() {
-        {
-            let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.proxy.clear();
-            save_settings(&st);
-            st.bump();
-        }
-        ctx.proxy_notice = Some((
-            "Saved — direct connection".to_string(),
-            true,
-            Instant::now() + Duration::from_millis(2600),
-        ));
-        let _ = InvalidateRect(ctx.hwnd, None, false);
-        return;
-    }
-    match crate::translate::parse_proxy(&trimmed) {
-        Ok(_) => {
-            {
-                let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.proxy = trimmed;
-                save_settings(&st);
-                st.bump();
-            }
-            ctx.proxy_notice = Some((
-                "Proxy saved ✓".to_string(),
-                true,
-                Instant::now() + Duration::from_millis(2600),
-            ));
-        }
-        Err(e) => {
+    let key_raw = read_edit_text(ctx.h_gemini_edit);
+    let gemini_key: String = key_raw.chars().filter(|c| !c.is_whitespace()).collect();
+    if !trimmed.is_empty() {
+        if let Err(e) = crate::translate::parse_proxy(&trimmed) {
             let reason = e.trim_start_matches("proxy:").trim();
             ctx.proxy_notice = Some((
                 format!("Invalid proxy — {reason}"),
                 false,
                 Instant::now() + Duration::from_millis(3200),
             ));
+            let _ = InvalidateRect(ctx.hwnd, None, false);
+            return;
         }
     }
+    {
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.proxy = trimmed.clone();
+        st.gemini_key = gemini_key.clone();
+        save_settings(&st);
+        st.bump();
+    }
+    let msg = if trimmed.is_empty() && gemini_key.is_empty() {
+        "Saved — direct connection, free chain".to_string()
+    } else if !gemini_key.is_empty() {
+        "Saved ✓ — Gemini key active".to_string()
+    } else {
+        "Proxy saved ✓".to_string()
+    };
+    ctx.proxy_notice = Some((
+        msg,
+        true,
+        Instant::now() + Duration::from_millis(2600),
+    ));
     let _ = InvalidateRect(ctx.hwnd, None, false);
 }
 
 /// Clear button: wipe the input and the saved proxy, back to a direct connection.
+/// The Gemini key field is left alone — blank it and press Save to remove the key.
 unsafe fn clear_proxy_fields(ctx: &mut UiCtx) {
     let w = wide("");
     let _ = SetWindowTextW(ctx.h_proxy_edit, PCWSTR(w.as_ptr()));
@@ -3934,10 +3986,10 @@ fn hit_test_proxy(l: &Layout, x: i32, y: i32) -> i32 {
     if l.contains(l.rect(16, 788, 464, 810), x, y) {
         return PX_UPDATE;
     }
-    if l.contains(l.rect(28, 556, 238, 600), x, y) {
+    if l.contains(l.rect(28, 508, 238, 552), x, y) {
         return PX_SAVE;
     }
-    if l.contains(l.rect(242, 556, 452, 600), x, y) {
+    if l.contains(l.rect(242, 508, 452, 552), x, y) {
         return PX_CLEAR;
     }
     if l.contains(l.rect(16, 652, 464, 694), x, y) {
@@ -4370,7 +4422,7 @@ unsafe fn rebuild_for_dpi(ctx: &mut UiCtx, dpi: u32) {
         er.bottom - er.top,
         SWP_NOZORDER | SWP_NOACTIVATE,
     );
-    // PROXY input (child EDIT inside the Proxy view's recessed box at 28,136 – 452,184).
+    // PROXY input (child EDIT inside the Proxy view's recessed box at 28,132 – 452,176).
     set_font(ctx.h_proxy_edit, ctx.fonts.edit_en);
     SendMessageW(
         ctx.h_proxy_edit,
@@ -4378,7 +4430,7 @@ unsafe fn rebuild_for_dpi(ctx: &mut UiCtx, dpi: u32) {
         WPARAM(0x0001 | 0x0002),
         LPARAM((pad << 16) | (pad & 0xFFFF)),
     );
-    let pr = ctx.layout.rect(34, 142, 446, 178);
+    let pr = ctx.layout.rect(34, 138, 446, 170);
     let _ = SetWindowPos(
         ctx.h_proxy_edit,
         None,
@@ -4386,6 +4438,24 @@ unsafe fn rebuild_for_dpi(ctx: &mut UiCtx, dpi: u32) {
         pr.top,
         pr.right - pr.left,
         pr.bottom - pr.top,
+        SWP_NOZORDER | SWP_NOACTIVATE,
+    );
+    // GEMINI API KEY input (masked child EDIT inside the recessed box at 28,380 – 452,424).
+    set_font(ctx.h_gemini_edit, ctx.fonts.edit_en);
+    SendMessageW(
+        ctx.h_gemini_edit,
+        0x00D3, // EM_SETMARGINS
+        WPARAM(0x0001 | 0x0002),
+        LPARAM((pad << 16) | (pad & 0xFFFF)),
+    );
+    let gr = ctx.layout.rect(34, 386, 446, 418);
+    let _ = SetWindowPos(
+        ctx.h_gemini_edit,
+        None,
+        gr.left,
+        gr.top,
+        gr.right - gr.left,
+        gr.bottom - gr.top,
         SWP_NOZORDER | SWP_NOACTIVATE,
     );
     if ctx.overlay_shown {
@@ -4416,7 +4486,11 @@ unsafe fn on_ctlcolor(wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let ctrl = lparam.0;
     let edit = H_EDIT.load(Ordering::Relaxed);
     let proxy_edit = H_PROXY_EDIT.load(Ordering::Relaxed);
-    if (edit != 0 && ctrl == edit) || (proxy_edit != 0 && ctrl == proxy_edit) {
+    let gemini_edit = H_GEMINI_EDIT.load(Ordering::Relaxed);
+    if (edit != 0 && ctrl == edit)
+        || (proxy_edit != 0 && ctrl == proxy_edit)
+        || (gemini_edit != 0 && ctrl == gemini_edit)
+    {
         let _ = SetTextColor(hdc, cre(C_TEXT));
         let _ = SetBkColor(hdc, cre(C_EDIT_BG));
         let brush = BR_EDIT.load(Ordering::Relaxed);
@@ -4904,6 +4978,46 @@ pub fn run(state: Arc<Mutex<AppState>>, cmd_tx: Sender<EngineCmd>, start_minimiz
         }
         H_PROXY_EDIT.store(h_proxy_edit.0 as isize, Ordering::Relaxed);
 
+        // GEMINI API KEY input (masked child EDIT; hidden until the Proxy / AI view is opened)
+        let init_gemini = {
+            let st = state.lock().unwrap_or_else(|e| e.into_inner());
+            st.gemini_key.clone()
+        };
+        let gr = layout.rect(34, 386, 446, 418);
+        let h_gemini_edit = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("EDIT"),
+            PCWSTR(w_empty.as_ptr()),
+            WINDOW_STYLE(WS_CHILD.0 | (ES_AUTOHSCROLL | ES_LEFT | ES_PASSWORD) as u32),
+            gr.left,
+            gr.top,
+            gr.right - gr.left,
+            gr.bottom - gr.top,
+            hwnd,
+            HMENU(ID_GEMINI_EDIT as *mut c_void),
+            hinstance,
+            None,
+        )
+        .unwrap_or_default();
+        set_font(h_gemini_edit, fonts.edit_en);
+        SendMessageW(
+            h_gemini_edit,
+            0x00D3, // EM_SETMARGINS
+            WPARAM(0x0001 | 0x0002),
+            LPARAM((pad << 16) | (pad & 0xFFFF)),
+        );
+        SendMessageW(h_gemini_edit, 0x00C5, WPARAM(512), LPARAM(0)); // EM_SETLIMITTEXT
+        if !init_gemini.is_empty() {
+            let wg = wide(&init_gemini);
+            let _ = SetWindowTextW(h_gemini_edit, PCWSTR(wg.as_ptr()));
+        }
+        // Share the placeholder subclass; it picks the right old proc / placeholder by HWND.
+        H_GEMINI_EDIT.store(h_gemini_edit.0 as isize, Ordering::Relaxed);
+        let old_proc_g = SetWindowLongPtrW(h_gemini_edit, GWLP_WNDPROC, proxy_wndproc as isize);
+        if old_proc_g != 0 {
+            GEMINI_OLD_PROC.store(old_proc_g, Ordering::Relaxed);
+        }
+
         let ctx = UiCtx {
             state,
             cmd_tx,
@@ -4912,6 +5026,7 @@ pub fn run(state: Arc<Mutex<AppState>>, cmd_tx: Sender<EngineCmd>, start_minimiz
             hwnd,
             h_edit,
             h_proxy_edit,
+            h_gemini_edit,
             h_overlay,
             h_popup,
             h_subtitle,
