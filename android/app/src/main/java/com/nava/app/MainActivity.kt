@@ -78,9 +78,9 @@ class MainActivity : Activity() {
         bindViews()
 
         val versionName = try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.0.0"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.0.1"
         } catch (e: Exception) {
-            "1.0.0"
+            "1.0.1"
         }
         txtVersion.text = getString(R.string.header_subtitle, versionName)
 
@@ -202,6 +202,7 @@ class MainActivity : Activity() {
         btnEdge.setTextColor(if (edgeOn) Ui.BONE else Ui.BG)
 
         val liveOn = LiveSubtitleService.running
+        val liveErr = LiveSubtitleService.lastError
         if (Build.VERSION.SDK_INT < 29) {
             txtLiveState.text = getString(R.string.live_needs_10)
             txtLiveState.setTextColor(Ui.MUTED)
@@ -209,8 +210,12 @@ class MainActivity : Activity() {
             btnLive.setBackgroundResource(R.drawable.btn_secondary)
             btnLive.setTextColor(Ui.MUTED)
         } else {
-            txtLiveState.text = getString(if (liveOn) R.string.state_live_on else R.string.state_live_off)
-            txtLiveState.setTextColor(if (liveOn) Ui.SKY else Ui.MUTED)
+            txtLiveState.text = when {
+                liveOn -> getString(R.string.state_live_on)
+                !liveErr.isNullOrBlank() -> liveErr
+                else -> getString(R.string.state_live_off)
+            }
+            txtLiveState.setTextColor(if (liveOn) Ui.SKY else if (!liveErr.isNullOrBlank()) Ui.AMBER else Ui.MUTED)
             btnLive.text = getString(if (liveOn) R.string.stop_live else R.string.start_live)
             btnLive.setBackgroundResource(if (liveOn) R.drawable.btn_secondary else R.drawable.btn_primary)
             btnLive.setTextColor(if (liveOn) Ui.BONE else Ui.BG)
@@ -339,13 +344,21 @@ class MainActivity : Activity() {
         if (LiveSubtitleService.running) {
             try {
                 startService(Intent(this, LiveSubtitleService::class.java).setAction(LiveSubtitleService.ACTION_STOP))
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
+                try {
+                    stopService(Intent(this, LiveSubtitleService::class.java))
+                } catch (_: Throwable) {
+                }
             }
             main.postDelayed({ refreshAll() }, 400)
             return
         }
         if (Build.VERSION.SDK_INT < 29) {
             Toast.makeText(this, "Live subtitles need Android 10 or newer", Toast.LENGTH_LONG).show()
+            return
+        }
+        if (!ModelManager.coreReady(this)) {
+            Toast.makeText(this, "Download the speech models first — live subtitles need them", Toast.LENGTH_LONG).show()
             return
         }
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
@@ -358,7 +371,13 @@ class MainActivity : Activity() {
             openOverlaySettings()
             return
         }
-        startActivity(Intent(this, ProjectionConsentActivity::class.java))
+        LiveSubtitleService.clearError()
+        try {
+            startActivity(Intent(this, ProjectionConsentActivity::class.java))
+        } catch (t: Throwable) {
+            LiveSubtitleService.reportError("Could not open screen-capture consent")
+            Toast.makeText(this, "Could not open screen-capture consent", Toast.LENGTH_LONG).show()
+        }
     }
 
     // -----------------------------------------------------------------------

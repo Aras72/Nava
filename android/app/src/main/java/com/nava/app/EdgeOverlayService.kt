@@ -25,6 +25,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.SystemClock
+import android.provider.Settings
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
@@ -62,6 +63,13 @@ class EdgeOverlayService : Service() {
         private const val MODE_REC_MIC = 1
         private const val MODE_REC_TR = 2
         private const val MODE_BUSY = 3
+
+        // Recording limits: generous, so a short pause while thinking never cuts a sentence off.
+        // A tap on Mic/Tr stops recording immediately at any time.
+        private const val SILENCE_STOP_MS = 4500L   // silence after speech has started
+        private const val INITIAL_SILENCE_MS = 6500L // no speech at all after tapping
+        private const val MAX_RECORD_MS = 60_000L    // safety cap
+        private const val MIN_SPEECH_MS = 250
 
         @Volatile
         var running = false
@@ -287,6 +295,17 @@ class EdgeOverlayService : Service() {
         root.addView(handleView, FrameLayout.LayoutParams(dp(20f), dp(76f)))
         handleView.setOnTouchListener { _, e -> onHandleTouch(e) }
 
+        // With FLAG_WATCH_OUTSIDE_TOUCH, a tap anywhere else on screen arrives here as
+        // ACTION_OUTSIDE (and still goes through to the app underneath): collapse immediately.
+        root.setOnTouchListener { _, e ->
+            if (e.actionMasked == MotionEvent.ACTION_OUTSIDE) {
+                if (expanded && mode == MODE_IDLE) collapse()
+                true
+            } else {
+                false
+            }
+        }
+
         // Keep the pill flush with the chosen screen edge whenever its size changes
         // (collapsed handle <-> expanded panel) without fighting an active drag.
         root.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
@@ -314,6 +333,10 @@ class EdgeOverlayService : Service() {
         }
         panelView.setPadding(dp(6f), dp(6f), dp(8f), dp(6f))
         panelView.visibility = View.GONE
+        // Tapping the panel background (not a button) while idle collapses it as well.
+        panelView.setOnClickListener {
+            if (expanded && mode == MODE_IDLE) collapse()
+        }
 
         val mic = makeRoundButton(R.drawable.ic_mic_action, "Dictate")
         btnMic = mic.first
@@ -414,6 +437,7 @@ class EdgeOverlayService : Service() {
                 startY = p.y
                 moved = false
                 downTime = SystemClock.uptimeMillis()
+                cancelCollapse()
                 handleView.alpha = 0.85f
                 return true
             }
@@ -487,6 +511,7 @@ class EdgeOverlayService : Service() {
         handleView.visibility = View.GONE
         panelView.visibility = View.VISIBLE
         updateButtonStates()
+        setWatchOutside(true)
         root.post {
             val p = lp ?: return@post
             updateScreenMetrics()
@@ -496,23 +521,35 @@ class EdgeOverlayService : Service() {
             p.y = p.y.coerceIn(dp(8f), (screenH - h - dp(36f)).coerceAtLeast(dp(8f)))
             safeUpdate()
         }
-        if (mode == MODE_IDLE) scheduleCollapse(6000)
+        if (mode == MODE_IDLE) scheduleCollapse(5000)
     }
 
     private fun collapse() {
-        if (mode == MODE_REC_MIC || mode == MODE_REC_TR || mode == MODE_BUSY) return
+        // Never collapse while recording, transcribing or translating.
+        if (mode != MODE_IDLE) return
         cancelCollapse()
         expanded = false
         moved = false
         panelView.visibility = View.GONE
         handleView.visibility = View.VISIBLE
         cancelPulse()
+        setWatchOutside(false)
         root.post {
             val p = lp ?: return@post
             val w = root.width.coerceAtLeast(1)
             p.x = if (sideRight) (screenW - w).coerceAtLeast(0) else 0
             safeUpdate()
         }
+    }
+
+    /** While expanded, get an ACTION_OUTSIDE for any tap that lands outside the panel. */
+    private fun setWatchOutside(on: Boolean) {
+        val p = lp ?: return
+        val flag = WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
+        val has = (p.flags and flag) != 0
+        if (has == on) return
+        p.flags = if (on) (p.flags or flag) else (p.flags and flag.inv())
+        safeUpdate()
     }
 
     private fun scheduleCollapse(delayMs: Long) {
@@ -647,23 +684,38 @@ class EdgeOverlayService : Service() {
             return
         }
 
-        val out = ArrayList<Float>(sampleRate * 8)
+        // Growable float buffer (no boxing of ~1M samples during a long recording).
+        var buf = FloatArray(sampleRate * 10)
+        var len = 0
         val shortBuf = ShortArray(1600) // 100 ms
-        val maxSamples = sampleRate * 15
+        val maxSamples = sampleRate * (MAX_RECORD_MS / 1000L).toInt()
         var speechMs = 0
-        var silenceMs = 0
-        var totalMs = 0
+        var silenceMs = 0L
+        var totalMs = 0L
         var noise = 0.002f
         var spoke = false
+        var readErrors = 0
 
         try {
             rec.startRecording()
-            while (!recordStop && out.size < maxSamples) {
+            while (!recordStop && len < maxSamples) {
                 val n = rec.read(shortBuf, 0, shortBuf.size)
-                if (n <= 0) {
-                    if (n < 0) break
+                if (n == 0) {
+                    // Transient empty read: keep waiting, never stop on it.
                     continue
                 }
+                if (n < 0) {
+                    // A single negative code is not fatal either; only give up after repeats.
+                    readErrors++
+                    if (readErrors >= 25) break
+                    try {
+                        Thread.sleep(10)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                    continue
+                }
+                readErrors = 0
                 var i = 0
                 while (i < n) {
                     val end = minOf(i + 320, n) // 20 ms frames at 16 kHz
@@ -672,47 +724,49 @@ class EdgeOverlayService : Service() {
                     var k = i
                     while (k < end) {
                         val v = shortBuf[k] / 32768f
-                        out.add(v)
+                        if (len == buf.size) buf = buf.copyOf(buf.size * 2)
+                        buf[len++] = v
                         sum += v * v
                         count++
                         k++
                     }
                     val rms = sqrt(sum / count.coerceAtLeast(1))
-                    val thr = (noise * 3f).coerceIn(0.0025f, 0.03f)
+                    val thr = (noise * 2.5f).coerceIn(0.0022f, 0.02f)
                     val speech = rms > thr
                     if (speech) {
                         speechMs += 20
                         silenceMs = 0
-                        if (speechMs >= 200) spoke = true
+                        if (speechMs >= MIN_SPEECH_MS) spoke = true
                     } else {
                         silenceMs += 20
-                        if (!spoke) noise = (noise * 0.97f + rms * 0.03f).coerceIn(0f, 0.02f)
+                        noise = (noise * 0.97f + rms * 0.03f).coerceIn(0f, 0.02f)
                     }
                     totalMs += 20
-                    if (spoke && silenceMs >= 900) recordStop = true
-                    if (!spoke && totalMs >= 4000) recordStop = true
+                    // Only an unfinished-thinking pause of several seconds ends a recording;
+                    // tapping Mic/Tr again always stops it immediately.
+                    if (spoke && silenceMs >= SILENCE_STOP_MS) recordStop = true
+                    if (!spoke && totalMs >= INITIAL_SILENCE_MS) recordStop = true
                     i = end
                 }
             }
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             // fall through with whatever was recorded
         } finally {
             try {
                 rec.stop()
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
             }
             try {
                 rec.release()
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
             }
         }
 
-        if (!spoke || out.size < 4000) {
+        if (!spoke || len < 4000) {
             main.post { finishWithError("No speech detected", m) }
             return
         }
-        val pcm = FloatArray(out.size)
-        for (idx in out.indices) pcm[idx] = out[idx]
+        val pcm = buf.copyOf(len)
         main.post { onRecorded(pcm, m) }
     }
 
@@ -829,8 +883,18 @@ class EdgeOverlayService : Service() {
     // -----------------------------------------------------------------------
 
     private fun toggleLive() {
+        if (mode != MODE_IDLE) return
         if (LiveSubtitleService.running) {
-            startService(Intent(this, LiveSubtitleService::class.java).setAction(LiveSubtitleService.ACTION_STOP))
+            val stopIntent = Intent(this, LiveSubtitleService::class.java).setAction(LiveSubtitleService.ACTION_STOP)
+            try {
+                startService(stopIntent)
+            } catch (_: Throwable) {
+                try {
+                    stopService(Intent(this, LiveSubtitleService::class.java))
+                } catch (_: Throwable) {
+                }
+            }
+            LiveSubtitleService.clearError()
             Toast.makeText(this, "Live subtitles off", Toast.LENGTH_SHORT).show()
             updateButtonStates()
             scheduleCollapse(1500)
@@ -841,14 +905,32 @@ class EdgeOverlayService : Service() {
             scheduleCollapse(2500)
             return
         }
+        if (!ModelManager.coreReady(this)) {
+            styleStatus("Download models in Nava first", false, Gravity.LEFT or Gravity.CENTER_VERTICAL)
+            statusSpinner.visibility = View.GONE
+            scheduleCollapse(3200)
+            return
+        }
+        val overlayOk = try {
+            Settings.canDrawOverlays(this)
+        } catch (_: Throwable) {
+            false
+        }
+        if (!overlayOk) {
+            styleStatus("Allow Display over other apps", false, Gravity.LEFT or Gravity.CENTER_VERTICAL)
+            statusSpinner.visibility = View.GONE
+            scheduleCollapse(3200)
+            return
+        }
+        LiveSubtitleService.clearError()
         try {
+            collapse()
             startActivity(
                 Intent(this, ProjectionConsentActivity::class.java)
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             )
-        } catch (e: Exception) {
+        } catch (t: Throwable) {
             Toast.makeText(this, "Could not open screen-capture consent", Toast.LENGTH_SHORT).show()
         }
-        scheduleCollapse(3000)
     }
 }
