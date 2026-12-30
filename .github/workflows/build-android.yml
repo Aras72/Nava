@@ -1,0 +1,122 @@
+name: Build Android
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'android/**'
+      - 'vendor/**'
+      - '.github/workflows/build-android.yml'
+    tags:
+      - 'android-v*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-android-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK packages (platform 35, build-tools 35, NDK r27c)
+        run: sdkmanager --install "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
+
+      - name: Install Rust (stable + arm64 Android target)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: 'android/nava-core -> target'
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      - name: Build Rust core (libnava_core.so, arm64-v8a)
+        working-directory: android/nava-core
+        env:
+          RUSTFLAGS: '-C link-arg=-Wl,-z,max-page-size=16384'
+        run: |
+          set -e
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
+          export ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/27.2.12479018"
+          cargo ndk -t arm64-v8a -o ../app/src/main/jniLibs build --release
+          ls -la ../app/src/main/jniLibs/arm64-v8a/
+
+      - name: Build Nava.apk (release, debug-signed, arm64-v8a)
+        working-directory: android
+        run: |
+          set -e
+          chmod +x gradlew
+          ./gradlew --no-daemon --stacktrace assembleRelease
+          cp app/build/outputs/apk/release/app-release.apk Nava.apk
+          ls -la Nava.apk
+
+      - name: Verify APK
+        working-directory: android
+        run: |
+          set -e
+          APK=app/build/outputs/apk/release/app-release.apk
+          "$ANDROID_HOME/build-tools/35.0.0/aapt2" dump badging "$APK" | head -5
+          python3 - <<'PY'
+          import zipfile
+          z = zipfile.ZipFile("app/build/outputs/apk/release/app-release.apk")
+          names = z.namelist()
+          assert "lib/arm64-v8a/libnava_core.so" in names, "libnava_core.so missing from APK"
+          assert "assets/fonts/Vazirmatn-Regular.ttf" in names, "Vazirmatn font missing from APK"
+          print("native lib:", z.getinfo("lib/arm64-v8a/libnava_core.so").file_size, "bytes")
+          print("apk entries:", len(names))
+          PY
+
+      - name: Upload Nava.apk artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Nava.apk
+          path: android/Nava.apk
+          if-no-files-found: error
+
+      - name: Publish Android release (android-v* tags only — never touches Windows v* releases)
+        if: startsWith(github.ref, 'refs/tags/android-v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="${TAG#android-v}"
+          cat > android/release-notes.md <<'EOF'
+          Nava for Android — offline dictation, voice translation and live subtitles over YouTube.
+
+          ## Install
+          1. Download `Nava.apk` below and open it on your Android phone (Android 8.0+, arm64).
+          2. Allow *Install unknown apps* when Android asks.
+          3. On first launch tap **Download models** (~110 MB, one time). After that Nava works fully offline.
+          4. Optional: allow **Display over other apps** (floating edge handle + subtitle bar) and enable **Nava auto-paste** in Accessibility settings.
+
+          The APK is signed with the standard Android debug keystore so it can be sideloaded directly.
+          Windows builds live in the separate `v*` releases.
+          EOF
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" android/Nava.apk --clobber
+          else
+            gh release create "$TAG" android/Nava.apk --title "Nava for Android ${VERSION}" --notes-file android/release-notes.md --latest=false
+          fi
+          # Keep the Windows release as the repository's "Latest" release.
+          gh release edit "$TAG" --latest=false
