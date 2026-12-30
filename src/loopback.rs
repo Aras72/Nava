@@ -22,11 +22,11 @@ pub const TARGET_RATE: u32 = 16_000;
 /// Frame the energy VAD works on (ms).
 const FRAME_MS: u32 = 20;
 /// Flush a chunk after this much silence, once enough speech was heard.
-const SILENCE_FLUSH_MS: u32 = 550;
+const SILENCE_FLUSH_MS: u32 = 300;
 /// Never let a chunk grow past this: continuous speech still produces rolling subtitles.
-const MAX_CHUNK_MS: u32 = 4_500;
+const MAX_CHUNK_MS: u32 = 2_200;
 /// Bursts shorter than this are treated as noise and dropped.
-const MIN_SPEECH_MS: u32 = 900;
+const MIN_SPEECH_MS: u32 = 550;
 /// Frames of audio kept before speech onset so the first word is not clipped (13 × 20 ms).
 const PRE_ROLL_FRAMES: usize = 13;
 /// Frames kept after a max-length cut as the start of the next chunk (8 × 20 ms).
@@ -383,13 +383,27 @@ pub fn chunker_selftest() -> Result<String, String> {
         return Err(format!("short blip produced {blip_chunks} chunk(s)"));
     }
 
-    // 3) 1.2 s speech-like tone + 0.8 s silence -> one ~16 kHz chunk.
+    // 3) 1.2 s speech-like tone + 0.8 s silence -> one ~16 kHz chunk, flushed after the
+    //    short ~300 ms breath pause (not waiting on the old 550 ms).
     let mut ch = Chunker::new(rate);
     let mut got: Vec<Vec<f32>> = Vec::new();
     for _ in 0..48 {
         got.extend(ch.push(&tone(0.025, 0.08, 220.0)));
     }
-    for _ in 0..32 {
+    // Only 0.4 s of silence (well below the old 550 ms flush delay): the chunk must be out.
+    let mut early = 0usize;
+    for _ in 0..16 {
+        let chunk = ch.push(&tone(0.025, 0.0, 0.0));
+        early += chunk.len();
+        got.extend(chunk);
+    }
+    if early != 1 || got.len() != 1 {
+        return Err(format!(
+            "expected 1 chunk flushed within 400 ms of silence, got {early} early / {}",
+            got.len()
+        ));
+    }
+    for _ in 0..16 {
         got.extend(ch.push(&tone(0.025, 0.0, 0.0)));
     }
     if got.len() != 1 {
@@ -404,23 +418,43 @@ pub fn chunker_selftest() -> Result<String, String> {
         return Err("chunk contains non-finite samples".into());
     }
 
-    // 4) Continuous 6 s tone -> rolling chunk flush at the max length (~4.5 s).
+    // 4) Continuous 6 s tone -> rolling chunk flush at the max length (~2.2 s).
     let mut ch = Chunker::new(rate);
     let mut rolling: Vec<Vec<f32>> = Vec::new();
     for _ in 0..240 {
         rolling.extend(ch.push(&tone(0.025, 0.08, 220.0)));
     }
-    if rolling.is_empty() {
-        return Err("continuous speech produced no rolling chunk".into());
+    if rolling.len() < 2 {
+        return Err(format!(
+            "continuous speech produced {} rolling chunk(s); expected >= 2 within 6 s",
+            rolling.len()
+        ));
     }
     let first = rolling[0].len() as f32 / TARGET_RATE as f32;
-    if !(4.0..=4.8).contains(&first) {
-        return Err(format!("rolling chunk flushed at {first:.2}s instead of ~4.5s"));
+    if !(1.9..=2.5).contains(&first) {
+        return Err(format!("rolling chunk flushed at {first:.2}s instead of ~2.2s"));
+    }
+
+    // 5) A quick phrase (0.7 s) is now long enough to be kept (min speech ~0.55 s).
+    let mut ch = Chunker::new(rate);
+    let mut quick: Vec<Vec<f32>> = Vec::new();
+    for _ in 0..28 {
+        quick.extend(ch.push(&tone(0.025, 0.08, 220.0)));
+    }
+    for _ in 0..24 {
+        quick.extend(ch.push(&tone(0.025, 0.0, 0.0)));
+    }
+    if quick.len() != 1 {
+        return Err(format!(
+            "expected 1 chunk for a 0.7 s phrase, got {}",
+            quick.len()
+        ));
     }
 
     Ok(format!(
-        "chunker_ok single_dur={dur:.2}s single_samples={} rolling_chunks={} rolling_first={first:.2}s\n",
+        "chunker_ok single_dur={dur:.2}s single_samples={} rolling_chunks={} rolling_first={first:.2}s quick_chunks={}\n",
         c.len(),
-        rolling.len()
+        rolling.len(),
+        quick.len()
     ))
 }

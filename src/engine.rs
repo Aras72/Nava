@@ -696,6 +696,7 @@ fn live_thread(
     mic_active: Arc<AtomicBool>,
 ) {
     let alive = || live_gen.load(Ordering::SeqCst) == gen && !cancel.load(Ordering::Relaxed);
+    let mut lang_cache = LiveLangCache::default();
     loop {
         let ev = match rx.recv() {
             Ok(e) => e,
@@ -739,7 +740,7 @@ fn live_thread(
                 if !alive() {
                     return;
                 }
-                process_live_chunk(&state, &loaded, &pcm, gen, &live_gen);
+                process_live_chunk(&state, &loaded, &pcm, gen, &live_gen, &mut lang_cache);
             }
         }
     }
@@ -753,6 +754,7 @@ fn process_live_chunk(
     pcm16k: &[f32],
     gen: u64,
     live_gen: &Arc<AtomicU64>,
+    lang_cache: &mut LiveLangCache,
 ) {
     if pcm16k.len() < 1600 {
         return; // shorter than 100 ms
@@ -792,7 +794,18 @@ fn process_live_chunk(
                 }
             }
         };
-        transcribe(l, &padded, choice)
+        match choice {
+            // Manual single-language selection is respected immediately and clears the cache.
+            LangChoice::Fa | LangChoice::En | LangChoice::Tr => {
+                lang_cache.reset();
+                transcribe(l, &padded, choice)
+            }
+            // Continuous video: reuse the last tinylid pick instead of re-running it on
+            // every short ~2 s chunk.
+            LangChoice::Auto | LangChoice::Auto3 => {
+                transcribe_live_auto(l, &padded, choice, lang_cache)
+            }
+        }
     };
     let Ok((text, src)) = transcribed else {
         return;
@@ -815,7 +828,7 @@ fn process_live_chunk(
     if src.eq_ignore_ascii_case(target.code()) {
         return; // already in the target language: show the live transcript directly
     }
-    let res = crate::translate::translate(&text, &src, target.code(), &proxy);
+    let res = crate::translate::translate_live(&text, &src, target.code(), &proxy);
     if live_gen.load(Ordering::SeqCst) != gen {
         return;
     }
@@ -1350,28 +1363,99 @@ fn load_models(state: &Arc<Mutex<AppState>>, dir: &Path) -> Result<Loaded, Strin
     })
 }
 
-/// Transcribe 16 kHz mono audio. Returns (text, source language code).
-fn transcribe(loaded: &Loaded, pcm: &[f32], choice: LangChoice) -> Result<(String, String), String> {
-    let mut detected: Option<String> = None;
-    let lang: String = match choice {
-        LangChoice::Fa => "fa".to_string(),
-        LangChoice::En => "en".to_string(),
-        LangChoice::Tr => "tr".to_string(),
-        LangChoice::Auto | LangChoice::Auto3 => {
-            let mut cands: Vec<&str> = vec!["en", "fa"];
-            if choice == LangChoice::Auto3 && loaded.tr.is_some() {
-                cands.push("tr");
+/// How many consecutive live chunks may reuse the cached language before tinylid is asked again.
+const LIVE_LANG_RECHECK_EVERY: u32 = 4;
+/// Below this tinylid confidence the cached language is not trusted for the next chunk.
+const LIVE_LANG_MIN_CONF: f32 = 0.80;
+/// A silence gap this long between chunks (pause / new video) forgets the cached language.
+const LIVE_LANG_MAX_GAP: Duration = Duration::from_secs(8);
+
+/// Live-subtitle language fast-path: on continuous speech from the same video, tinylid is
+/// only re-run every ~4th chunk (or after an empty/tiny transcript, a long pause, or when the
+/// language setting changes) instead of on every short ~2 s chunk.
+#[derive(Default)]
+struct LiveLangCache {
+    choice: Option<LangChoice>,
+    lang: Option<&'static str>,
+    conf: f32,
+    since_check: u32,
+    last_chunk: Option<Instant>,
+}
+
+impl LiveLangCache {
+    fn reset(&mut self) {
+        *self = LiveLangCache::default();
+    }
+}
+
+fn static_lang(code: &str) -> Option<&'static str> {
+    match code.trim().to_ascii_lowercase().as_str() {
+        "en" => Some("en"),
+        "fa" => Some("fa"),
+        "tr" => Some("tr"),
+        _ => None,
+    }
+}
+
+/// Live fast-path for `Auto` / `Auto3`: reuse the last tinylid pick for up to
+/// `LIVE_LANG_RECHECK_EVERY` chunks while its confidence was high. A language setting change
+/// or an empty/tiny transcript forces a fresh tinylid check on the next chunk.
+fn transcribe_live_auto(
+    loaded: &Loaded,
+    pcm: &[f32],
+    choice: LangChoice,
+    cache: &mut LiveLangCache,
+) -> Result<(String, String), String> {
+    if cache.choice != Some(choice) {
+        *cache = LiveLangCache {
+            choice: Some(choice),
+            ..Default::default()
+        };
+    }
+    // A long silence between chunks usually means a new scene or a new video: re-detect.
+    let now = Instant::now();
+    if cache
+        .last_chunk
+        .is_some_and(|t| now.duration_since(t) > LIVE_LANG_MAX_GAP)
+    {
+        cache.lang = None;
+        cache.conf = 0.0;
+        cache.since_check = LIVE_LANG_RECHECK_EVERY;
+    }
+    cache.last_chunk = Some(now);
+    let mut cands: Vec<&str> = vec!["en", "fa"];
+    if choice == LangChoice::Auto3 && loaded.tr.is_some() {
+        cands.push("tr");
+    }
+    let need_detect = cache.lang.is_none()
+        || cache.since_check >= LIVE_LANG_RECHECK_EVERY
+        || cache.conf < LIVE_LANG_MIN_CONF;
+    if need_detect {
+        cache.since_check = 0;
+        match loaded.lid.as_ref().and_then(|m| m.detect(pcm, &cands)) {
+            Some((code, conf)) => {
+                cache.lang = static_lang(&code);
+                cache.conf = if cache.lang.is_some() { conf } else { 0.0 };
             }
-            let pick = loaded
-                .lid
-                .as_ref()
-                .and_then(|m| m.detect(pcm, &cands))
-                .map(|(l, _p)| l);
-            let l = pick.unwrap_or_else(|| "fa".to_string());
-            detected = Some(l.clone());
-            l
+            None => {
+                cache.lang = None;
+                cache.conf = 0.0;
+            }
         }
-    };
+    }
+    let lang = cache.lang.unwrap_or("fa");
+    cache.since_check = cache.since_check.saturating_add(1);
+    let text = transcribe_in(loaded, pcm, lang)?;
+    if text.trim().chars().count() < 2 {
+        // Empty/tiny transcript: don't trust the cache, re-check tinylid on the next chunk.
+        cache.conf = 0.0;
+        cache.since_check = LIVE_LANG_RECHECK_EVERY;
+    }
+    Ok((text, lang.to_string()))
+}
+
+/// Transcribe with an already-decided language (`"en"`, `"fa"`, `"tr"`) — no tinylid call.
+fn transcribe_in(loaded: &Loaded, pcm: &[f32], lang: &str) -> Result<String, String> {
     let models: &tinyasr::Models = if lang == "tr" {
         loaded
             .tr
@@ -1380,7 +1464,7 @@ fn transcribe(loaded: &Loaded, pcm: &[f32], choice: LangChoice) -> Result<(Strin
     } else {
         &loaded.en_fa
     };
-    let mut tr = tinyasr::Transcription::new(models, &lang, tinyasr::DEFAULT_BEAM)
+    let mut tr = tinyasr::Transcription::new(models, lang, tinyasr::DEFAULT_BEAM)
         .map_err(|e| e.to_string())?;
     tr.push(pcm);
     tr.finish();
@@ -1401,7 +1485,30 @@ fn transcribe(loaded: &Loaded, pcm: &[f32], choice: LangChoice) -> Result<(Strin
             out.push_str(piece);
         }
     }
-    Ok((out.trim().to_string(), detected.unwrap_or(lang)))
+    Ok(out.trim().to_string())
+}
+
+/// Transcribe 16 kHz mono audio. Returns (text, source language code).
+fn transcribe(loaded: &Loaded, pcm: &[f32], choice: LangChoice) -> Result<(String, String), String> {
+    let lang: String = match choice {
+        LangChoice::Fa => "fa".to_string(),
+        LangChoice::En => "en".to_string(),
+        LangChoice::Tr => "tr".to_string(),
+        LangChoice::Auto | LangChoice::Auto3 => {
+            let mut cands: Vec<&str> = vec!["en", "fa"];
+            if choice == LangChoice::Auto3 && loaded.tr.is_some() {
+                cands.push("tr");
+            }
+            let pick = loaded
+                .lid
+                .as_ref()
+                .and_then(|m| m.detect(pcm, &cands))
+                .map(|(l, _p)| l);
+            pick.unwrap_or_else(|| "fa".to_string())
+        }
+    };
+    let text = transcribe_in(loaded, pcm, &lang)?;
+    Ok((text, lang))
 }
 
 /// Headless verification used by CI: download/load models, run tinyasr end-to-end on 1.5 s of audio.

@@ -1,7 +1,9 @@
 //! Direct Speak-to-Translate: online, text-only translation with a multi-provider fallback
 //! chain, using WinHTTP (no new crates).
 //!
-//! Providers are tried in order until one answers with a usable translation:
+//! Providers are tried in order until one answers with a usable translation. The provider that
+//! answered successfully last time is cached (`LAST_GOOD_PROVIDER`) and tried FIRST on the next
+//! call; the remaining providers follow in the default order below:
 //!   1. Google (gtx)    GET https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=<target>&dt=t&q=<text>
 //!                      → `[[["translated chunk","source",...], ...], ...]`
 //!   2. Google (dict)   GET https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=auto&tl=<target>&q=<text>
@@ -13,8 +15,8 @@
 //!
 //! The transcript's detected source language (`fa`, `en`, `tr`) is passed in so MyMemory / Lingva
 //! translate accurately instead of guessing. Every provider gets short timeouts (~3.5 s connect /
-//! 4.5 s receive) and the whole chain has a hard budget, so a blocked domain falls through quickly
-//! and a totally offline machine still fails cleanly.
+//! 4.5 s receive; live subtitles use tight ~2.2 s timeouts) and the whole chain has a hard budget,
+//! so a blocked domain falls through quickly and a totally offline machine still fails cleanly.
 //!
 //! Optional proxy (`proxy=` in settings.ini; blank = direct connection, system proxy as before):
 //!   `host:port` · `http://[user:pass@]host:port` · `https://[user:pass@]host:port`
@@ -35,18 +37,27 @@ use std::io::Write;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::time::{Duration, Instant};
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Networking::WinHttp::*;
 
 const MAX_BODY: usize = 512 * 1024;
-/// Per-provider timeouts (WinHTTP: resolve/connect/send/receive; curl: connect/--max-time).
+/// Per-provider timeouts for standard (dictation) translation (WinHTTP: resolve/connect/send/receive;
+/// curl: connect/--max-time).
 const CONNECT_TIMEOUT_MS: i32 = 3500;
 const SEND_TIMEOUT_MS: i32 = 3500;
 const RECEIVE_TIMEOUT_MS: i32 = 4500;
 /// Hard cap for trying the whole provider chain once: translation must never hang dictation.
 const TOTAL_BUDGET: Duration = Duration::from_millis(14000);
+/// Live subtitles: tight per-provider timeouts (~2.2 s) so a slow or rate-limited provider
+/// never holds the next subtitle behind the video.
+const LIVE_CONNECT_TIMEOUT_MS: i32 = 2200;
+const LIVE_SEND_TIMEOUT_MS: i32 = 2200;
+const LIVE_RECEIVE_TIMEOUT_MS: i32 = 2200;
+/// Hard cap for one live-subtitle translation across the whole provider chain.
+const LIVE_TOTAL_BUDGET: Duration = Duration::from_millis(6000);
 /// CreateProcess flag: never flash a console window when spawning curl.exe.
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -243,11 +254,12 @@ fn http_get(
     user_agent: &str,
     proxy: &ProxyConfig,
     connect_ms: i32,
+    send_ms: i32,
     receive_ms: i32,
 ) -> Result<(u32, Vec<u8>), String> {
     match proxy.kind {
         ProxyKind::Socks5 => curl_get(url, user_agent, proxy, connect_ms, receive_ms),
-        _ => winhttp_get(url, user_agent, proxy, connect_ms, receive_ms),
+        _ => winhttp_get(url, user_agent, proxy, connect_ms, send_ms, receive_ms),
     }
 }
 
@@ -256,6 +268,7 @@ fn winhttp_get(
     user_agent: &str,
     proxy: &ProxyConfig,
     connect_ms: i32,
+    send_ms: i32,
     receive_ms: i32,
 ) -> Result<(u32, Vec<u8>), String> {
     let (host, path, tls) = parse_url(url)?;
@@ -310,7 +323,7 @@ fn winhttp_get(
             session,
             connect_ms,
             connect_ms,
-            connect_ms.min(SEND_TIMEOUT_MS),
+            send_ms,
             receive_ms,
         );
         if proxy.kind == ProxyKind::Http {
@@ -868,6 +881,71 @@ fn parse_reply_typed(body: &[u8], kind: ReplyKind) -> Result<String, String> {
 // Provider chain
 // ---------------------------------------------------------------------------
 
+/// Provider indexes in the fallback chain (also the values cached in [`LAST_GOOD_PROVIDER`]).
+const PROVIDER_GOOGLE: usize = 0;
+const PROVIDER_GOOGLE_DICT: usize = 1;
+const PROVIDER_MYMEMORY: usize = 2;
+const PROVIDER_LINGVA: usize = 3;
+const PROVIDER_COUNT: usize = 4;
+/// Sentinel: nothing cached yet, so the default fallback order (0..3) applies.
+const PROVIDER_NONE: usize = usize::MAX;
+
+/// Index of the provider that answered successfully most recently (`0=google_gtx`,
+/// `1=clients5`, `2=mymemory`, `3=lingva`). Every following call tries it FIRST, so a
+/// provider that returns 429 or times out once is not paid for again on every sentence —
+/// the next translation lands on attempt #1 in ~150–300 ms.
+static LAST_GOOD_PROVIDER: AtomicUsize = AtomicUsize::new(PROVIDER_NONE);
+
+/// Provider order for one call: the cached good provider first, then the rest in default order.
+fn provider_order() -> [usize; PROVIDER_COUNT] {
+    let cached = LAST_GOOD_PROVIDER.load(AtomicOrdering::Relaxed);
+    let first = if cached < PROVIDER_COUNT {
+        cached
+    } else {
+        PROVIDER_GOOGLE
+    };
+    let mut order = [0usize; PROVIDER_COUNT];
+    order[0] = first;
+    let mut k = 1;
+    for i in 0..PROVIDER_COUNT {
+        if i != first {
+            order[k] = i;
+            k += 1;
+        }
+    }
+    order
+}
+
+/// Remember which provider just worked (or rotate away from it: the next success overwrites).
+fn mark_provider_good(idx: usize) {
+    LAST_GOOD_PROVIDER.store(idx, AtomicOrdering::Relaxed);
+}
+
+/// Per-provider timeout set (WinHTTP resolve/connect/send/receive).
+#[derive(Clone, Copy)]
+struct Timeouts {
+    connect_ms: i32,
+    send_ms: i32,
+    receive_ms: i32,
+}
+
+impl Timeouts {
+    fn standard() -> Self {
+        Self {
+            connect_ms: CONNECT_TIMEOUT_MS,
+            send_ms: SEND_TIMEOUT_MS,
+            receive_ms: RECEIVE_TIMEOUT_MS,
+        }
+    }
+    fn live() -> Self {
+        Self {
+            connect_ms: LIVE_CONNECT_TIMEOUT_MS,
+            send_ms: LIVE_SEND_TIMEOUT_MS,
+            receive_ms: LIVE_RECEIVE_TIMEOUT_MS,
+        }
+    }
+}
+
 /// A successful translation plus the provider that produced it (shown subtly in the status line).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Translation {
@@ -889,30 +967,136 @@ fn attempt(
     ua: &str,
     proxy: &ProxyConfig,
     deadline: Instant,
+    t: &Timeouts,
 ) -> Result<(u32, Vec<u8>), String> {
     let now = Instant::now();
     if now >= deadline {
         return Err("timeout".into());
     }
     let left = (deadline - now).as_millis().clamp(100, i32::MAX as u128) as i32;
-    let conn = CONNECT_TIMEOUT_MS.min(left).max(100);
-    let recv = RECEIVE_TIMEOUT_MS.min(left).max(100);
-    let (status, body) = http_get(url, ua, proxy, conn, recv)?;
+    let conn = t.connect_ms.min(left).max(100);
+    let send = t.send_ms.min(left).max(100);
+    let recv = t.receive_ms.min(left).max(100);
+    let (status, body) = http_get(url, ua, proxy, conn, send, recv)?;
     if status == 407 && proxy.kind != ProxyKind::Direct {
         return Err("proxy: HTTP 407 proxy authentication required".into());
     }
     Ok((status, body))
 }
 
-/// Translate `text` into `target_lang` (`"tr"`, `"en"`, `"fa"`), passing the detected source
-/// language `src_lang` (`"fa"`, `"en"`, `"tr"`, or empty if unknown) so non-Google providers
-/// translate accurately. `proxy` is the raw setting text (blank = direct connection).
-/// Blocking; call from the worker thread.
-pub fn translate(
+/// One provider by index. `Err("")` means the provider does not apply to this language pair
+/// (source == target), not a failure. `Err("proxy: …")` is fatal and aborts the whole chain.
+fn try_provider(
+    idx: usize,
+    target: &str,
+    q: &str,
+    src: Option<&'static str>,
+    ua: &str,
+    proxy: &ProxyConfig,
+    deadline: Instant,
+    t: &Timeouts,
+) -> Result<Translation, String> {
+    match idx {
+        PROVIDER_GOOGLE => {
+            // Google gtx (sl=auto: returns translated chunks plus the detected language).
+            let url = format!(
+                "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl={target}&dt=t&q={q}"
+            );
+            match attempt(&url, ua, proxy, deadline, t) {
+                Ok((200, body)) => match parse_reply_typed(&body, ReplyKind::Primary) {
+                    Ok(text) => Ok(Translation {
+                        text,
+                        provider: "Google",
+                    }),
+                    Err(_) => Err("Google: unexpected response".into()),
+                },
+                Ok((code, _)) => Err(format!("Google: HTTP {code}")),
+                Err(e) if e.starts_with("proxy:") => Err(e),
+                Err(e) => Err(format!("Google: {e}")),
+            }
+        }
+        PROVIDER_GOOGLE_DICT => {
+            // Google dict fallback (sl=auto keeps the ["translated","detected"] pair shape).
+            let url = format!(
+                "https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=auto&tl={target}&q={q}"
+            );
+            match attempt(&url, ua, proxy, deadline, t) {
+                Ok((200, body)) => match parse_reply_typed(&body, ReplyKind::Fallback) {
+                    Ok(text) => Ok(Translation {
+                        text,
+                        provider: "Google dict",
+                    }),
+                    Err(_) => Err("Google dict: unexpected response".into()),
+                },
+                Ok((code, _)) => Err(format!("Google dict: HTTP {code}")),
+                Err(e) if e.starts_with("proxy:") => Err(e),
+                Err(e) => Err(format!("Google dict: {e}")),
+            }
+        }
+        PROVIDER_MYMEMORY => {
+            // MyMemory — needs the actual source language (or autodetect when unknown).
+            if src.map_or(false, |s| s == target) {
+                return Err(String::new());
+            }
+            let mm_src = src.unwrap_or("autodetect");
+            let url = format!(
+                "https://api.mymemory.translated.net/get?q={q}&langpair={}",
+                url_encode(&format!("{mm_src}|{target}"))
+            );
+            match attempt(&url, ua, proxy, deadline, t) {
+                Ok((200, body)) => match parse_reply_typed(&body, ReplyKind::MyMemory) {
+                    Ok(text) => Ok(Translation {
+                        text,
+                        provider: "MyMemory",
+                    }),
+                    Err(_) => Err("MyMemory: unexpected response".into()),
+                },
+                Ok((code, _)) => Err(format!("MyMemory: HTTP {code}")),
+                Err(e) if e.starts_with("proxy:") => Err(e),
+                Err(e) => Err(format!("MyMemory: {e}")),
+            }
+        }
+        PROVIDER_LINGVA => {
+            // Lingva public instances (need the actual source language; "auto" when unknown).
+            let lv_src = src.unwrap_or("auto");
+            if lv_src == target {
+                return Err(String::new());
+            }
+            let mut last_err = String::from("Lingva: no mirror answered");
+            for (host, label) in [
+                ("lingva.ml", "Lingva"),
+                ("lingva.garudalinux.org", "Lingva (mirror)"),
+                ("translate.plausibility.cloud", "Lingva (mirror)"),
+            ] {
+                let url = format!("https://{host}/api/v1/{lv_src}/{target}/{q}");
+                match attempt(&url, ua, proxy, deadline, t) {
+                    Ok((200, body)) => match parse_reply_typed(&body, ReplyKind::Lingva) {
+                        Ok(text) => {
+                            return Ok(Translation {
+                                text,
+                                provider: label,
+                            })
+                        }
+                        Err(_) => last_err = format!("{label}: unexpected response"),
+                    },
+                    Ok((code, _)) => last_err = format!("{label}: HTTP {code}"),
+                    Err(e) if e.starts_with("proxy:") => return Err(e),
+                    Err(e) => last_err = format!("{label}: {e}"),
+                }
+            }
+            Err(last_err)
+        }
+        _ => Err(String::new()),
+    }
+}
+
+fn translate_with(
     text: &str,
     src_lang: &str,
     target_lang: &str,
     proxy: &str,
+    t: Timeouts,
+    budget: Duration,
 ) -> Result<Translation, String> {
     let text = text.trim();
     if text.is_empty() {
@@ -926,93 +1110,20 @@ pub fn translate(
     let proxy = parse_proxy(proxy)?;
     let q = url_encode(text);
     let ua = format!("Nava/{}", env!("CARGO_PKG_VERSION"));
-    let deadline = Instant::now() + TOTAL_BUDGET;
+    let deadline = Instant::now() + budget;
     let mut errors: Vec<String> = Vec::new();
 
-    // 1) Google gtx (sl=auto: the endpoint returns translated chunks plus the detected language).
-    let url = format!(
-        "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl={target}&dt=t&q={q}"
-    );
-    match attempt(&url, &ua, &proxy, deadline) {
-        Ok((200, body)) => match parse_reply_typed(&body, ReplyKind::Primary) {
-            Ok(t) => {
-                return Ok(Translation {
-                    text: t,
-                    provider: "Google",
-                })
+    // Cached good provider first, then the rest in default order. A success promotes that
+    // provider for every following call; a failure simply rotates on to the next one.
+    for idx in provider_order() {
+        match try_provider(idx, &target, &q, src, &ua, &proxy, deadline, &t) {
+            Ok(tr) => {
+                mark_provider_good(idx);
+                return Ok(tr);
             }
-            Err(_) => errors.push("Google: unexpected response".into()),
-        },
-        Ok((code, _)) => errors.push(format!("Google: HTTP {code}")),
-        Err(e) if e.starts_with("proxy:") => return Err(e),
-        Err(e) => errors.push(format!("Google: {e}")),
-    }
-
-    // 2) Google dict fallback (sl=auto keeps the ["translated","detected"] pair shape).
-    let url = format!(
-        "https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=auto&tl={target}&q={q}"
-    );
-    match attempt(&url, &ua, &proxy, deadline) {
-        Ok((200, body)) => match parse_reply_typed(&body, ReplyKind::Fallback) {
-            Ok(t) => {
-                return Ok(Translation {
-                    text: t,
-                    provider: "Google dict",
-                })
-            }
-            Err(_) => errors.push("Google dict: unexpected response".into()),
-        },
-        Ok((code, _)) => errors.push(format!("Google dict: HTTP {code}")),
-        Err(e) if e.starts_with("proxy:") => return Err(e),
-        Err(e) => errors.push(format!("Google dict: {e}")),
-    }
-
-    // 3) MyMemory — needs the actual source language (or autodetect when unknown).
-    if src.map_or(true, |s| s != target) {
-        let mm_src = src.unwrap_or("autodetect");
-        let url = format!(
-            "https://api.mymemory.translated.net/get?q={q}&langpair={}",
-            url_encode(&format!("{mm_src}|{target}"))
-        );
-        match attempt(&url, &ua, &proxy, deadline) {
-            Ok((200, body)) => match parse_reply_typed(&body, ReplyKind::MyMemory) {
-                Ok(t) => {
-                    return Ok(Translation {
-                        text: t,
-                        provider: "MyMemory",
-                    })
-                }
-                Err(_) => errors.push("MyMemory: unexpected response".into()),
-            },
-            Ok((code, _)) => errors.push(format!("MyMemory: HTTP {code}")),
+            Err(e) if e.is_empty() => {}
             Err(e) if e.starts_with("proxy:") => return Err(e),
-            Err(e) => errors.push(format!("MyMemory: {e}")),
-        }
-    }
-
-    // 4) Lingva public instances (need the actual source language; "auto" when unknown).
-    let lv_src = src.unwrap_or("auto");
-    if lv_src != target {
-        for (host, label) in [
-            ("lingva.ml", "Lingva"),
-            ("lingva.garudalinux.org", "Lingva (mirror)"),
-            ("translate.plausibility.cloud", "Lingva (mirror)"),
-        ] {
-            let url = format!("https://{host}/api/v1/{lv_src}/{target}/{q}");
-            match attempt(&url, &ua, &proxy, deadline) {
-                Ok((200, body)) => match parse_reply_typed(&body, ReplyKind::Lingva) {
-                    Ok(t) => {
-                        return Ok(Translation {
-                            text: t,
-                            provider: label,
-                        })
-                    }
-                    Err(_) => errors.push(format!("{label}: unexpected response")),
-                },
-                Ok((code, _)) => errors.push(format!("{label}: HTTP {code}")),
-                Err(e) if e.starts_with("proxy:") => return Err(e),
-                Err(e) => errors.push(format!("{label}: {e}")),
-            }
+            Err(e) => errors.push(e),
         }
     }
 
@@ -1021,6 +1132,45 @@ pub fn translate(
     } else {
         Err(errors.join(" | "))
     }
+}
+
+/// Translate `text` into `target_lang` (`"tr"`, `"en"`, `"fa"`), passing the detected source
+/// language `src_lang` (`"fa"`, `"en"`, `"tr"`, or empty if unknown) so non-Google providers
+/// translate accurately. `proxy` is the raw setting text (blank = direct connection).
+/// Blocking; call from the worker thread.
+pub fn translate(
+    text: &str,
+    src_lang: &str,
+    target_lang: &str,
+    proxy: &str,
+) -> Result<Translation, String> {
+    translate_with(
+        text,
+        src_lang,
+        target_lang,
+        proxy,
+        Timeouts::standard(),
+        TOTAL_BUDGET,
+    )
+}
+
+/// Live-subtitles translation: the same provider chain and cached good provider, but with
+/// tight ~2.2 s per-provider timeouts and a short overall budget so a hiccup never stalls
+/// subtitles behind the video. Blocking; call from the live worker thread.
+pub fn translate_live(
+    text: &str,
+    src_lang: &str,
+    target_lang: &str,
+    proxy: &str,
+) -> Result<Translation, String> {
+    translate_with(
+        text,
+        src_lang,
+        target_lang,
+        proxy,
+        Timeouts::live(),
+        LIVE_TOTAL_BUDGET,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1133,6 +1283,22 @@ pub fn parser_selftest() -> Result<String, String> {
         parse_reply_typed(g3.as_bytes(), ReplyKind::Fallback).ok().as_deref() == Some("Merhaba"),
         "google dict flat reply",
     )?;
+
+    // --- Cached good provider order ---
+    LAST_GOOD_PROVIDER.store(PROVIDER_NONE, AtomicOrdering::Relaxed);
+    ok(
+        provider_order() == [0, 1, 2, 3],
+        "default provider order when nothing is cached",
+    )?;
+    LAST_GOOD_PROVIDER.store(PROVIDER_MYMEMORY, AtomicOrdering::Relaxed);
+    let order = provider_order();
+    let mut sorted = order;
+    sorted.sort_unstable();
+    ok(
+        order[0] == PROVIDER_MYMEMORY && sorted == [0, 1, 2, 3],
+        "cached provider is tried first and the rest follow without duplicates",
+    )?;
+    LAST_GOOD_PROVIDER.store(PROVIDER_NONE, AtomicOrdering::Relaxed);
 
     Ok(format!("translate_parser_ok checks={count}"))
 }
