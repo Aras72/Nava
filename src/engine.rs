@@ -1,12 +1,13 @@
 //! Model download (WinHTTP + gzip), model loading, transcription worker, clipboard + auto-paste.
 
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 use flate2::read::GzDecoder;
@@ -94,13 +95,15 @@ impl Drop for MicFlag {
     }
 }
 
-/// One running Live System-Audio Subtitles session (WASAPI loopback + live worker thread).
+/// One running Live System-Audio Subtitles session: WASAPI loopback → live ASR thread →
+/// bounded FIFO translation queue → live translate thread → dock.
 struct LiveSession {
     capture: Option<loopback::LiveCapture>,
     tx: Sender<LiveEvent>,
     cancel: Arc<AtomicBool>,
+    pipeline: Arc<LivePipeline>,
     last_start: Instant,
-    _thread: Option<std::thread::JoinHandle<()>>,
+    _threads: Vec<std::thread::JoinHandle<()>>,
 }
 
 pub fn spawn_worker(state: Arc<Mutex<AppState>>, rx: Receiver<EngineCmd>, tx: Sender<EngineCmd>) {
@@ -584,22 +587,37 @@ fn start_live(
     let gen = live_gen.fetch_add(1, Ordering::SeqCst) + 1;
     let (tx, rx) = std::sync::mpsc::channel::<LiveEvent>();
     let cancel = Arc::new(AtomicBool::new(false));
-    let thread = {
+    let pipeline = Arc::new(LivePipeline::new());
+    // Live ASR thread: loopback chunks → offline transcription → bounded FIFO queue. It never
+    // blocks on HTTP translation, so the next chunk no longer overwrites an older sentence
+    // while the previous one is still being translated.
+    let asr_thread = {
         let state = state.clone();
         let loaded = loaded.clone();
         let cancel = cancel.clone();
         let live_gen = live_gen.clone();
         let mic_active = mic_active.clone();
+        let pipeline = pipeline.clone();
         std::thread::spawn(move || {
-            live_thread(state, loaded, rx, cancel, gen, live_gen, mic_active)
+            live_thread(state, loaded, rx, cancel, gen, live_gen, mic_active, pipeline)
         })
+    };
+    // Live translate thread: pops queued sentences in FIFO order, translates them and updates
+    // the dock strictly in order (a slow network never makes the next sentence skip ahead).
+    let translate_thread = {
+        let state = state.clone();
+        let cancel = cancel.clone();
+        let live_gen = live_gen.clone();
+        let pipeline = pipeline.clone();
+        std::thread::spawn(move || live_translate_thread(state, pipeline, cancel, gen, live_gen))
     };
     let mut session = LiveSession {
         capture: None,
         tx: tx.clone(),
         cancel,
+        pipeline,
         last_start: Instant::now(),
-        _thread: Some(thread),
+        _threads: vec![asr_thread, translate_thread],
     };
     let opened = loopback::start(tx);
     let mut st = lock(state);
@@ -640,8 +658,10 @@ fn stop_live(
         if let Some(c) = s.capture.take() {
             c.stop(); // drops the WASAPI stream and joins the chunker thread right here
         }
-        // The live worker exits on its own (cancel flag / closed channel); any in-flight
-        // translation is discarded thanks to the generation check.
+        // Drain the translation queue and wake the translate thread right away so nothing
+        // stale can flash on the dock; the live_gen bump discards any in-flight translation.
+        s.pipeline.close();
+        // Both live threads exit on their own (cancel flag / closed channel / live_gen).
     }
     let mut st = lock(state);
     st.live_on = false;
@@ -684,8 +704,110 @@ fn live_tick(state: &Arc<Mutex<AppState>>, live: &mut Option<LiveSession>) {
     }
 }
 
-/// Live worker thread: consumes loopback chunks, transcribes and translates them off the
-/// UI thread, the keyboard-hook thread and the mic worker thread.
+/// Most loopback chunks kept waiting for the ASR thread: the newest 3 win when it falls behind.
+const LIVE_MAX_CHUNKS: usize = 3;
+/// Most sentences allowed to wait for translation (one more may be in flight over HTTP).
+const LIVE_MAX_PENDING: usize = 3;
+
+/// One transcribed sentence waiting for translation, in arrival order.
+struct LiveSentence {
+    seq: u64,
+    src: String,
+    text: String,
+}
+
+/// Bounded FIFO hand-off between the live ASR thread and the live translate thread.
+#[derive(Default)]
+struct LiveQueue {
+    pending: VecDeque<LiveSentence>,
+    /// Highest sentence sequence number already shown on the dock.
+    displayed: u64,
+    closed: bool,
+}
+
+impl LiveQueue {
+    /// Queue one sentence. Normal dialogue is never dropped while HTTP is in flight; only
+    /// when the queue genuinely overflows (more than 3 pending during a long network stall)
+    /// is the oldest pending sentence dropped so subtitles recover instead of lagging far
+    /// behind.
+    fn push(&mut self, seq: u64, src: String, text: String) {
+        if self.closed {
+            return;
+        }
+        if self.pending.len() >= LIVE_MAX_PENDING {
+            self.pending.pop_front();
+        }
+        self.pending.push_back(LiveSentence { seq, src, text });
+    }
+
+    fn pop(&mut self) -> Option<LiveSentence> {
+        self.pending.pop_front()
+    }
+
+    /// Reserve the dock for `seq`: only a sentence newer than the last displayed one may
+    /// replace it, so an older line can never come back after a newer one was shown.
+    fn claim_display(&mut self, seq: u64) -> bool {
+        if self.closed || seq <= self.displayed {
+            return false;
+        }
+        self.displayed = seq;
+        true
+    }
+
+    /// Stop subtitles: drop every pending sentence and refuse new ones.
+    fn close(&mut self) {
+        self.closed = true;
+        self.pending.clear();
+    }
+}
+
+struct LivePipeline {
+    queue: Mutex<LiveQueue>,
+    ready: Condvar,
+}
+
+impl LivePipeline {
+    fn new() -> Self {
+        Self {
+            queue: Mutex::new(LiveQueue::default()),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, LiveQueue> {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn push(&self, seq: u64, src: String, text: String) {
+        self.lock().push(seq, src, text);
+        self.ready.notify_one();
+    }
+
+    fn close(&self) {
+        self.lock().close();
+        self.ready.notify_all();
+    }
+}
+
+/// Keep at most `LIVE_MAX_CHUNKS` waiting chunks; the oldest is dropped when a newer arrives.
+fn queue_live_chunk(chunks: &mut VecDeque<Vec<f32>>, pcm: Vec<f32>) {
+    while chunks.len() >= LIVE_MAX_CHUNKS {
+        chunks.pop_front();
+    }
+    chunks.push_back(pcm);
+}
+
+fn mark_live_stream_stopped(state: &Arc<Mutex<AppState>>, gen: u64, live_gen: &Arc<AtomicU64>) {
+    let mut st = lock(state);
+    if st.live_on && live_gen.load(Ordering::SeqCst) == gen {
+        st.live_sub_state = LiveSubState::StreamStopped;
+        st.bump();
+    }
+}
+
+/// Live ASR thread: consumes loopback chunks, transcribes them offline and hands each
+/// non-empty sentence to the translate thread. It never performs HTTP itself, so a slow
+/// translation never overwrites the next chunk (which used to skip dialogue sentences).
 fn live_thread(
     state: Arc<Mutex<AppState>>,
     loaded: SharedLoaded,
@@ -694,84 +816,147 @@ fn live_thread(
     gen: u64,
     live_gen: Arc<AtomicU64>,
     mic_active: Arc<AtomicBool>,
+    pipeline: Arc<LivePipeline>,
 ) {
     let alive = || live_gen.load(Ordering::SeqCst) == gen && !cancel.load(Ordering::Relaxed);
     let mut lang_cache = LiveLangCache::default();
+    let mut chunks: VecDeque<Vec<f32>> = VecDeque::with_capacity(LIVE_MAX_CHUNKS);
+    let mut seq = 0u64;
     loop {
-        let ev = match rx.recv() {
-            Ok(e) => e,
-            Err(_) => return,
+        if !alive() {
+            return;
+        }
+        // Block for new audio only when nothing is already waiting; otherwise keep working
+        // through the queued chunks in FIFO order.
+        if chunks.is_empty() {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(LiveEvent::Chunk(pcm)) => queue_live_chunk(&mut chunks, pcm),
+                Ok(LiveEvent::Stopped) => mark_live_stream_stopped(&state, gen, &live_gen),
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+        }
+        // Take anything else already available without waiting (keep at most the newest 3 so
+        // the ASR thread never drifts behind permanently).
+        loop {
+            match rx.try_recv() {
+                Ok(LiveEvent::Chunk(pcm)) => queue_live_chunk(&mut chunks, pcm),
+                Ok(LiveEvent::Stopped) => mark_live_stream_stopped(&state, gen, &live_gen),
+                Err(_) => break,
+            }
+        }
+        let Some(pcm) = chunks.pop_front() else {
+            continue;
+        };
+        // Mic dictation has priority: pause loopback processing until it finishes.
+        while mic_active.load(Ordering::SeqCst) {
+            if !alive() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        if !alive() {
+            return;
+        }
+        let Some((text, src)) =
+            transcribe_live_chunk(&state, &loaded, &pcm, gen, &live_gen, &mut lang_cache)
+        else {
+            continue;
+        };
+        seq += 1;
+        pipeline.push(seq, src, text);
+    }
+}
+
+/// Live translate thread: pops queued sentences in FIFO order, translates them (when the
+/// sentence is not already in the target language) and updates the dock strictly in order.
+fn live_translate_thread(
+    state: Arc<Mutex<AppState>>,
+    pipeline: Arc<LivePipeline>,
+    cancel: Arc<AtomicBool>,
+    gen: u64,
+    live_gen: Arc<AtomicU64>,
+) {
+    let alive = || live_gen.load(Ordering::SeqCst) == gen && !cancel.load(Ordering::Relaxed);
+    loop {
+        let job = {
+            let mut q = pipeline.lock();
+            loop {
+                if q.closed || !alive() {
+                    return;
+                }
+                if let Some(j) = q.pop() {
+                    break j;
+                }
+                let (guard, _) = pipeline
+                    .ready
+                    .wait_timeout(q, Duration::from_millis(200))
+                    .unwrap_or_else(|e| e.into_inner());
+                q = guard;
+            }
         };
         if !alive() {
             return;
         }
-        match ev {
-            LiveEvent::Stopped => {
-                let mut st = lock(&state);
-                if st.live_on && live_gen.load(Ordering::SeqCst) == gen {
-                    st.live_sub_state = LiveSubState::StreamStopped;
-                    st.bump();
-                }
-                // Keep waiting: the engine reopens the stream into the same channel.
+        let (target, proxy) = {
+            let st = lock(&state);
+            (st.translate_to, st.proxy.clone())
+        };
+        let (out_text, offline) = if job.src.eq_ignore_ascii_case(target.code()) {
+            (job.text, false) // already in the target language: show the transcript directly
+        } else {
+            // Slow HTTP happens on this thread only; the ASR thread keeps transcribing and
+            // queuing sentences while it waits for the response.
+            let res = crate::translate::translate_live(&job.text, &job.src, target.code(), &proxy);
+            match res {
+                Ok(t) if !t.text.trim().is_empty() => (t.text.trim().to_string(), false),
+                // Offline / rate-limited: keep the original line with the subtle `• offline` tag.
+                _ => (job.text, true),
             }
-            LiveEvent::Chunk(pcm) => {
-                // If we fell behind (translation can be slow offline), newest chunk wins.
-                let mut pcm = pcm;
-                loop {
-                    match rx.try_recv() {
-                        Ok(LiveEvent::Chunk(next)) => pcm = next,
-                        Ok(LiveEvent::Stopped) => {
-                            let mut st = lock(&state);
-                            if st.live_on && live_gen.load(Ordering::SeqCst) == gen {
-                                st.live_sub_state = LiveSubState::StreamStopped;
-                                st.bump();
-                            }
-                        }
-                        Err(_) => break,
-                    }
-                }
-                // Mic dictation has priority: pause loopback processing until it finishes.
-                while mic_active.load(Ordering::SeqCst) {
-                    if !alive() {
-                        return;
-                    }
-                    std::thread::sleep(Duration::from_millis(40));
-                }
-                if !alive() {
-                    return;
-                }
-                process_live_chunk(&state, &loaded, &pcm, gen, &live_gen, &mut lang_cache);
-            }
+        };
+        if !alive() {
+            return;
+        }
+        let mut q = pipeline.lock();
+        if !q.claim_display(job.seq) {
+            continue;
+        }
+        let mut st = lock(&state);
+        if st.live_on {
+            st.live_sub_rtl = crate::util::has_persian(&out_text);
+            st.live_sub_text = out_text;
+            st.live_sub_offline = offline;
+            st.bump();
         }
     }
 }
 
-/// Transcribe one 16 kHz mono chunk and, when needed, translate it with the existing
-/// translation chain + `TRANSLATE TO` setting + `proxy` setting.
-fn process_live_chunk(
+/// Transcribe one 16 kHz mono chunk offline and return the trimmed text plus its source
+/// language, or None for silence / an empty or stale result.
+fn transcribe_live_chunk(
     state: &Arc<Mutex<AppState>>,
     loaded: &SharedLoaded,
     pcm16k: &[f32],
     gen: u64,
     live_gen: &Arc<AtomicU64>,
     lang_cache: &mut LiveLangCache,
-) {
+) -> Option<(String, String)> {
     if pcm16k.len() < 1600 {
-        return; // shorter than 100 ms
+        return None; // shorter than 100 ms
     }
     let mut padded = Vec::with_capacity(pcm16k.len() + 3200);
     padded.extend(std::iter::repeat(0.0f32).take(800));
     padded.extend_from_slice(pcm16k);
     padded.extend(std::iter::repeat(0.0f32).take(2400));
 
-    let (pref, target, proxy) = {
+    let pref = {
         let st = lock(state);
-        (st.lang, st.translate_to, st.proxy.clone())
+        st.lang
     };
     let transcribed = {
         let guard = rd(loaded);
         let Some(l) = guard.as_ref() else {
-            return;
+            return None;
         };
         // Auto (EN/FA/TR) only when the Turkish model is actually loaded; single-language
         // choices are respected (falling back to Auto when Turkish is missing).
@@ -801,54 +986,20 @@ fn process_live_chunk(
                 transcribe(l, &padded, choice)
             }
             // Continuous video: reuse the last tinylid pick instead of re-running it on
-            // every short ~2 s chunk.
+            // every short ~1.6 s chunk.
             LangChoice::Auto | LangChoice::Auto3 => {
                 transcribe_live_auto(l, &padded, choice, lang_cache)
             }
         }
     };
     let Ok((text, src)) = transcribed else {
-        return;
+        return None;
     };
     let text = text.trim().to_string();
     if text.is_empty() || live_gen.load(Ordering::SeqCst) != gen {
-        return;
+        return None;
     }
-    // Show the recognized line right away; the translation (if any) replaces it a moment later.
-    {
-        let mut st = lock(state);
-        if !st.live_on {
-            return;
-        }
-        st.live_sub_rtl = crate::util::has_persian(&text);
-        st.live_sub_text = text.clone();
-        st.live_sub_offline = false;
-        st.bump();
-    }
-    if src.eq_ignore_ascii_case(target.code()) {
-        return; // already in the target language: show the live transcript directly
-    }
-    let res = crate::translate::translate_live(&text, &src, target.code(), &proxy);
-    if live_gen.load(Ordering::SeqCst) != gen {
-        return;
-    }
-    let mut st = lock(state);
-    if !st.live_on {
-        return;
-    }
-    match res {
-        Ok(t) if !t.text.trim().is_empty() => {
-            let translated = t.text.trim().to_string();
-            st.live_sub_rtl = crate::util::has_persian(&translated);
-            st.live_sub_text = translated;
-            st.live_sub_offline = false;
-        }
-        _ => {
-            // Offline / rate-limited: keep the original line with the subtle `• offline` tag.
-            st.live_sub_offline = true;
-        }
-    }
-    st.bump();
+    Some((text, src))
 }
 
 /// Offline dictation result: history + clipboard + auto-paste, exactly as before.
@@ -1511,6 +1662,66 @@ fn transcribe(loaded: &Loaded, pcm: &[f32], choice: LangChoice) -> Result<(Strin
     Ok((text, lang))
 }
 
+/// Offline self-test of the live subtitle ASR→translate queue (no audio device, model or
+/// network needed): FIFO order, bounded overflow, monotonic dock updates and clean drain.
+pub fn live_queue_selftest() -> Result<String, String> {
+    // 1) Normal dialogue while HTTP is busy: three sentences queue up in FIFO order, none dropped.
+    let mut q = LiveQueue::default();
+    for i in 1..=3u64 {
+        q.push(i, "en".into(), format!("line {i}"));
+    }
+    let mut order = Vec::new();
+    while let Some(j) = q.pop() {
+        order.push(j.seq);
+    }
+    if order != vec![1, 2, 3] {
+        return Err(format!("FIFO order broken: {order:?}"));
+    }
+
+    // 2) Genuine overflow (5 arrivals, 3 pending max): only the oldest pending sentence drops.
+    for i in 10..=14u64 {
+        q.push(i, "en".into(), format!("line {i}"));
+    }
+    let mut kept = Vec::new();
+    while let Some(j) = q.pop() {
+        kept.push(j.seq);
+    }
+    if kept != vec![12, 13, 14] {
+        return Err(format!("overflow kept {kept:?} instead of [12, 13, 14]"));
+    }
+
+    // 3) Dock ordering: only a sentence newer than the last displayed one may replace it.
+    for (seq, want) in [(4u64, true), (5, true), (4, false), (5, false), (7, true), (6, false)] {
+        if q.claim_display(seq) != want {
+            return Err(format!("claim_display({seq}) should be {want}"));
+        }
+    }
+
+    // 4) Waiting loopback chunks are capped to the newest 3.
+    let mut chunks: VecDeque<Vec<f32>> = VecDeque::new();
+    for i in 0..5u32 {
+        queue_live_chunk(&mut chunks, vec![i as f32]);
+    }
+    let chunk_ids: Vec<f32> = chunks.into_iter().map(|c| c[0]).collect();
+    if chunk_ids != vec![2.0, 3.0, 4.0] {
+        return Err(format!("chunk queue kept {chunk_ids:?} instead of [2.0, 3.0, 4.0]"));
+    }
+
+    // 5) Turning Live subtitles off drains the queue and rejects anything stale afterwards.
+    q.push(8, "en".into(), "line 8".into());
+    q.close();
+    if q.pop().is_some() || q.claim_display(9) {
+        return Err("closed queue still handed out work".into());
+    }
+    q.push(10, "en".into(), "line 10".into());
+    if q.pop().is_some() {
+        return Err("closed queue accepted a new sentence".into());
+    }
+
+    Ok("live_queue_ok fifo=3 overflow_kept=3 ordered_dock=seq7 chunk_queue_kept=3 drained=ok\n"
+        .to_string())
+}
+
 /// Headless verification used by CI: download/load models, run tinyasr end-to-end on 1.5 s of audio.
 pub fn selftest() -> Result<String, String> {
     let state = Arc::new(Mutex::new(AppState::new()));
@@ -1525,6 +1736,10 @@ pub fn selftest() -> Result<String, String> {
 
     // Offline check of the live-subtitles VAD chunker (no audio output device needed).
     log.push_str(&crate::loopback::chunker_selftest()?);
+    log.push('\n');
+
+    // Offline check of the live ASR → translate FIFO queue (no audio device or network needed).
+    log.push_str(&live_queue_selftest()?);
     log.push('\n');
 
     ensure_models(&state, &dir)?;
