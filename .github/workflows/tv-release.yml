@@ -1,0 +1,122 @@
+name: Build Nava TV
+
+# Optional workflow — the Nava TV APK project lives under tv/ (standalone Android TV app,
+# com.nava.tv). Save this file as .github/workflows/tv-release.yml (the GitHub App token used by
+# the assistant cannot write workflow files, so it is delivered separately).
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'tv/**'
+      - '.github/workflows/tv-release.yml'
+    tags:
+      - 'tv-v*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-nava-tv-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Install Android SDK packages (platform 35, build-tools 35)
+        run: sdkmanager --install "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Unit tests
+        working-directory: tv
+        run: |
+          set -e
+          chmod +x gradlew
+          ./gradlew --no-daemon --stacktrace testDebugUnitTest
+
+      - name: Lint
+        working-directory: tv
+        run: |
+          set -e
+          ./gradlew --no-daemon --stacktrace lintDebug
+
+      - name: Build NavaTV APK (release, signed with the Nava key when secrets are present)
+        working-directory: tv
+        env:
+          NAVA_KEYSTORE_BASE64: ${{ secrets.NAVA_KEYSTORE_BASE64 }}
+          NAVA_KEYSTORE_PASSWORD: ${{ secrets.NAVA_KEYSTORE_PASSWORD }}
+          NAVA_KEY_ALIAS: ${{ secrets.NAVA_KEY_ALIAS }}
+          NAVA_KEY_PASSWORD: ${{ secrets.NAVA_KEY_PASSWORD }}
+        run: |
+          set -e
+          if [ -n "${NAVA_KEYSTORE_BASE64:-}" ]; then
+            printf '%s' "$NAVA_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/nava-release.jks"
+            export NAVA_KEYSTORE_PATH="$RUNNER_TEMP/nava-release.jks"
+          fi
+          ./gradlew --no-daemon --stacktrace assembleRelease
+          cp app/build/outputs/apk/release/app-release.apk NavaTV.apk
+          ls -la NavaTV.apk
+          sha256sum NavaTV.apk
+
+      - name: Verify APK
+        working-directory: tv
+        run: |
+          set -e
+          APK=app/build/outputs/apk/release/app-release.apk
+          "$ANDROID_HOME/build-tools/35.0.0/aapt2" dump badging "$APK" | head -8
+          echo "--- signing certificate ---"
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs "$APK" | grep -E "Signer #1 certificate (DN|SHA-256)" || true
+          python3 - <<'PY'
+          import zipfile
+          z = zipfile.ZipFile("app/build/outputs/apk/release/app-release.apk")
+          names = z.namelist()
+          assert "assets/fonts/Vazirmatn-Medium.ttf" in names, "Vazirmatn font missing from APK"
+          assert "classes.dex" in names, "classes.dex missing from APK"
+          assert not any(n.startswith("lib/") for n in names), "Nava TV must stay pure JVM (no native libs)"
+          print("apk entries:", len(names))
+          PY
+
+      - name: Upload NavaTV.apk artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: NavaTV.apk
+          path: tv/NavaTV.apk
+          if-no-files-found: error
+
+      - name: Publish Nava TV release (tv-v* tags only — never touches Windows v* or android-v* releases)
+        if: startsWith(github.ref, 'refs/tags/tv-v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="${TAG#tv-v}"
+          cat > tv/release-notes.md <<'EOF'
+          Nava TV — a sleek, lightweight YouTube subtitle translator & full-screen player for Android TV.
+
+          ## Install
+          1. Download `NavaTV.apk` below (Android 7.0+, no native libraries, ~1.5 MB).
+          2. Install it on the TV: `adb install -r NavaTV.apk`, or copy the file and open it with a file manager.
+          3. Open **Nava TV** from the Android TV launcher. Scan the QR code with your phone (same Wi-Fi) to send a YouTube link, or use **Search YouTube** / **Paste link**.
+
+          D-pad controls in the player: OK play/pause · ◀ ▶ seek ±10 s · ▲ original line · ▼/MENU subtitle size · BACK exit.
+          Translation uses the online chain (Google → Google dict → MyMemory → Lingva) with optional Gemini key and optional HTTP/SOCKS5 proxy in Settings.
+          EOF
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" tv/NavaTV.apk --clobber
+          else
+            gh release create "$TAG" tv/NavaTV.apk --title "Nava TV ${VERSION}" --notes-file tv/release-notes.md --latest=false
+          fi
+          gh release edit "$TAG" --latest=false
