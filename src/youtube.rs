@@ -33,6 +33,10 @@ use std::time::Duration;
 
 use crate::state::AppState;
 use crate::translate::{net_fetch, parse_proxy, ProxyConfig};
+pub use crate::ytsearch::{
+    extract_video_id, extract_yt_initial_data, parse_search_results, parse_youtube_input,
+    VideoResult, YouTubeInput,
+};
 
 /// Browser User-Agent for YouTube web pages and caption downloads (a real browser UA is required;
 /// short app UAs get Google's "Sorry..." block page).
@@ -121,85 +125,6 @@ fn lock(state: &Arc<Mutex<AppState>>) -> MutexGuard<'_, AppState> {
 // ---------------------------------------------------------------------------
 // URL / video id parsing
 // ---------------------------------------------------------------------------
-
-fn valid_video_id(id: &str) -> bool {
-    id.len() == 11
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-}
-
-/// Extract the 11-character YouTube video id from any link shape, raw id, or shared text that
-/// contains a link (`youtube.com/watch?v=`, `youtu.be/`, `/shorts/`, `/live/`, `/embed/`,
-/// `m.youtube.com/`, `music.youtube.com/`, `youtube-nocookie.com/embed/`).
-pub fn extract_video_id(input: &str) -> Option<String> {
-    let s = input.trim();
-    if s.is_empty() {
-        return None;
-    }
-    if valid_video_id(s) {
-        return Some(s.to_string());
-    }
-    // Shared text may contain chatter around the link — start at the first http(s) URL.
-    let start = s
-        .find("https://")
-        .or_else(|| s.find("http://"))
-        .unwrap_or(0);
-    let candidate = &s[start..];
-    let url = candidate.split_whitespace().next().unwrap_or(candidate);
-    let url = url.trim_matches(|c: char| matches!(c, '"' | '\'' | '<' | '>' | ')' | '(' | ',' | '.'));
-    let after_scheme = url
-        .split_once("://")
-        .map(|(_, r)| r)
-        .unwrap_or(url);
-    let after_scheme = after_scheme.split('#').next().unwrap_or(after_scheme);
-    let (host, path_query) = match after_scheme.find('/') {
-        Some(i) => (&after_scheme[..i], &after_scheme[i..]),
-        None => (after_scheme, ""),
-    };
-    let host_l = host.to_ascii_lowercase();
-    let host_l = host_l.strip_prefix("www.").unwrap_or(&host_l);
-    let host_l = host_l.strip_prefix("m.").unwrap_or(host_l);
-    let (path, query) = match path_query.split_once('?') {
-        Some((p, q)) => (p, q),
-        None => (path_query, ""),
-    };
-    if host_l == "youtu.be" {
-        let id = path
-            .trim_start_matches('/')
-            .split('/')
-            .next()
-            .unwrap_or("");
-        if valid_video_id(id) {
-            return Some(id.to_string());
-        }
-        return None;
-    }
-    if host_l != "youtube.com" && host_l != "music.youtube.com" && host_l != "youtube-nocookie.com"
-    {
-        return None;
-    }
-    if path == "/watch" {
-        for pair in query.split('&') {
-            if let Some(("v", value)) = pair.split_once('=') {
-                let id = value.split('&').next().unwrap_or(value);
-                if valid_video_id(id) {
-                    return Some(id.to_string());
-                }
-            }
-        }
-        return None;
-    }
-    for prefix in ["/shorts/", "/live/", "/embed/", "/v/"] {
-        if let Some(rest) = path.strip_prefix(prefix) {
-            let id = rest.split('/').next().unwrap_or("");
-            if valid_video_id(id) {
-                return Some(id.to_string());
-            }
-        }
-    }
-    None
-}
 
 fn normalize_lang(code: &str) -> Option<&'static str> {
     let lower = code.trim().to_ascii_lowercase();
@@ -442,65 +367,7 @@ pub fn pick_track(tracks: &[CaptionTrack], target: &str) -> Option<(usize, bool)
 /// Find the `ytInitialPlayerResponse` JSON object inside a watch-page HTML document and return
 /// its exact JSON slice (balanced braces, string/escape aware).
 pub fn extract_yt_initial_player_response(html: &str) -> Option<String> {
-    let marker = "ytInitialPlayerResponse";
-    let mut from = 0usize;
-    while let Some(rel) = html[from..].find(marker) {
-        let mpos = from + rel;
-        let after = &html[mpos + marker.len()..];
-        let mut brace_off: Option<usize> = None;
-        for (i, ch) in after.char_indices().take(64) {
-            match ch {
-                '{' => {
-                    brace_off = Some(i);
-                    break;
-                }
-                ':' | '=' | ' ' | '\n' | '\r' | '\t' | '"' => {}
-                _ => break,
-            }
-        }
-        if let Some(off) = brace_off {
-            let start = mpos + marker.len() + off;
-            if let Some(end) = find_matching_brace(html, start) {
-                return Some(html[start..=end].to_string());
-            }
-        }
-        from = mpos + marker.len();
-    }
-    None
-}
-
-fn find_matching_brace(s: &str, start: usize) -> Option<usize> {
-    let b = s.as_bytes();
-    if b.get(start) != Some(&b'{') {
-        return None;
-    }
-    let mut depth = 0i64;
-    let mut in_str = false;
-    let mut esc = false;
-    for (i, &c) in b.iter().enumerate().skip(start) {
-        if in_str {
-            if esc {
-                esc = false;
-            } else if c == b'\\' {
-                esc = true;
-            } else if c == b'"' {
-                in_str = false;
-            }
-        } else {
-            match c {
-                b'"' => in_str = true,
-                b'{' => depth += 1,
-                b'}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return Some(i);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    None
+    crate::ytsearch::extract_json_after(html, "ytInitialPlayerResponse")
 }
 
 // ---------------------------------------------------------------------------
@@ -1186,6 +1053,130 @@ pub fn fetch_captions(
 }
 
 // ---------------------------------------------------------------------------
+// Direct YouTube search (no API key): InnerTube WEB search + ytInitialData fallback
+// ---------------------------------------------------------------------------
+
+fn percent_encode(s: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(s.len() * 3);
+    for &b in s.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            b' ' => out.push_str("%20"),
+            _ => {
+                out.push('%');
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 15) as usize] as char);
+            }
+        }
+    }
+    out
+}
+
+/// Blocking YouTube search: first the InnerTube `youtubei/v1/search` WEB endpoint, then the public
+/// results page with its embedded `ytInitialData` JSON. Uses `net_fetch`, so the optional proxy
+/// from `Net / AI` (WinHTTP or `curl.exe` for SOCKS5) applies exactly like caption downloads.
+pub fn search_videos(query: &str, proxy_raw: &str) -> Result<Vec<VideoResult>, String> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Err("Type something to search.".to_string());
+    }
+    let proxy = parse_proxy(proxy_raw)?;
+    let mut errors: Vec<String> = Vec::new();
+
+    // 1. InnerTube WEB search POST.
+    let body = format!(
+        "{{\"context\":{{\"client\":{{\"clientName\":\"WEB\",\"clientVersion\":\"{WEB_CLIENT_VERSION}\",\"hl\":\"en\",\"gl\":\"US\"}}}},\"query\":{}}}",
+        json_escape_js(q)
+    );
+    let headers = format!(
+        "Content-Type: application/json\r\nX-YouTube-Client-Name: 1\r\nX-YouTube-Client-Version: {WEB_CLIENT_VERSION}\r\nOrigin: https://www.youtube.com\r\nReferer: https://www.youtube.com/\r\nAccept-Language: en-US,en;q=0.9\r\n"
+    );
+    match post_yt(
+        "https://www.youtube.com/youtubei/v1/search?prettyPrint=false",
+        UA_WEB,
+        &proxy,
+        &body,
+        &headers,
+    ) {
+        Ok((200, bytes)) => {
+            let text = String::from_utf8_lossy(&bytes);
+            let items = parse_search_results(&text);
+            if !items.is_empty() {
+                return Ok(items);
+            }
+            errors.push("innertube: no results".into());
+        }
+        Ok((code, _)) => errors.push(format!("innertube: HTTP {code}")),
+        Err(e) => errors.push(format!("innertube: {e}")),
+    }
+
+    // 2. Public results page fallback: ytInitialData inside the HTML.
+    let url = format!(
+        "https://www.youtube.com/results?search_query={}&hl=en&gl=US",
+        percent_encode(q)
+    );
+    let page_headers = "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\nAccept-Language: en-US,en;q=0.9\r\n";
+    match get_yt(&url, UA_WEB, &proxy, page_headers) {
+        Ok((200, bytes)) => {
+            let html = String::from_utf8_lossy(&bytes);
+            if let Some(json) = extract_yt_initial_data(&html) {
+                let items = parse_search_results(&json);
+                if !items.is_empty() {
+                    return Ok(items);
+                }
+                errors.push("page: no results".into());
+            } else {
+                errors.push("page: search response not found".into());
+            }
+        }
+        Ok((code, _)) => errors.push(format!("page: HTTP {code}")),
+        Err(e) => errors.push(format!("page: {e}")),
+    }
+
+    Err(format!("Search failed — {}", errors.join(" · ")))
+}
+
+/// Start a YouTube search on a background thread; progress / results land in `AppState`
+/// (`yt_searching`, `yt_results`, `yt_search_error`). A stale reply (another search was started
+/// in the meantime) is dropped.
+pub fn start_search(state: Arc<Mutex<AppState>>, query: String, proxy_raw: String) {
+    {
+        let mut st = lock(&state);
+        st.yt_results.clear();
+        st.yt_searching = true;
+        st.yt_search_error.clear();
+        st.yt_phase = 0;
+        st.yt_progress = 0.0;
+        st.yt_status.clear();
+        st.yt_detail.clear();
+        st.yt_url = query.clone();
+        st.bump();
+    }
+    std::thread::spawn(move || {
+        let res = search_videos(&query, &proxy_raw);
+        let mut st = lock(&state);
+        if st.yt_url != query {
+            return;
+        }
+        st.yt_searching = false;
+        match res {
+            Ok(items) => {
+                st.yt_results = items;
+                st.yt_search_error.clear();
+            }
+            Err(e) => {
+                st.yt_results.clear();
+                st.yt_search_error = e;
+            }
+        }
+        st.bump();
+    });
+}
+
+// ---------------------------------------------------------------------------
 // Background translation worker + AppState progress
 // ---------------------------------------------------------------------------
 
@@ -1216,6 +1207,7 @@ pub fn start_translation(
     *result_lock() = None;
     {
         let mut st = lock(&state);
+        st.yt_search_error.clear();
         st.yt_phase = 1;
         st.yt_progress = 0.0;
         st.yt_status = "Fetching captions…".to_string();
@@ -1525,6 +1517,39 @@ pub fn selftest() -> Result<String, String> {
             &format!("extract_video_id({input:?}) = {got:?}"),
         )?;
     }
+
+    // 1b. Search input detection + search-result parsing (offline, no network).
+    check(
+        parse_youtube_input("https://youtu.be/dQw4w9WgXcQ") == YouTubeInput::Video(id.into()),
+        "parse_youtube_input: link",
+    )?;
+    check(
+        parse_youtube_input("lofi hip hop radio") == YouTubeInput::Search("lofi hip hop radio".into()),
+        "parse_youtube_input: query",
+    )?;
+    check(
+        parse_youtube_input("https://example.com/watch?v=dQw4w9WgXcQ") == YouTubeInput::Invalid,
+        "parse_youtube_input: non-YouTube link",
+    )?;
+    check(parse_youtube_input("   ") == YouTubeInput::Invalid, "parse_youtube_input: blank")?;
+    let search_json = r#"{"contents":{"twoColumnSearchResultsRenderer":{"primaryContents":{"sectionListRenderer":{"contents":[{"itemSectionRenderer":{"contents":[{"videoRenderer":{"videoId":"dQw4w9WgXcQ","title":{"runs":[{"text":"Rick "},{"text":"Astley"}]},"ownerText":{"runs":[{"text":"Rick Astley"}]},"lengthText":{"simpleText":"3:33"},"shortViewCountText":{"simpleText":"1.6B views"}}},{"videoRenderer":{"videoId":"short","title":{"simpleText":"skip me"}}}]}}]}}}}}"#;
+    let sr = parse_search_results(search_json);
+    check(
+        sr.len() == 1
+            && sr[0].video_id == "dQw4w9WgXcQ"
+            && sr[0].title == "Rick Astley"
+            && sr[0].channel == "Rick Astley"
+            && sr[0].duration == "3:33"
+            && sr[0].views == "1.6B views",
+        "parse_search_results sample",
+    )?;
+    let sdata_ok = extract_yt_initial_data(
+        r#"<script>var ytInitialData = {"contents":{"a":1},"s":"x } y"};</script>"#,
+    )
+    .and_then(|j| crate::translate::parse_json(&j))
+    .map(|j| j.get("s").and_then(|v| v.as_str()) == Some("x } y"))
+    .unwrap_or(false);
+    check(sdata_ok, "extract_yt_initial_data balanced braces")?;
 
     // 2. JSON3 parsing + sentence merging + no overlaps.
     let json3 = r#"{"wireMagic":"pb3","events":[

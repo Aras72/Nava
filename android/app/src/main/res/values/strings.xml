@@ -25,18 +25,24 @@
     <string name="live_needs_10">Requires Android 10+</string>
 
     <string name="section_youtube">YOUTUBE SUBTITLES</string>
-    <string name="hint_youtube">Paste a YouTube link (or share a video to Nava). Nava downloads YouTube\'s own captions, merges them into clean sentences and translates them offline; then open the video with synced subtitles or share the .srt file.</string>
-    <string name="yt_url_hint">YouTube link — youtube.com/watch?v=… or youtu.be/…</string>
+    <string name="hint_youtube">Paste a YouTube link (or share a video to Nava) and tap Translate — or type a search phrase and tap Search to find videos on YouTube (no API key). Tap any result to translate it: Nava downloads YouTube\'s own captions, merges them into clean sentences and translates them offline; then the video opens with synced subtitles and can be shared as an .srt file.</string>
+    <string name="yt_url_hint">YouTube link or search…</string>
     <string name="action_paste">Paste</string>
     <string name="action_translate">Translate</string>
+    <string name="action_search">Search</string>
     <string name="action_open_video">Open video</string>
     <string name="action_share_srt">Share .srt</string>
-    <string name="yt_idle">Paste a link and tap Translate.</string>
+    <string name="yt_idle">Paste a link or type a search, then tap Translate.</string>
+    <string name="yt_empty_input">Paste a YouTube link or type a search phrase</string>
+    <string name="yt_searching">Searching YouTube…</string>
+    <string name="yt_search_results">Results for “%1$s” — %2$d videos · tap one to translate</string>
+    <string name="yt_search_none">No videos found for “%1$s”</string>
+    <string name="yt_search_failed">Search failed — %1$s</string>
     <string name="yt_fetching">Fetching captions…</string>
     <string name="yt_translating">Translating %1$d%% (%2$d / %3$d lines)…</string>
     <string name="yt_ready_detail">Ready! %1$d lines · %2$s → %3$s</string>
     <string name="yt_ready_already">Ready! %1$d lines · already in %2$s</string>
-    <string name="yt_invalid">Invalid YouTube link — paste a youtube.com/watch?v=… or youtu.be/… link</string>
+    <string name="yt_invalid">Invalid link — paste a YouTube link or type a search phrase</string>
     <string name="yt_share_title">Share subtitles</string>
     <string name="yt_shared_link">YouTube link received</string>
     <string name="yt_share_failed">Could not share .srt: %1$s</string>

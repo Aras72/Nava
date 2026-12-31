@@ -14,8 +14,8 @@ android {
         applicationId = "com.nava.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 5
-        versionName = "1.1.0"
+        versionCode = 6
+        versionName = "1.2.0"
 
         ndk {
             // Only 64-bit ARM (virtually every Android phone since 2019).
@@ -74,6 +74,10 @@ android {
         }
     }
 
+    testOptions {
+        unitTests.isReturnDefaultValues = true
+    }
+
     lint {
         abortOnError = false
         checkReleaseBuilds = false
@@ -81,5 +85,8 @@ android {
 }
 
 // No external runtime dependencies: plain Android framework views + the Rust JNI core.
+// JVM unit tests use JUnit 4 and a real org.json (the android.jar stub throws on every call).
 dependencies {
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
 }

@@ -13,15 +13,22 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.text.Editable
 import android.text.TextUtils
+import android.text.TextWatcher
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.LayoutInflater
 import android.view.View
+import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.inputmethod.InputMethodManager
+import android.widget.BaseAdapter
 import android.widget.EditText
+import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ListView
 import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
@@ -77,6 +84,7 @@ class MainActivity : Activity() {
     private lateinit var txtYoutubeStatus: TextView
     private lateinit var rowYoutubeResult: LinearLayout
     private lateinit var cardYoutube: View
+    private lateinit var lstYoutubeResults: ListView
 
     private val main = Handler(Looper.getMainLooper())
     @Volatile
@@ -84,6 +92,13 @@ class MainActivity : Activity() {
     @Volatile
     private var ytBusy = false
     private var ytResult: YouTubeStore.Result? = null
+
+    // YouTube search state (direct search, no API key)
+    private var ytSearching = false
+    private var ytSearchToken = Any()
+    private var ytResults: List<VideoItem> = emptyList()
+    private var ytOpenWhenReady = false
+    private lateinit var ytAdapter: YtResultsAdapter
 
     // In-app updater state
     private var latestRelease: AndroidRelease? = null
@@ -131,9 +146,23 @@ class MainActivity : Activity() {
         btnUpdate.setOnClickListener { onUpdateButtonClick() }
 
         btnYoutubePaste.setOnClickListener { pasteYouTubeLink() }
-        btnYoutubeTranslate.setOnClickListener { startYoutubeTranslation() }
+        btnYoutubeTranslate.setOnClickListener { onYoutubeAction() }
         btnYoutubeOpen.setOnClickListener { openYouTubePlayer() }
         btnYoutubeShare.setOnClickListener { shareYouTubeSrt() }
+        ytAdapter = YtResultsAdapter()
+        lstYoutubeResults.adapter = ytAdapter
+        lstYoutubeResults.setOnItemClickListener { _, _, position, _ -> onYoutubeResultPicked(position) }
+        edtYoutubeUrl.setOnEditorActionListener { _, _, _ ->
+            onYoutubeAction()
+            true
+        }
+        edtYoutubeUrl.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: Editable?) {
+                updateYoutubeActionLabel(s?.toString().orEmpty())
+            }
+        })
         if (savedInstanceState == null) handleIncomingIntent(intent)
 
         // Warm up the native library off the main thread (never blocks startup).
@@ -195,6 +224,7 @@ class MainActivity : Activity() {
         txtYoutubeStatus = findViewById(R.id.txtYoutubeStatus)
         rowYoutubeResult = findViewById(R.id.rowYoutubeResult)
         cardYoutube = findViewById(R.id.cardYoutube)
+        lstYoutubeResults = findViewById(R.id.lstYoutubeResults)
     }
 
     // -----------------------------------------------------------------------
@@ -864,7 +894,7 @@ class MainActivity : Activity() {
     }
 
     private fun pasteYouTubeLink() {
-        if (ytBusy) return
+        if (ytBusy || ytSearching) return
         try {
             val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
             val clip = cm.primaryClip
@@ -929,20 +959,107 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun startYoutubeTranslation() {
-        if (ytBusy) return
+    /** Button (or keyboard Go): a link translates, a phrase searches YouTube. */
+    private fun onYoutubeAction() {
+        if (ytBusy || ytSearching) return
         val input = edtYoutubeUrl.text?.toString()?.trim().orEmpty()
-        val videoId = YouTubeCaptions.extractVideoId(input)
+        when (val parsed = YouTubeSearch.parseInput(input)) {
+            is YouTubeInput.Video -> startYoutubeTranslation(parsed.videoId, autoOpen = false)
+            is YouTubeInput.Search -> startYoutubeSearch(parsed.query)
+            YouTubeInput.Invalid -> {
+                progressYoutube.visibility = View.VISIBLE
+                progressYoutube.progress = 0
+                rowYoutubeResult.visibility = View.GONE
+                setYtStatus(
+                    getString(if (input.isEmpty()) R.string.yt_empty_input else R.string.yt_invalid),
+                    Ui.AMBER
+                )
+            }
+        }
+    }
+
+    private fun updateYoutubeActionLabel(text: String) {
+        val search = YouTubeSearch.parseInput(text) is YouTubeInput.Search
+        btnYoutubeTranslate.text =
+            getString(if (search) R.string.action_search else R.string.action_translate)
+    }
+
+    /** Search YouTube (no API key) and list the results as dark-glass cards under the box. */
+    private fun startYoutubeSearch(query: String) {
+        if (ytBusy || ytSearching) return
+        val token = Any()
+        ytSearchToken = token
+        ytSearching = true
+        ytOpenWhenReady = false
+        ytResults = emptyList()
+        ytAdapter.replace(emptyList())
+        lstYoutubeResults.visibility = View.GONE
+        rowYoutubeResult.visibility = View.GONE
+        progressYoutube.visibility = View.VISIBLE
+        progressYoutube.progress = 0
+        setYtStatus(getString(R.string.yt_searching), Ui.AMBER)
+        hideKeyboard()
+        Thread({
+            var items: List<VideoItem>? = null
+            var err: String? = null
+            try {
+                items = YouTubeSearch.search(query)
+            } catch (t: Throwable) {
+                err = t.message ?: t.javaClass.simpleName
+            }
+            val got = items
+            val e = err
+            main.post {
+                if (ytSearchToken !== token || isFinishing || isDestroyed) return@post
+                ytSearching = false
+                progressYoutube.visibility = View.GONE
+                if (got != null) {
+                    ytResults = got
+                    ytAdapter.replace(got)
+                    if (got.isEmpty()) {
+                        lstYoutubeResults.visibility = View.GONE
+                        setYtStatus(getString(R.string.yt_search_none, query), Ui.AMBER)
+                    } else {
+                        lstYoutubeResults.visibility = View.VISIBLE
+                        setYtStatus(getString(R.string.yt_search_results, query, got.size), Ui.SKY)
+                        rootScroll.post { rootScroll.smoothScrollTo(0, cardYoutube.top) }
+                    }
+                } else {
+                    lstYoutubeResults.visibility = View.GONE
+                    setYtStatus(getString(R.string.yt_search_failed, e ?: "network error"), Ui.AMBER)
+                }
+            }
+        }, "nava-yt-search").start()
+    }
+
+    /** Tapping a search result: translate its captions right away and open the player when ready. */
+    private fun onYoutubeResultPicked(position: Int) {
+        val item = ytResults.getOrNull(position) ?: return
+        if (ytBusy || ytSearching) return
+        val url = "https://www.youtube.com/watch?v=${item.videoId}"
+        edtYoutubeUrl.setText(url)
+        edtYoutubeUrl.setSelection(edtYoutubeUrl.text.length)
+        startYoutubeTranslation(item.videoId, autoOpen = true)
+    }
+
+    private fun startYoutubeTranslation(videoIdOverride: String? = null, autoOpen: Boolean = false) {
+        if (ytBusy || ytSearching) return
+        val input = edtYoutubeUrl.text?.toString()?.trim().orEmpty()
+        val videoId = videoIdOverride ?: YouTubeCaptions.extractVideoId(input)
         if (videoId == null) {
             progressYoutube.visibility = View.VISIBLE
             progressYoutube.progress = 0
             rowYoutubeResult.visibility = View.GONE
-            setYtStatus(getString(R.string.yt_invalid), Ui.AMBER)
+            setYtStatus(
+                getString(if (input.isEmpty()) R.string.yt_empty_input else R.string.yt_invalid),
+                Ui.AMBER
+            )
             return
         }
         val target = AppPrefs.translateTo(this)
         ytBusy = true
         ytResult = null
+        ytOpenWhenReady = autoOpen
         rowYoutubeResult.visibility = View.GONE
         progressYoutube.visibility = View.VISIBLE
         progressYoutube.progress = 0
@@ -1030,7 +1147,12 @@ class MainActivity : Activity() {
                 ytBusy = false
                 if (res != null) {
                     applyYtResult(res, true)
+                    if (ytOpenWhenReady) {
+                        ytOpenWhenReady = false
+                        openYouTubePlayer()
+                    }
                 } else {
+                    ytOpenWhenReady = false
                     progressYoutube.progress = 0
                     rowYoutubeResult.visibility = View.GONE
                     setYtStatus(err ?: "Could not translate this video", Ui.AMBER)
@@ -1045,6 +1167,32 @@ class MainActivity : Activity() {
             startActivity(Intent(this, YouTubePlayerActivity::class.java).putExtra("videoId", r.videoId))
         } catch (t: Throwable) {
             Toast.makeText(this, "Could not open video: ${t.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private inner class YtResultsAdapter : BaseAdapter() {
+        private var items: List<VideoItem> = emptyList()
+
+        fun replace(list: List<VideoItem>) {
+            items = list
+            notifyDataSetChanged()
+        }
+
+        override fun getCount(): Int = items.size
+        override fun getItem(position: Int): Any = items[position]
+        override fun getItemId(position: Int): Long = position.toLong()
+
+        override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
+            val v = convertView
+                ?: LayoutInflater.from(this@MainActivity).inflate(R.layout.item_yt_result, parent, false)
+            val item = items[position]
+            YouTubeThumbs.load(item.videoId, v.findViewById<ImageView>(R.id.imgYtThumb))
+            v.findViewById<TextView>(R.id.txtYtTitle).text = item.title
+            val meta = listOf(item.channel, item.duration, item.views)
+                .filter { it.isNotBlank() }
+                .joinToString(" · ")
+            v.findViewById<TextView>(R.id.txtYtMeta).text = meta
+            return v
         }
     }
 

@@ -4,6 +4,7 @@ mod audio;
 mod engine;
 mod history;
 mod hook;
+mod json;
 mod localtr;
 mod loopback;
 mod paste;
@@ -14,6 +15,7 @@ mod ui;
 mod update;
 mod util;
 mod youtube;
+mod ytsearch;
 
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};

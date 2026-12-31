@@ -553,7 +553,7 @@ object YouTubeCaptions {
     // HTTP (HttpURLConnection with browser-like headers)
     // -----------------------------------------------------------------------
 
-    private fun http(
+    internal fun http(
         url: String,
         method: String,
         headers: Map<String, String>,

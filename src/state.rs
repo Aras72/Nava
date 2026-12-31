@@ -264,6 +264,10 @@ pub struct AppState {
     pub yt_target: String,
     /// Last YouTube link typed / pasted in the YouTube view.
     pub yt_url: String,
+    /// Direct YouTube search (no API key): running flag, latest results and last error.
+    pub yt_searching: bool,
+    pub yt_results: Vec<crate::ytsearch::VideoResult>,
+    pub yt_search_error: String,
     pub rev: u64,
 }
 
@@ -304,6 +308,9 @@ impl AppState {
             yt_video_id: String::new(),
             yt_target: String::new(),
             yt_url: String::new(),
+            yt_searching: false,
+            yt_results: Vec::new(),
+            yt_search_error: String::new(),
             rev: 0,
         }
     }
