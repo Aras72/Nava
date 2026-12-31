@@ -20,15 +20,11 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.LayoutInflater
 import android.view.View
-import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.inputmethod.InputMethodManager
-import android.widget.BaseAdapter
 import android.widget.EditText
-import android.widget.ImageView
 import android.widget.LinearLayout
-import android.widget.ListView
 import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
@@ -84,7 +80,7 @@ class MainActivity : Activity() {
     private lateinit var txtYoutubeStatus: TextView
     private lateinit var rowYoutubeResult: LinearLayout
     private lateinit var cardYoutube: View
-    private lateinit var lstYoutubeResults: ListView
+    private lateinit var boxYoutubeResults: LinearLayout
 
     private val main = Handler(Looper.getMainLooper())
     @Volatile
@@ -98,7 +94,6 @@ class MainActivity : Activity() {
     private var ytSearchToken = Any()
     private var ytResults: List<VideoItem> = emptyList()
     private var ytOpenWhenReady = false
-    private lateinit var ytAdapter: YtResultsAdapter
 
     // In-app updater state
     private var latestRelease: AndroidRelease? = null
@@ -149,9 +144,6 @@ class MainActivity : Activity() {
         btnYoutubeTranslate.setOnClickListener { onYoutubeAction() }
         btnYoutubeOpen.setOnClickListener { openYouTubePlayer() }
         btnYoutubeShare.setOnClickListener { shareYouTubeSrt() }
-        ytAdapter = YtResultsAdapter()
-        lstYoutubeResults.adapter = ytAdapter
-        lstYoutubeResults.setOnItemClickListener { _, _, position, _ -> onYoutubeResultPicked(position) }
         edtYoutubeUrl.setOnEditorActionListener { _, _, _ ->
             onYoutubeAction()
             true
@@ -224,7 +216,7 @@ class MainActivity : Activity() {
         txtYoutubeStatus = findViewById(R.id.txtYoutubeStatus)
         rowYoutubeResult = findViewById(R.id.rowYoutubeResult)
         cardYoutube = findViewById(R.id.cardYoutube)
-        lstYoutubeResults = findViewById(R.id.lstYoutubeResults)
+        boxYoutubeResults = findViewById(R.id.boxYoutubeResults)
     }
 
     // -----------------------------------------------------------------------
@@ -992,8 +984,8 @@ class MainActivity : Activity() {
         ytSearching = true
         ytOpenWhenReady = false
         ytResults = emptyList()
-        ytAdapter.replace(emptyList())
-        lstYoutubeResults.visibility = View.GONE
+        boxYoutubeResults.removeAllViews()
+        boxYoutubeResults.visibility = View.GONE
         rowYoutubeResult.visibility = View.GONE
         progressYoutube.visibility = View.VISIBLE
         progressYoutube.progress = 0
@@ -1015,21 +1007,56 @@ class MainActivity : Activity() {
                 progressYoutube.visibility = View.GONE
                 if (got != null) {
                     ytResults = got
-                    ytAdapter.replace(got)
+                    renderYoutubeResults(got)
                     if (got.isEmpty()) {
-                        lstYoutubeResults.visibility = View.GONE
+                        boxYoutubeResults.visibility = View.GONE
                         setYtStatus(getString(R.string.yt_search_none, query), Ui.AMBER)
                     } else {
-                        lstYoutubeResults.visibility = View.VISIBLE
                         setYtStatus(getString(R.string.yt_search_results, query, got.size), Ui.SKY)
                         rootScroll.post { rootScroll.smoothScrollTo(0, cardYoutube.top) }
                     }
                 } else {
-                    lstYoutubeResults.visibility = View.GONE
+                    boxYoutubeResults.removeAllViews()
+                    boxYoutubeResults.visibility = View.GONE
                     setYtStatus(getString(R.string.yt_search_failed, e ?: "network error"), Ui.AMBER)
                 }
             }
         }, "nava-yt-search").start()
+    }
+
+    /**
+     * Renders every search result as its own dark-glass card inside [boxYoutubeResults].
+     *
+     * The container is a plain vertical LinearLayout that lives directly in the root ScrollView
+     * (replacing the old fixed-height nested ListView, which cut the list off at 4-5 rows and
+     * swallowed vertical drags). With wrap_content height the main ScrollView scrolls through
+     * all results — however many YouTube returned — with native touch scrolling.
+     */
+    private fun renderYoutubeResults(items: List<VideoItem>) {
+        boxYoutubeResults.removeAllViews()
+        if (items.isEmpty()) {
+            boxYoutubeResults.visibility = View.GONE
+            return
+        }
+        val inflater = LayoutInflater.from(this)
+        for ((index, item) in items.withIndex()) {
+            val row = inflater.inflate(R.layout.item_yt_result, boxYoutubeResults, false)
+            row.findViewById<TextView>(R.id.txtYtTitle).text = item.title
+            val meta = listOf(item.channel, item.duration, item.views)
+                .filter { it.isNotBlank() }
+                .joinToString(" · ")
+            row.findViewById<TextView>(R.id.txtYtMeta).text = meta
+            YouTubeThumbs.load(item.videoId, row.findViewById(R.id.imgYtThumb))
+            val lp = row.layoutParams as? LinearLayout.LayoutParams
+                ?: LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+            lp.width = LinearLayout.LayoutParams.MATCH_PARENT
+            lp.height = LinearLayout.LayoutParams.WRAP_CONTENT
+            lp.bottomMargin = if (index == items.lastIndex) 0 else dp(6f)
+            row.layoutParams = lp
+            row.setOnClickListener { onYoutubeResultPicked(index) }
+            boxYoutubeResults.addView(row)
+        }
+        boxYoutubeResults.visibility = View.VISIBLE
     }
 
     /** Tapping a search result: translate its captions right away and open the player when ready. */
@@ -1167,32 +1194,6 @@ class MainActivity : Activity() {
             startActivity(Intent(this, YouTubePlayerActivity::class.java).putExtra("videoId", r.videoId))
         } catch (t: Throwable) {
             Toast.makeText(this, "Could not open video: ${t.message}", Toast.LENGTH_LONG).show()
-        }
-    }
-
-    private inner class YtResultsAdapter : BaseAdapter() {
-        private var items: List<VideoItem> = emptyList()
-
-        fun replace(list: List<VideoItem>) {
-            items = list
-            notifyDataSetChanged()
-        }
-
-        override fun getCount(): Int = items.size
-        override fun getItem(position: Int): Any = items[position]
-        override fun getItemId(position: Int): Long = position.toLong()
-
-        override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
-            val v = convertView
-                ?: LayoutInflater.from(this@MainActivity).inflate(R.layout.item_yt_result, parent, false)
-            val item = items[position]
-            YouTubeThumbs.load(item.videoId, v.findViewById<ImageView>(R.id.imgYtThumb))
-            v.findViewById<TextView>(R.id.txtYtTitle).text = item.title
-            val meta = listOf(item.channel, item.duration, item.views)
-                .filter { it.isNotBlank() }
-                .joinToString(" · ")
-            v.findViewById<TextView>(R.id.txtYtMeta).text = meta
-            return v
         }
     }
 

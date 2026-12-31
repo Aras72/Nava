@@ -239,18 +239,19 @@
                 android:layout_marginTop="6dp"
                 android:text="@string/yt_idle" />
 
-            <ListView
-                android:id="@+id/lstYoutubeResults"
+            <!-- Search results: plain vertical LinearLayout inside the root ScrollView.
+                 A nested ListView here collapsed to ~4 rows and stole vertical touch events
+                 from the ScrollView, so results past the 4th were unreachable (fixed in 1.2.1).
+                 Adding every result row to this container lets the main ScrollView scroll
+                 through the whole list natively. Rows are added in code by
+                 MainActivity.renderYoutubeResults(). -->
+            <LinearLayout
+                android:id="@+id/boxYoutubeResults"
                 android:layout_width="match_parent"
-                android:layout_height="340dp"
+                android:layout_height="wrap_content"
                 android:layout_marginTop="8dp"
-                android:clipToPadding="false"
-                android:divider="@android:color/transparent"
-                android:dividerHeight="6dp"
-                android:listSelector="@android:color/transparent"
-                android:scrollbars="none"
-                android:visibility="gone"
-                tools:ignore="NestedScrolling" />
+                android:orientation="vertical"
+                android:visibility="gone" />
 
             <LinearLayout
                 android:id="@+id/rowYoutubeResult"
