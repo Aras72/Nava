@@ -29,4 +29,17 @@ object TvGrid {
         val inner = (cardWidthPx - horizontalPadPx * 2).coerceAtLeast(1)
         return (inner * 9 / 16).coerceAtLeast(1)
     }
+
+    /**
+     * Vertical distance to smooth-scroll so the selected card is fully inside the padded viewport.
+     * Positive scrolls down (content moves up), negative scrolls up; 0 means it is already visible.
+     */
+    fun revealDistance(cardTop: Int, cardBottom: Int, viewportTop: Int, viewportBottom: Int): Int {
+        if (cardBottom <= cardTop || viewportBottom <= viewportTop) return 0
+        return when {
+            cardTop < viewportTop -> cardTop - viewportTop
+            cardBottom > viewportBottom -> cardBottom - viewportBottom
+            else -> 0
+        }
+    }
 }

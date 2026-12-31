@@ -7,7 +7,7 @@ same repository and does not touch their code.
 - **No microphone, no speech-to-text, no `RECORD_AUDIO`, no tinyasr / tinytranslate native
   libraries, no MediaProjection / AudioPlaybackCapture, no Accessibility service, no floating
   window.** Only dependency: `com.google.zxing:core` (pure-Java QR encoder, ~250 KB).
-- **minSdk 24 · targetSdk 35 · versionName 1.0.1 (versionCode 2)**
+- **minSdk 24 · targetSdk 35 · versionName 1.0.2 (versionCode 3)**
 - Leanback is optional (`android.software.leanback` + `android.hardware.touchscreen`
   `required="false"`), so it installs on any Android TV box or phone; the manifest has both
   `LEANBACK_LAUNCHER` and `LAUNCHER` filters, a full-bleed high-resolution 320×180 dp TV banner
@@ -30,6 +30,10 @@ same repository and does not touch their code.
    2-thread `LruCache` loader. When results arrive the QR card collapses, the grid expands to the
    full width (adaptive 2–5 columns via `GridView.STRETCH_COLUMN_WIDTH` — `NO_STRETCH` without a
    `columnWidth` measured every card 0 px wide in 1.0.0) and the first card takes focus.
+   In 1.0.2 the GridView itself owns focus/selection (cards are no longer focusable children),
+   so D-pad and air-mouse scrolling reach every result row; the selected card keeps the mint rim,
+   and a 28 dp bottom padding/clipToPadding=false plus smooth reveal keeps the focused row clear
+   of the viewport edge.
 
 ## Subtitles, translation, playback
 
@@ -89,7 +93,7 @@ sideload fine.
 ## Install on the TV
 
 ```bash
-adb install -r NavaTV-v1.0.1.apk
+adb install -r NavaTV-v1.0.2.apk
 ```
 
 Or copy the APK to the TV and open it with a file manager. The app appears in the Android TV

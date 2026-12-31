@@ -27,6 +27,7 @@ import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.AbsListView
+import android.widget.AdapterView
 import android.widget.BaseAdapter
 import android.widget.EditText
 import android.widget.FrameLayout
@@ -84,6 +85,7 @@ class MainActivity : Activity() {
 
     private val adapter = VideoAdapter()
     private var results: List<VideoItem> = emptyList()
+    private var selectedResultPosition = 0
     private var searchToken: Any? = null
     private var lastQuery = ""
     private var lastResult: YouTubeStore.Result? = null
@@ -354,11 +356,30 @@ class MainActivity : Activity() {
         grid.horizontalSpacing = dp(12f)
         grid.verticalSpacing = dp(12f)
         grid.selector = ColorDrawable(Color.TRANSPARENT)
-        grid.setPadding(0, dp(2f), 0, dp(10f))
+        // Extra bottom padding + clipToPadding=false gives the last visible row breathing room
+        // when the grid scrolls to the end.
+        grid.setPadding(0, dp(4f), 0, dp(28f))
         grid.clipToPadding = false
         grid.clipChildren = false
         grid.isVerticalScrollBarEnabled = false
-        grid.descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
+        // Let the GridView own focus + selection. Focusable child cards bypass AbsListView's
+        // D-pad selection/scroll path, leaving rows below the viewport unreachable (tv-v1.0.2).
+        grid.isFocusable = true
+        grid.isFocusableInTouchMode = true
+        grid.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
+        grid.setOnItemSelectedListener(object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                selectedResultPosition = position
+                syncResultHighlight()
+                grid.post { if (position == selectedResultPosition) revealSelectedResult(position) }
+            }
+
+            override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+        })
+        grid.setOnItemClickListener(AdapterView.OnItemClickListener { _, _, position, _ ->
+            results.getOrNull(position)?.let { onVideoPicked(it) }
+        })
+        grid.setOnFocusChangeListener { _, _ -> syncResultHighlight() }
         grid.adapter = adapter
         grid.visibility = View.GONE
         resultsArea.addView(
@@ -1219,23 +1240,54 @@ class MainActivity : Activity() {
         if (grid.numColumns != cols) grid.numColumns = cols
     }
 
+    private fun resultCardNormal(): Drawable = Ui.rounded(Ui.SURFACE, Ui.STROKE, 16f, this)
+
+    private fun resultCardSelected(): Drawable =
+        Ui.rounded(0xFF1E232B.toInt(), Ui.MINT, 16f, this, strokeDp = 2f)
+
+    private fun styleResultCard(card: View, selected: Boolean) {
+        card.background = if (selected) resultCardSelected() else resultCardNormal()
+    }
+
+    /** Repaints only attached cards so the GridView selection keeps the crisp mint rim. */
+    private fun syncResultHighlight() {
+        val active = grid.hasFocus()
+        for (i in 0 until grid.childCount) {
+            val child = grid.getChildAt(i) ?: continue
+            val position = (child.tag as? Int) ?: continue
+            styleResultCard(child, active && position == selectedResultPosition)
+        }
+    }
+
+    /** Smoothly nudges the grid if the selected row sits inside the padded edge margin. */
+    private fun revealSelectedResult(position: Int) {
+        if (grid.visibility != View.VISIBLE || grid.childCount == 0) return
+        val child = grid.getChildAt(position - grid.firstVisiblePosition)
+        if (child == null) {
+            grid.smoothScrollToPosition(position)
+            return
+        }
+        val distance = TvGrid.revealDistance(
+            cardTop = child.top,
+            cardBottom = child.bottom,
+            viewportTop = grid.paddingTop,
+            viewportBottom = grid.height - grid.paddingBottom
+        )
+        if (distance != 0) grid.smoothScrollBy(distance, 220)
+    }
+
     private fun focusFirstResult() {
         grid.post {
             if (grid.visibility != View.VISIBLE || isFinishing || isDestroyed) return@post
             grid.setSelection(0)
             grid.requestFocus()
-            grid.post {
-                // Make sure a real card has focus (not just the GridView) so D-pad navigation starts at item 0.
-                val f = grid.findFocus()
-                if ((f == null || f === grid) && grid.childCount > 0) {
-                    grid.getChildAt(0)?.requestFocus()
-                }
-            }
+            grid.post { revealSelectedResult(selectedResultPosition) }
         }
     }
 
     private fun applyResults(items: List<VideoItem>) {
         results = items
+        selectedResultPosition = 0
         if (items.isEmpty()) {
             adapter.notifyDataSetChanged()
             showResultsMessage("No results found. Try different words.")
@@ -1488,17 +1540,13 @@ class MainActivity : Activity() {
             card.setPadding(cardPad, cardPad, cardPad, dp(10f))
             card.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
             Ui.noClip(card)
-
-            val normal = Ui.rounded(Ui.SURFACE, Ui.STROKE, 16f, ctx)
-            val focused = Ui.rounded(0xFF1E232B.toInt(), Ui.MINT, 16f, ctx, strokeDp = 2f)
-            card.background = normal
-            card.isFocusable = true
-            card.isClickable = true
-            // Crisp focus highlight (border + lighter fill) — no scale transform, so a focused
-            // card can never be clipped by the GridView cell.
-            card.setOnFocusChangeListener { view, has ->
-                view.background = if (has) focused else normal
-            }
+            card.tag = position
+            // Cards are selected through GridView (never focusable children): the grid keeps
+            // D-pad focus and scrolls its own rows. The crisp mint rim is still painted on the
+            // selected card, with no scale transform so nothing can be clipped.
+            card.isFocusable = false
+            card.isClickable = false
+            styleResultCard(card, grid.hasFocus() && position == selectedResultPosition)
 
             val thumbFrame = FrameLayout(ctx)
             thumbFrame.layoutDirection = View.LAYOUT_DIRECTION_LTR
@@ -1548,7 +1596,6 @@ class MainActivity : Activity() {
             slp.topMargin = dp(4f)
             card.addView(sub, slp)
 
-            card.setOnClickListener { onVideoPicked(item) }
             return card
         }
     }

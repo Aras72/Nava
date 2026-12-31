@@ -53,6 +53,19 @@ class TvLayoutHelpersTest {
     }
 
     @Test
+    fun tvGrid_revealDistanceKeepsSelectedCardInsidePaddedViewport() {
+        // Below the padded bottom edge -> scroll down by the overflow.
+        assertEquals(36, TvGrid.revealDistance(700, 860, 4, 824))
+        // Above the top edge -> scroll up by the deficit (negative).
+        assertEquals(-20, TvGrid.revealDistance(-16, 150, 4, 824))
+        // Already fully visible with comfortable margin -> no scroll.
+        assertEquals(0, TvGrid.revealDistance(40, 300, 4, 824))
+        // Degenerate card/viewport sizes -> no scroll.
+        assertEquals(0, TvGrid.revealDistance(10, 10, 4, 824))
+        assertEquals(0, TvGrid.revealDistance(40, 300, 824, 4))
+    }
+
+    @Test
     fun subtitleLanguages_driveEveryLanguagePicker() {
         assertEquals(listOf("fa", "en", "tr"), SubtitleLanguages.CODES)
         assertEquals(SubtitleLanguages.CODES, AppPrefs.SUPPORTED)
