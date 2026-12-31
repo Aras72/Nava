@@ -11,7 +11,7 @@ object AppPrefs {
     private const val KEY_PROXY = "proxy_url"
     private const val DEFAULT_TRANSLATE_TO = "fa"
 
-    val SUPPORTED = listOf("fa", "en", "tr")
+    val SUPPORTED: List<String> get() = SubtitleLanguages.CODES
 
     fun get(ctx: Context): SharedPreferences =
         ctx.applicationContext.getSharedPreferences(NAME, Context.MODE_PRIVATE)
@@ -40,17 +40,7 @@ object AppPrefs {
         get(ctx).edit().putString(KEY_PROXY, url.trim()).apply()
     }
 
-    fun langLabel(code: String): String = when (code.trim().lowercase()) {
-        "fa" -> "Persian"
-        "en" -> "English"
-        "tr" -> "Turkish"
-        else -> code.trim().uppercase()
-    }
+    fun langLabel(code: String): String = SubtitleLanguages.englishLabel(code)
 
-    fun langNative(code: String): String = when (code.trim().lowercase()) {
-        "fa" -> "فارسی"
-        "en" -> "English"
-        "tr" -> "Türkçe"
-        else -> code.trim().uppercase()
-    }
+    fun langNative(code: String): String = SubtitleLanguages.nativeLabel(code)
 }

@@ -95,9 +95,16 @@ object Ui {
             gravity = Gravity.CENTER_VERTICAL
         }
 
+    /** Stops a parent from cutting off a focused child's highlight. */
+    fun noClip(v: android.view.ViewGroup) {
+        v.clipChildren = false
+        v.clipToPadding = false
+    }
+
     /**
-     * Applies the standard focus treatment used everywhere on TV: the focused control gets a mint
-     * rim (or brighter fill for primary buttons) and a small scale-up so D-pad focus is obvious.
+     * Applies the standard TV focus treatment: a crisp highlight (brighter fill + mint rim) with NO
+     * scale transform, so a focused control can never spill outside its frame or be clipped by a
+     * tight parent (the tv-v1.0.1 focus-clipping fix).
      */
     fun focusable(
         v: View,
@@ -108,10 +115,7 @@ object Ui {
         v.background = normal
         v.isFocusable = true
         v.isClickable = true
-        v.setOnFocusChangeListener { view, has ->
-            view.background = if (has) focused else normal
-            view.animate().scaleX(if (has) 1.035f else 1f).scaleY(if (has) 1.035f else 1f).setDuration(110).start()
-        }
+        v.setOnFocusChangeListener { view, has -> view.background = if (has) focused else normal }
     }
 
     fun styleButton(v: TextView, ctx: Context, primary: Boolean) {
@@ -119,13 +123,16 @@ object Ui {
         val focused: android.graphics.drawable.Drawable
         if (primary) {
             normal = rounded(MINT, MINT, 14f, ctx)
-            focused = rounded(MINT_SOFT, 0xFFFFFFFF.toInt(), 14f, ctx)
+            focused = rounded(MINT_SOFT, 0xFFFFFFFF.toInt(), 14f, ctx, strokeDp = 2f)
             v.setTextColor(MINT_DARK)
         } else {
             normal = rounded(SURFACE_2, STROKE, 14f, ctx)
-            focused = rounded(0xFF242A33.toInt(), MINT, 14f, ctx)
+            focused = rounded(0xFF242A33.toInt(), MINT, 14f, ctx, strokeDp = 2f)
             v.setTextColor(BONE)
         }
+        v.gravity = Gravity.CENTER
+        v.isSingleLine = true
+        v.minimumHeight = dp(ctx, 40f)
         focusable(v, ctx, normal, focused)
     }
 

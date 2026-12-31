@@ -55,9 +55,7 @@ class MainActivity : Activity() {
     private lateinit var root: FrameLayout
     private lateinit var contentWrap: FrameLayout
 
-    private lateinit var segFa: TextView
-    private lateinit var segEn: TextView
-    private lateinit var segTr: TextView
+    private val langPills = LinkedHashMap<String, TextView>()
     private lateinit var btnSettings: TextView
 
     private lateinit var imgQr: ImageView
@@ -72,14 +70,23 @@ class MainActivity : Activity() {
     private lateinit var grid: GridView
     private lateinit var txtStatus: TextView
 
+    private lateinit var leftCol: LinearLayout
+    private lateinit var rightCol: LinearLayout
+    private lateinit var resultsArea: FrameLayout
+    private var resultsExpanded = false
+
+    // overlays (dialogs) currently on screen, top = last
+    private val overlays = ArrayList<View>()
+    private val overlayReturnFocus = HashMap<View, View>()
+
+    private var updateBusy = false
+    private var updateCancelling: AtomicBoolean? = null
+
     private val adapter = VideoAdapter()
     private var results: List<VideoItem> = emptyList()
     private var searchToken: Any? = null
     private var lastQuery = ""
     private var lastResult: YouTubeStore.Result? = null
-
-    // overlays (dialogs) currently on screen, top = last
-    private val overlays = ArrayList<View>()
 
     private lateinit var progressOverlay: FrameLayout
     private lateinit var progressTitle: TextView
@@ -188,11 +195,15 @@ class MainActivity : Activity() {
         val header = LinearLayout(this)
         header.orientation = LinearLayout.HORIZONTAL
         header.gravity = Gravity.CENTER_VERTICAL
-        header.setPadding(dp(26f), dp(14f), dp(26f), dp(8f))
+        header.setPadding(dp(26f), dp(14f), dp(26f), dp(10f))
+        Ui.noClip(header)
 
         val logo = ImageView(this)
-        logo.setImageResource(R.mipmap.ic_launcher)
-        header.addView(logo, LinearLayout.LayoutParams(dp(38f), dp(38f)))
+        // High-res drawable-nodpi 512 px mark — razor sharp on a 4K TV (was the tiny mipmap icon).
+        logo.setImageResource(R.drawable.ic_nava_tv_logo)
+        logo.scaleType = ImageView.ScaleType.FIT_CENTER
+        logo.contentDescription = "Nava TV"
+        header.addView(logo, LinearLayout.LayoutParams(dp(40f), dp(40f)))
 
         val titleCol = LinearLayout(this)
         titleCol.orientation = LinearLayout.VERTICAL
@@ -206,16 +217,16 @@ class MainActivity : Activity() {
         header.addView(titleCol)
         header.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
 
-        segFa = makeLangPill("fa", "فارسی")
-        segEn = makeLangPill("en", "English")
-        segTr = makeLangPill("tr", "Türkçe")
-        header.addView(segFa, hMargin(0f, 0f))
-        header.addView(segEn, hMargin(8f, 0f))
-        header.addView(segTr, hMargin(8f, 0f))
+        // Language pills come from the shared SubtitleLanguages list (same list as Settings).
+        langPills.clear()
+        for (lang in SubtitleLanguages.ALL) {
+            val pill = makeLangPill(lang.code, lang.nativeLabel)
+            header.addView(pill, hMargin(if (langPills.isEmpty()) 0f else 8f, 0f))
+            langPills[lang.code] = pill
+        }
 
         btnSettings = Ui.tv(this, "Settings", 13.5f, Ui.BONE, 1)
-        btnSettings.gravity = Gravity.CENTER
-        btnSettings.setPadding(dp(16f), dp(9f), dp(16f), dp(9f))
+        btnSettings.setPadding(dp(18f), dp(10f), dp(18f), dp(10f))
         Ui.styleButton(btnSettings, this, false)
         btnSettings.setOnClickListener { openSettingsDialog() }
         header.addView(btnSettings, hMargin(16f, 0f))
@@ -232,8 +243,9 @@ class MainActivity : Activity() {
         body.setPadding(dp(26f), dp(6f), dp(26f), dp(4f))
 
         // Left column — QR "Send from phone" card
-        val leftCol = LinearLayout(this)
+        leftCol = LinearLayout(this)
         leftCol.orientation = LinearLayout.VERTICAL
+        Ui.noClip(leftCol)
 
         val qrCard = LinearLayout(this)
         qrCard.orientation = LinearLayout.VERTICAL
@@ -280,14 +292,16 @@ class MainActivity : Activity() {
         )
 
         // Right column — actions + results
-        val rightCol = LinearLayout(this)
+        rightCol = LinearLayout(this)
         rightCol.orientation = LinearLayout.VERTICAL
         rightCol.setPadding(dp(18f), 0, 0, 0)
+        Ui.noClip(rightCol)
 
         val actions = LinearLayout(this)
         actions.orientation = LinearLayout.HORIZONTAL
         actions.gravity = Gravity.CENTER_VERTICAL
         actions.layoutDirection = View.LAYOUT_DIRECTION_LTR
+        Ui.noClip(actions)
 
         btnSearch = makeButton("Search YouTube", true) { openSearchDialog() }
         actions.addView(btnSearch, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
@@ -313,7 +327,8 @@ class MainActivity : Activity() {
         rightCol.addView(txtContinueInfo, cilp)
 
         // results area (GridView + welcome/error message)
-        val resultsArea = FrameLayout(this)
+        resultsArea = FrameLayout(this)
+        Ui.noClip(resultsArea)
         val ralp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0)
         ralp.weight = 1f
         ralp.topMargin = dp(12f)
@@ -331,13 +346,17 @@ class MainActivity : Activity() {
         )
 
         grid = GridView(this)
-        grid.numColumns = 3
+        grid.numColumns = TvGrid.DEFAULT_COLUMNS
+        // CRITICAL (tv-v1.0.1): GridView.NO_STRETCH without a columnWidth keeps mColumnWidth at 0
+        // and measures every result card EXACTLY 0 px wide — the search results stayed invisible.
+        // STRETCH_COLUMN_WIDTH derives the column width from the grid's own width.
+        grid.stretchMode = GridView.STRETCH_COLUMN_WIDTH
         grid.horizontalSpacing = dp(12f)
         grid.verticalSpacing = dp(12f)
-        grid.stretchMode = GridView.NO_STRETCH
         grid.selector = ColorDrawable(Color.TRANSPARENT)
         grid.setPadding(0, dp(2f), 0, dp(10f))
         grid.clipToPadding = false
+        grid.clipChildren = false
         grid.isVerticalScrollBarEnabled = false
         grid.descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
         grid.adapter = adapter
@@ -381,12 +400,14 @@ class MainActivity : Activity() {
         progressOverlay.isFocusable = false
         progressOverlay.descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
         progressOverlay.visibility = View.GONE
+        Ui.noClip(progressOverlay)
 
         val pCard = LinearLayout(this)
         pCard.orientation = LinearLayout.VERTICAL
         pCard.gravity = Gravity.CENTER
         pCard.setPadding(dp(28f), dp(24f), dp(28f), dp(24f))
         pCard.background = Ui.rounded(Ui.SURFACE, 0xFF2E3540.toInt(), 20f, this)
+        Ui.noClip(pCard)
 
         progressTitle = Ui.tv(this, "Preparing subtitles", 18f, Ui.BONE, 2)
         progressTitle.gravity = Gravity.CENTER
@@ -411,8 +432,8 @@ class MainActivity : Activity() {
         pCard.addView(progressBar, pblp)
 
         btnCancelProgress = Ui.tv(this, "Cancel", 14f, Ui.BONE, 1)
-        btnCancelProgress.gravity = Gravity.CENTER
-        btnCancelProgress.setPadding(dp(26f), dp(9f), dp(26f), dp(9f))
+        btnCancelProgress.setPadding(dp(28f), dp(10f), dp(28f), dp(10f))
+        btnCancelProgress.minimumWidth = dp(128f)
         Ui.styleButton(btnCancelProgress, this, false)
         btnCancelProgress.setOnClickListener { cancelActiveTranslation() }
         val pclp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
@@ -422,7 +443,10 @@ class MainActivity : Activity() {
 
         progressOverlay.addView(
             pCard,
-            FrameLayout.LayoutParams(dp(520f), ViewGroup.LayoutParams.WRAP_CONTENT).apply { gravity = Gravity.CENTER }
+            FrameLayout.LayoutParams(
+                minOf(dp(520f), (resources.displayMetrics.widthPixels * 0.88f).toInt()),
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { gravity = Gravity.CENTER }
         )
         root.addView(
             progressOverlay,
@@ -443,10 +467,9 @@ class MainActivity : Activity() {
             rightMargin = dp(rightDp)
         }
 
-    private fun makeButton(label: String, primary: Boolean, onClick: () -> Unit): TextView {
+    private fun makeButton(label: String, primary: Boolean, hPadDp: Float = 18f, onClick: () -> Unit): TextView {
         val v = Ui.tv(this, label, 14f, if (primary) Ui.MINT_DARK else Ui.BONE, 1)
-        v.gravity = Gravity.CENTER
-        v.setPadding(dp(20f), dp(11f), dp(20f), dp(11f))
+        v.setPadding(dp(hPadDp), dp(10f), dp(hPadDp), dp(10f))
         Ui.styleButton(v, this, primary)
         v.setOnClickListener { onClick() }
         return v
@@ -454,8 +477,8 @@ class MainActivity : Activity() {
 
     private fun makeLangPill(lang: String, label: String): TextView {
         val v = Ui.tv(this, label, 13f, Ui.BONE, 1)
-        v.gravity = Gravity.CENTER
-        v.setPadding(dp(14f), dp(8f), dp(14f), dp(8f))
+        v.setPadding(dp(14f), dp(7f), dp(14f), dp(7f))
+        v.minimumHeight = dp(36f)
         v.setOnClickListener { setTargetLang(lang) }
         return v
     }
@@ -465,27 +488,22 @@ class MainActivity : Activity() {
         val focused: Drawable
         if (selected) {
             normal = Ui.rounded(0x269FE3C2, 0xB39FE3C2.toInt(), 12f, this)
-            focused = Ui.rounded(0x3D9FE3C2, Ui.MINT, 12f, this)
+            focused = Ui.rounded(0x3D9FE3C2, Ui.MINT, 12f, this, strokeDp = 2f)
             v.setTextColor(Ui.MINT)
         } else {
             normal = Ui.rounded(Ui.SURFACE_2, Ui.STROKE, 12f, this)
-            focused = Ui.rounded(0xFF242A33.toInt(), Ui.MINT, 12f, this)
+            focused = Ui.rounded(0xFF242A33.toInt(), Ui.MINT, 12f, this, strokeDp = 2f)
             v.setTextColor(Ui.BONE)
         }
         v.background = if (v.isFocused) focused else normal
         v.isFocusable = true
         v.isClickable = true
-        v.setOnFocusChangeListener { view, has ->
-            view.background = if (has) focused else normal
-            view.animate().scaleX(if (has) 1.05f else 1f).scaleY(if (has) 1.05f else 1f).setDuration(110).start()
-        }
+        v.setOnFocusChangeListener { view, has -> view.background = if (has) focused else normal }
     }
 
     private fun refreshLangUi() {
         val cur = AppPrefs.translateTo(this)
-        styleLangPill(segFa, cur == "fa")
-        styleLangPill(segEn, cur == "en")
-        styleLangPill(segTr, cur == "tr")
+        for ((code, pill) in langPills) styleLangPill(pill, code == cur)
     }
 
     private fun setTargetLang(lang: String) {
@@ -496,6 +514,7 @@ class MainActivity : Activity() {
 
     private fun showWelcome() {
         if (results.isNotEmpty()) return
+        setResultsExpanded(false)
         txtResultsEmpty.text = "Search YouTube, paste a link,\nor send one from your phone.\n\nPick a video — Nava TV fetches its captions,\ntranslates them into your language and plays it\nwith synced Vazirmatn subtitles."
         txtResultsEmpty.visibility = View.VISIBLE
         grid.visibility = View.GONE
@@ -540,11 +559,13 @@ class MainActivity : Activity() {
         overlay.isClickable = true
         overlay.isFocusable = false
         overlay.descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
+        Ui.noClip(overlay)
         val w = minOf(dp(widthDp), (resources.displayMetrics.widthPixels * 0.88f).toInt())
         overlay.addView(
             card,
             FrameLayout.LayoutParams(w, ViewGroup.LayoutParams.WRAP_CONTENT).apply { gravity = Gravity.CENTER }
         )
+        currentFocus?.let { if (it !== root) overlayReturnFocus[overlay] = it }
         root.addView(
             overlay,
             FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
@@ -570,17 +591,21 @@ class MainActivity : Activity() {
     private fun removeOverlay(overlay: View) {
         hideKeyboard()
         overlays.remove(overlay)
+        val back = overlayReturnFocus.remove(overlay)
         try {
             root.removeView(overlay)
         } catch (_: Throwable) {
         }
         syncContentFocus()
+        if (back != null && back.isAttachedToWindow && back.isShown && back.isFocusable && back.visibility == View.VISIBLE) {
+            back.requestFocus()
+        }
     }
 
     private fun dismissTopOverlay(): Boolean {
         val top = overlays.lastOrNull() ?: return false
         removeOverlay(top)
-        btnSearch.requestFocus()
+        if (currentFocus == null) btnSearch.requestFocus()
         return true
     }
 
@@ -589,6 +614,7 @@ class MainActivity : Activity() {
         setPadding(dp(24f), dp(22f), dp(24f), dp(22f))
         background = Ui.rounded(Ui.SURFACE, 0xFF2E3540.toInt(), 20f, this@MainActivity)
         layoutDirection = View.LAYOUT_DIRECTION_LTR
+        Ui.noClip(this)
     }
 
     private fun dialogTitle(text: String): TextView = Ui.tv(this, text, 18f, Ui.BONE, 2).apply {
@@ -636,23 +662,28 @@ class MainActivity : Activity() {
         return e
     }
 
-    private fun dialogButtons(cancelLabel: String, okLabel: String, onCancel: () -> Unit, onOk: () -> Unit): LinearLayout {
+    private fun dialogButtons(
+        cancelLabel: String,
+        okLabel: String,
+        onCancel: () -> Unit,
+        onOk: () -> Unit,
+        leading: View? = null
+    ): LinearLayout {
         val row = LinearLayout(this)
         row.orientation = LinearLayout.HORIZONTAL
-        row.gravity = Gravity.END or Gravity.CENTER_VERTICAL
+        row.gravity = Gravity.CENTER_VERTICAL
         row.layoutDirection = View.LAYOUT_DIRECTION_LTR
-        val cancel = Ui.tv(this, cancelLabel, 14f, Ui.BONE, 1)
-        cancel.gravity = Gravity.CENTER
-        cancel.setPadding(dp(20f), dp(10f), dp(20f), dp(10f))
-        Ui.styleButton(cancel, this, false)
-        cancel.setOnClickListener { onCancel() }
-        row.addView(cancel)
-        val ok = Ui.tv(this, okLabel, 14f, Ui.MINT_DARK, 1)
-        ok.gravity = Gravity.CENTER
-        ok.setPadding(dp(24f), dp(10f), dp(24f), dp(10f))
-        Ui.styleButton(ok, this, true)
-        ok.setOnClickListener { onOk() }
-        row.addView(ok, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(10f) })
+        Ui.noClip(row)
+        if (leading != null) {
+            row.addView(leading)
+        }
+        row.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+        val cancel = makeButton(cancelLabel, false, onClick = onCancel)
+        row.addView(cancel, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            rightMargin = dp(10f)
+        })
+        val ok = makeButton(okLabel, true, 22f, onOk)
+        row.addView(ok, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         return row
     }
 
@@ -697,24 +728,46 @@ class MainActivity : Activity() {
         card.addView(dialogTitle(title))
         val body = Ui.tv(this, message, 14f, Ui.SILVER, 0)
         body.setLineSpacing(0f, 1.4f)
-        body.maxLines = 8
+        body.maxLines = 10
         body.ellipsize = TextUtils.TruncateAt.END
         val blp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         blp.topMargin = dp(12f)
         card.addView(body, blp)
-        val ok = Ui.tv(this, "OK", 14f, Ui.MINT_DARK, 1)
-        ok.gravity = Gravity.CENTER
-        ok.setPadding(dp(28f), dp(10f), dp(28f), dp(10f))
-        Ui.styleButton(ok, this, true)
+        lateinit var overlay: View
+        val ok = makeButton("OK", true, 28f) {
+            removeOverlay(overlay)
+            if (currentFocus == null) btnSearch.requestFocus()
+        }
         val olp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         olp.topMargin = dp(18f)
         olp.gravity = Gravity.CENTER_HORIZONTAL
         card.addView(ok, olp)
-        val overlay = showCardOverlay(card, 520f, ok)
-        ok.setOnClickListener {
+        overlay = showCardOverlay(card, 540f, ok)
+    }
+
+    private fun showConfirmDialog(
+        title: String,
+        message: String,
+        okLabel: String,
+        cancelLabel: String,
+        onOk: () -> Unit
+    ) {
+        val card = dialogCard()
+        card.addView(dialogTitle(title))
+        val body = Ui.tv(this, message, 14f, Ui.SILVER, 0)
+        body.setLineSpacing(0f, 1.4f)
+        val blp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        blp.topMargin = dp(12f)
+        card.addView(body, blp)
+        lateinit var overlay: View
+        val row = dialogButtons(cancelLabel, okLabel, { removeOverlay(overlay) }, {
             removeOverlay(overlay)
-            btnSearch.requestFocus()
-        }
+            onOk()
+        })
+        val rlp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        rlp.topMargin = dp(18f)
+        card.addView(row, rlp)
+        overlay = showCardOverlay(card, 560f, null)
     }
 
     private fun openSearchDialog() {
@@ -848,22 +901,28 @@ class MainActivity : Activity() {
         llp.topMargin = dp(14f)
         card.addView(langLbl, llp)
 
-        val langRow = LinearLayout(this)
-        langRow.orientation = LinearLayout.HORIZONTAL
+        val langRow = FlowLayout(this)
         langRow.layoutDirection = View.LAYOUT_DIRECTION_LTR
+        langRow.horizontalSpacing = dp(10f)
+        langRow.verticalSpacing = dp(10f)
+        Ui.noClip(langRow)
         val mLocal = ArrayList<Pair<String, TextView>>()
-        for ((code, label) in listOf("fa" to "فارسی", "en" to "English", "tr" to "Türkçe")) {
-            val b = Ui.tv(this, label, 13.5f, Ui.BONE, 1)
-            b.gravity = Gravity.CENTER
-            b.setPadding(dp(18f), dp(9f), dp(18f), dp(9f))
+        // Compact, wrapping chips driven by SubtitleLanguages.ALL: adding a language later is a
+        // single list entry, and the FlowLayout wraps extra chips onto another row.
+        for (lang in SubtitleLanguages.ALL) {
+            val b = Ui.tv(this, lang.nativeLabel, 13f, Ui.BONE, 1)
+            b.setPadding(dp(16f), dp(8f), dp(16f), dp(8f))
+            b.minimumWidth = dp(92f)
+            b.minimumHeight = dp(36f)
             b.setOnClickListener {
-                setTargetLang(code)
+                setTargetLang(lang.code)
                 for ((c, v) in mLocal) styleLangPill(v, c == AppPrefs.translateTo(this@MainActivity))
             }
-            langRow.addView(b, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                rightMargin = if (code != "tr") dp(8f) else 0
-            })
-            mLocal.add(Pair(code, b))
+            langRow.addView(
+                b,
+                ViewGroup.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            )
+            mLocal.add(Pair(lang.code, b))
         }
         for ((c, v) in mLocal) styleLangPill(v, c == AppPrefs.translateTo(this))
         val lrlp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
@@ -923,12 +982,176 @@ class MainActivity : Activity() {
             updateStatus("Settings saved")
             btnSettings.requestFocus()
         }
-        val buttons = dialogButtons("Cancel", "Save", { dismissTopOverlay() }, { save() })
+        val versionName = TvUpdater.currentVersion(this)
+        val updStatus = Ui.tv(this, "", 11.5f, Ui.MUTED, 0)
+        updStatus.setLineSpacing(0f, 1.3f)
+        updStatus.visibility = View.GONE
+        val uslp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        uslp.topMargin = dp(8f)
+        card.addView(updStatus, uslp)
+
+        val checkBtn = makeButton("Check for updates", false, 14f) {
+            startUpdateCheck(versionName, updStatus)
+        }
+        val verLbl = Ui.tv(this, "v$versionName", 11.5f, Ui.MUTED, 0)
+        val lead = LinearLayout(this)
+        lead.orientation = LinearLayout.HORIZONTAL
+        lead.gravity = Gravity.CENTER_VERTICAL
+        lead.layoutDirection = View.LAYOUT_DIRECTION_LTR
+        Ui.noClip(lead)
+        lead.addView(checkBtn)
+        lead.addView(
+            verLbl,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                leftMargin = dp(10f)
+            }
+        )
+
+        val buttons = dialogButtons("Cancel", "Save", { dismissTopOverlay() }, { save() }, leading = lead)
         val blp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         blp.topMargin = dp(16f)
         card.addView(buttons, blp)
-        overlay = showCardOverlay(card, 680f, edtKey)
-        showKeyboard(edtKey)
+        // Open with focus on the first language chip — do not pop the TV keyboard on open.
+        overlay = showCardOverlay(card, 680f, mLocal.firstOrNull()?.second ?: checkBtn)
+    }
+
+    // -----------------------------------------------------------------------
+    // In-app updater (Check for updates in Settings)
+    // -----------------------------------------------------------------------
+
+    private fun startUpdateCheck(versionName: String, status: TextView) {
+        if (updateBusy) return
+        updateBusy = true
+        status.visibility = View.VISIBLE
+        status.setTextColor(Ui.MUTED)
+        status.text = "Checking for updates…"
+        // Continue through the optional proxy from Net.configure (already set after Save).
+        Net.configure(AppPrefs.proxyUrl(this))
+        Thread({
+            val res = TvUpdater.checkForUpdate(versionName)
+            main.post {
+                updateBusy = false
+                if (isFinishing || isDestroyed || !status.isAttachedToWindow) return@post
+                when (res) {
+                    is TvUpdateCheck.UpToDate -> {
+                        status.setTextColor(Ui.MINT)
+                        status.text = "You're on the latest version (v$versionName)."
+                    }
+                    is TvUpdateCheck.Failed -> {
+                        status.setTextColor(Ui.AMBER)
+                        status.text = res.message
+                    }
+                    is TvUpdateCheck.Available -> {
+                        status.setTextColor(Ui.MINT)
+                        status.text = "Update available: v${res.release.version}"
+                        promptUpdate(res.release, versionName)
+                    }
+                }
+            }
+        }, "nava-tv-update-check").start()
+    }
+
+    private fun promptUpdate(release: TvRelease, installed: String) {
+        val message = "Nava TV v${release.version} is available (installed: v$installed).\n\n" +
+            "Download the APK and open Android's installer?"
+        showConfirmDialog("Update available", message, "Install update", "Later") {
+            startUpdateDownload(release)
+        }
+    }
+
+    private fun startUpdateDownload(release: TvRelease) {
+        if (updateCancelling != null) return
+        val cancel = AtomicBoolean(false)
+        updateCancelling = cancel
+
+        val card = dialogCard()
+        card.addView(dialogTitle("Updating Nava TV"))
+        val status = Ui.tv(this, "Downloading v${release.version}… 0%", 13.5f, Ui.SILVER, 0)
+        status.setLineSpacing(0f, 1.3f)
+        val slp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        slp.topMargin = dp(10f)
+        card.addView(status, slp)
+        val bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal)
+        bar.max = 100
+        bar.progress = 0
+        bar.progressTintList = ColorStateList.valueOf(Ui.MINT)
+        bar.progressBackgroundTintList = ColorStateList.valueOf(0xFF262B33.toInt())
+        val bblp = LinearLayout.LayoutParams(dp(400f), dp(6f))
+        bblp.topMargin = dp(16f)
+        bblp.gravity = Gravity.CENTER_HORIZONTAL
+        card.addView(bar, bblp)
+
+        lateinit var overlay: View
+        val cancelBtn = makeButton("Cancel", false, 26f) {
+            cancel.set(true)
+            updateCancelling = null
+            removeOverlay(overlay)
+        }
+        val cblp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        cblp.topMargin = dp(18f)
+        cblp.gravity = Gravity.CENTER_HORIZONTAL
+        card.addView(cancelBtn, cblp)
+        overlay = showCardOverlay(card, 520f, cancelBtn)
+
+        Thread({
+            var file: java.io.File? = null
+            var errMsg: String? = null
+            try {
+                file = TvUpdater.downloadApk(this, release, { cancel.get() }) { pct ->
+                    main.post {
+                        if (cancel.get() || isFinishing || isDestroyed) return@post
+                        bar.progress = pct
+                        status.text = "Downloading v${release.version}… $pct%"
+                    }
+                }
+            } catch (_: TvDownloadCancelled) {
+                // user pressed Cancel
+            } catch (t: Throwable) {
+                errMsg = t.message ?: t.javaClass.simpleName
+            }
+            val apk = file
+            val err = errMsg
+            main.post {
+                if (cancel.get()) {
+                    updateCancelling = null
+                    removeOverlay(overlay)
+                    return@post
+                }
+                if (isFinishing || isDestroyed) {
+                    updateCancelling = null
+                    return@post
+                }
+                updateCancelling = null
+                bar.progress = 100
+                status.text = "Downloaded — opening installer…"
+                removeOverlay(overlay)
+                if (apk == null) {
+                    showMessageDialog(
+                        "Update failed",
+                        err ?: "The update could not be downloaded. Check the connection and try again."
+                    )
+                    return@post
+                }
+                installUpdate(apk, release)
+            }
+        }, "nava-tv-update-download").start()
+    }
+
+    private fun installUpdate(apk: java.io.File, release: TvRelease) {
+        if (!TvUpdater.canInstallPackages(this)) {
+            showMessageDialog(
+                "Allow installs",
+                "Android needs your permission to install updates from Nava TV. In the screen that opens, allow \"Install unknown apps\" for Nava TV, then press Check for updates again."
+            )
+            TvUpdater.openInstallPermissionSettings(this)
+            return
+        }
+        if (!TvUpdater.launchInstaller(this, apk)) {
+            showMessageDialog(
+                "Couldn't open installer",
+                "Android's installer could not be opened. You can download the APK manually from ${release.pageUrl}"
+            )
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -966,24 +1189,67 @@ class MainActivity : Activity() {
     }
 
     private fun showResultsMessage(text: String) {
+        // Welcome / searching / error: collapse back to the QR hero so the message has room.
+        setResultsExpanded(false)
         txtResultsEmpty.text = text
         txtResultsEmpty.visibility = View.VISIBLE
         grid.visibility = View.GONE
     }
 
+    /** Expands the results grid to the full body width (hides the QR hero card) while results are shown. */
+    private fun setResultsExpanded(expanded: Boolean) {
+        if (resultsExpanded == expanded) return
+        resultsExpanded = expanded
+        leftCol.visibility = if (expanded) View.GONE else View.VISIBLE
+        val lp = rightCol.layoutParams as LinearLayout.LayoutParams
+        lp.weight = if (expanded) 1f else 0.66f
+        rightCol.layoutParams = lp
+        rightCol.setPadding(if (expanded) 0 else dp(18f), 0, 0, 0)
+    }
+
+    private fun gridAvailableWidthPx(): Int {
+        val dm = resources.displayMetrics
+        val bodyW = (dm.widthPixels - dp(26f) * 2).coerceAtLeast(1)
+        return if (resultsExpanded) bodyW else ((bodyW * 0.66f).toInt() - dp(18f)).coerceAtLeast(1)
+    }
+
+    /** Picks the column count for the current body width (pure math in [TvGrid]). */
+    private fun configureResultsGrid() {
+        val cols = TvGrid.columnsForWidth(gridAvailableWidthPx(), dp(TvGrid.MIN_CARD_DP))
+        if (grid.numColumns != cols) grid.numColumns = cols
+    }
+
+    private fun focusFirstResult() {
+        grid.post {
+            if (grid.visibility != View.VISIBLE || isFinishing || isDestroyed) return@post
+            grid.setSelection(0)
+            grid.requestFocus()
+            grid.post {
+                // Make sure a real card has focus (not just the GridView) so D-pad navigation starts at item 0.
+                val f = grid.findFocus()
+                if ((f == null || f === grid) && grid.childCount > 0) {
+                    grid.getChildAt(0)?.requestFocus()
+                }
+            }
+        }
+    }
+
     private fun applyResults(items: List<VideoItem>) {
         results = items
-        adapter.notifyDataSetChanged()
         if (items.isEmpty()) {
+            adapter.notifyDataSetChanged()
             showResultsMessage("No results found. Try different words.")
             updateStatus("No results")
-        } else {
-            txtResultsEmpty.visibility = View.GONE
-            grid.visibility = View.VISIBLE
-            grid.setSelection(0)
-            updateStatus("${items.size} results — pick a video")
-            grid.post { grid.requestFocus() }
+            return
         }
+        setResultsExpanded(true)
+        configureResultsGrid()
+        txtResultsEmpty.visibility = View.GONE
+        grid.visibility = View.VISIBLE
+        adapter.notifyDataSetChanged()
+        grid.setSelection(0)
+        updateStatus("${items.size} results — pick a video")
+        focusFirstResult()
     }
 
     private fun onVideoPicked(item: VideoItem) {
@@ -1198,11 +1464,9 @@ class MainActivity : Activity() {
     // -----------------------------------------------------------------------
 
     private fun gridColumnWidthPx(): Int {
-        val dm = resources.displayMetrics
-        val bodyW = dm.widthPixels - dp(26f) * 2
-        val rightW = (bodyW * 0.66f).toInt() - dp(18f)
-        val cols = 3
-        return ((rightW - dp(12f) * (cols - 1)) / cols).coerceAtLeast(dp(120f))
+        val available = gridAvailableWidthPx().coerceAtLeast(1)
+        val cols = grid.numColumns.coerceAtLeast(1)
+        return TvGrid.cardWidthPx(available, cols, dp(12f))
     }
 
     inner class VideoAdapter : BaseAdapter() {
@@ -1214,23 +1478,26 @@ class MainActivity : Activity() {
             val item = results[position]
             val ctx = this@MainActivity
             val colW = gridColumnWidthPx()
-            val thumbH = (colW * 9f / 16f).toInt().coerceAtLeast(dp(64f))
+            val cardPad = dp(8f)
+            val thumbH = TvGrid.thumbHeightPx(colW, cardPad).coerceAtLeast(dp(56f))
 
             val card = LinearLayout(ctx)
             card.orientation = LinearLayout.VERTICAL
             card.layoutDirection = View.LAYOUT_DIRECTION_LTR
             card.layoutParams = AbsListView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-            card.setPadding(dp(8f), dp(8f), dp(8f), dp(10f))
+            card.setPadding(cardPad, cardPad, cardPad, dp(10f))
             card.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
+            Ui.noClip(card)
 
             val normal = Ui.rounded(Ui.SURFACE, Ui.STROKE, 16f, ctx)
-            val focused = Ui.rounded(0xFF1E232B.toInt(), Ui.MINT, 16f, ctx)
+            val focused = Ui.rounded(0xFF1E232B.toInt(), Ui.MINT, 16f, ctx, strokeDp = 2f)
             card.background = normal
             card.isFocusable = true
             card.isClickable = true
+            // Crisp focus highlight (border + lighter fill) — no scale transform, so a focused
+            // card can never be clipped by the GridView cell.
             card.setOnFocusChangeListener { view, has ->
                 view.background = if (has) focused else normal
-                view.animate().scaleX(if (has) 1.03f else 1f).scaleY(if (has) 1.03f else 1f).setDuration(110).start()
             }
 
             val thumbFrame = FrameLayout(ctx)

@@ -7,10 +7,12 @@ same repository and does not touch their code.
 - **No microphone, no speech-to-text, no `RECORD_AUDIO`, no tinyasr / tinytranslate native
   libraries, no MediaProjection / AudioPlaybackCapture, no Accessibility service, no floating
   window.** Only dependency: `com.google.zxing:core` (pure-Java QR encoder, ~250 KB).
-- **minSdk 24 · targetSdk 35 · versionName 1.0.0 (versionCode 1)**
+- **minSdk 24 · targetSdk 35 · versionName 1.0.1 (versionCode 2)**
 - Leanback is optional (`android.software.leanback` + `android.hardware.touchscreen`
   `required="false"`), so it installs on any Android TV box or phone; the manifest has both
-  `LEANBACK_LAUNCHER` and `LAUNCHER` filters, a 320×180 TV banner and the silver soundwave icon.
+  `LEANBACK_LAUNCHER` and `LAUNCHER` filters, a full-bleed high-resolution 320×180 dp TV banner
+  (1920×1080 `drawable-xxxhdpi`, no border — the launcher draws its own rounded corners) and the
+  silver soundwave icon with a full-bleed adaptive foreground.
 
 ## Three ways to open a video
 
@@ -25,7 +27,9 @@ same repository and does not touch their code.
 3. **Search YouTube** — clean dark-glass grid (thumbnail, title, channel, duration) from YouTube's
    public search: InnerTube `youtubei/v1/search` POST first, public results page `ytInitialData`
    fallback. No API key. Thumbnails are the cheap 320×180 `mqdefault` JPEGs with a tiny
-   2-thread `LruCache` loader.
+   2-thread `LruCache` loader. When results arrive the QR card collapses, the grid expands to the
+   full width (adaptive 2–5 columns via `GridView.STRETCH_COLUMN_WIDTH` — `NO_STRETCH` without a
+   `columnWidth` measured every card 0 px wide in 1.0.0) and the first card takes focus.
 
 ## Subtitles, translation, playback
 
@@ -42,6 +46,16 @@ same repository and does not touch their code.
   `socks5://…`, `tg://socks?…`, `tg://http?…`) applies to caption fetching, search, thumbnails
   and translation via `Net` / `ProxySettings`. Optional Gemini key and proxy live in the compact
   **Settings** dialog (`SharedPreferences "nava_tv"`).
+- **Language selector:** driven from `SubtitleLanguages.ALL` (header pills, compact wrapping chips
+  in Settings via `FlowLayout`, phone QR page); adding a language is a single new list entry.
+- **Check for updates** (in Settings): `TvUpdater` reads GitHub Releases, keeps only non-draft
+  `tv-v*` tags with a `NavaTV-*.apk` asset, compares with the installed version, downloads the
+  APK into `cacheDir/updates` and opens Android's installer through the tiny read-only
+  `TvUpdateFileProvider` (`REQUEST_INSTALL_PACKAGES`). While `Aras72/Nava` is private the API
+  answers 404 — the dialog says so plainly instead of pretending to be offline.
+- **Focus styling (1.0.1):** buttons and cards show a crisp 2 dp mint rim + brighter fill without
+  any scale transform, and every parent keeps `clipChildren=false` / `clipToPadding=false`, so no
+  focused control is ever cut off by its container.
 - Target languages: **Persian (default)**, English, Turkish.
 - **Player** (`YouTubePlayerActivity`): full-screen WebView with the YouTube IFrame API served
   from `127.0.0.1` (real origin → no Error 153), `controls:0`, and a native Vazirmatn subtitle
@@ -75,7 +89,7 @@ sideload fine.
 ## Install on the TV
 
 ```bash
-adb install -r NavaTV-v1.0.0.apk
+adb install -r NavaTV-v1.0.1.apk
 ```
 
 Or copy the APK to the TV and open it with a file manager. The app appears in the Android TV

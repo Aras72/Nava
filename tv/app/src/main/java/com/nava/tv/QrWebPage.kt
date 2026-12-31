@@ -31,7 +31,7 @@ object QrWebPage {
 
     fun normalizeLang(lang: String?): String? {
         val l = lang?.trim()?.lowercase(Locale.US).orEmpty()
-        return if (l == "fa" || l == "en" || l == "tr") l else null
+        return if (SubtitleLanguages.isSupported(l)) l else null
     }
 
     /**
