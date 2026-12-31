@@ -103,6 +103,9 @@ jobs:
           set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
           VERSION="${TAG#tv-v}"
+          # Versioned asset name (NavaTV-v1.0.1.apk) so older installs' Check for updates finds it.
+          ASSET="NavaTV-v${VERSION}.apk"
+          cp tv/NavaTV.apk "tv/${ASSET}"
           cat > tv/release-notes.md <<'EOF'
           Nava TV — a sleek, lightweight YouTube subtitle translator & full-screen player for Android TV.
 
@@ -115,8 +118,8 @@ jobs:
           Translation uses the online chain (Google → Google dict → MyMemory → Lingva) with optional Gemini key and optional HTTP/SOCKS5 proxy in Settings.
           EOF
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" tv/NavaTV.apk --clobber
+            gh release upload "$TAG" "tv/${ASSET}" --clobber
           else
-            gh release create "$TAG" tv/NavaTV.apk --title "Nava TV ${VERSION}" --notes-file tv/release-notes.md --latest=false
+            gh release create "$TAG" "tv/${ASSET}" --title "Nava TV ${VERSION}" --notes-file tv/release-notes.md --latest=false
           fi
           gh release edit "$TAG" --latest=false
