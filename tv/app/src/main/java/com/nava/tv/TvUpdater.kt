@@ -46,7 +46,9 @@ object TvUpdater {
 
     const val REPO = "Aras72/Nava"
     const val TAG_PREFIX = "tv-v"
-    const val APK_PREFIX = "NavaTV-"
+    /** Matches both `NavaTV-v1.0.1.apk` and the workflow's `NavaTV.apk` upload. */
+    const val APK_PREFIX = "NavaTV"
+    const val PLAIN_APK_NAME = "NavaTV.apk"
     const val RELEASES_PAGE = "https://github.com/$REPO/releases"
     private const val API_URL = "https://api.github.com/repos/$REPO/releases?per_page=30"
     private const val USER_AGENT = "Nava-TV-Update"
@@ -95,7 +97,7 @@ object TvUpdater {
     }
 
     /** Preferred asset name for a version: `NavaTV-v<version>.apk`. */
-    fun expectedApkName(version: String): String = "${APK_PREFIX}v$version.apk"
+    fun expectedApkName(version: String): String = "$APK_PREFIX-v$version.apk"
 
     /**
      * Parses the GitHub `/releases` JSON array and returns the newest non-draft `tv-v*` release
@@ -117,6 +119,8 @@ object TvUpdater {
             var apkUrl: String? = null
             var apkName = ""
             var apkSize = 0L
+            var plainUrl: String? = null
+            var plainSize = 0L
             var fallbackUrl: String? = null
             var fallbackName = ""
             var fallbackSize = 0L
@@ -136,12 +140,21 @@ object TvUpdater {
                         apkSize = size
                         break
                     }
+                    if (plainUrl == null && name.equals(PLAIN_APK_NAME, ignoreCase = true)) {
+                        plainUrl = url
+                        plainSize = size
+                    }
                     if (fallbackUrl == null) {
                         fallbackUrl = url
                         fallbackName = name
                         fallbackSize = size
                     }
                 }
+            }
+            if (apkUrl == null && plainUrl != null) {
+                apkUrl = plainUrl
+                apkName = PLAIN_APK_NAME
+                apkSize = plainSize
             }
             if (apkUrl == null && fallbackUrl != null) {
                 apkUrl = fallbackUrl

@@ -114,6 +114,32 @@ class TvUpdaterTest {
     }
 
     @Test
+    fun parseLatestRelease_acceptsTheWorkflowPlainNavaTvApkAsset() {
+        val json = array(
+            release(
+                "tv-v1.0.1",
+                assets = listOf(
+                    asset("NavaTV.apk", url = "https://example.com/NavaTV.apk", size = 777L),
+                    asset("NavaTV.apk.sha256", url = "https://example.com/NavaTV.apk.sha256")
+                )
+            )
+        )
+        val best = TvUpdater.parseLatestRelease(json)!!
+        assertEquals("1.0.1", best.version)
+        assertEquals("NavaTV.apk", best.apkName)
+        assertEquals("https://example.com/NavaTV.apk", best.apkUrl)
+        assertEquals(777L, best.apkSize)
+    }
+
+    @Test
+    fun parseLatestRelease_ignoresOtherAppsAndNonApkAssets() {
+        val json = array(
+            release("tv-v1.0.1", assets = listOf(asset("Other.apk"), asset("NavaTV.apk.sha256")))
+        )
+        assertNull(TvUpdater.parseLatestRelease(json))
+    }
+
+    @Test
     fun httpFailure_explainsPrivateRepositoryHonestly() {
         val f404 = TvUpdater.httpFailure(404)
         assertEquals(TvUpdater.MSG_PRIVATE, f404.message)
