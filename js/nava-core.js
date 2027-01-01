@@ -3,7 +3,9 @@
  * No DOM access here so every function can be tested directly under Node.
  */
 
-export const APP_VERSION = 'web-v2.0.1';
+export const APP_VERSION = 'web-v2.0.2';
+/** Built-in YouTube CORS proxy (Aras's locked-down Cloudflare Worker) — works out of the box. */
+export const DEFAULT_PROXY_URL = 'https://nava.arasshafiei72.workers.dev/?url=';
 export const GEMINI_MODEL = 'gemini-3.5-flash-lite';
 export const LANG_NAMES = { fa: 'Persian', en: 'English', tr: 'Turkish' };
 export const MAX_RECORD_MS = 10 * 60 * 1000;
@@ -775,6 +777,35 @@ export function applyProxy(proxyUrl, targetUrl) {
   if (p.includes('{raw}')) return p.replaceAll('{raw}', targetUrl);
   if (p.endsWith('=') || p.endsWith('/')) return p + encodeURIComponent(targetUrl);
   return p + (p.includes('?') ? '&' : '?') + 'url=' + encodeURIComponent(targetUrl);
+}
+
+/** The proxy Nava Web should use: a saved custom override, otherwise the built-in default. */
+export function resolveProxyUrl(savedProxyUrl, defaultProxyUrl = DEFAULT_PROXY_URL) {
+  const saved = String(savedProxyUrl ?? '').trim();
+  return saved || String(defaultProxyUrl ?? '').trim();
+}
+
+/** True when proxyUrl is the built-in default proxy (ignoring surrounding whitespace). */
+export function isDefaultProxyUrl(proxyUrl, defaultProxyUrl = DEFAULT_PROXY_URL) {
+  return String(proxyUrl ?? '').trim() === String(defaultProxyUrl ?? '').trim();
+}
+
+/**
+ * Interpret a value typed into Settings → YouTube proxy.
+ *   blank or the built-in URL → reset to the built-in default (stored override removed)
+ *   a valid http(s) URL       → custom override to store and use
+ *   anything else             → { ok: false, error } and nothing changes
+ */
+export function normalizeProxySetting(input, defaultProxyUrl = DEFAULT_PROXY_URL) {
+  const fallback = String(defaultProxyUrl ?? '').trim();
+  const raw = String(input ?? '').trim();
+  if (!raw) return { ok: true, stored: '', value: fallback, custom: false };
+  const norm = normalizeProxyUrl(raw);
+  if (!norm.ok) return { ok: false, error: norm.error };
+  if (isDefaultProxyUrl(norm.value, fallback)) {
+    return { ok: true, stored: '', value: fallback, custom: false };
+  }
+  return { ok: true, stored: norm.value, value: norm.value, custom: true };
 }
 
 // ---- embedded JSON extraction ------------------------------------------------

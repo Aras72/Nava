@@ -147,13 +147,13 @@
           <div class="card">
             <div class="card-head">
               <h2>YouTube</h2>
-              <button id="proxyBadge" class="tag tag-btn" type="button" title="YouTube proxy setting">No proxy</button>
+              <button id="proxyBadge" class="tag tag-btn is-ok" type="button" title="YouTube proxy: built-in — tap to change in Settings">Ready</button>
             </div>
             <div class="input-row">
               <input id="ytInput" class="input" type="text" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="YouTube link or search…" enterkeyhint="go">
               <button id="ytGo" class="btn primary" type="button">Go</button>
             </div>
-            <p id="ytHint" class="hint">Direct browser requests to YouTube are blocked (CORS) — add a Proxy URL in Settings.</p>
+            <p id="ytHint" class="hint">YouTube works out of the box — the built-in proxy is ready.</p>
             <div id="ytProgress" class="progress" hidden>
               <div class="progress-track"><span id="ytProgressFill" class="progress-fill"></span></div>
               <span id="ytProgressText" class="status-text"></span>
@@ -257,18 +257,19 @@
 
           <div class="card">
             <div class="card-head">
-              <h2>YouTube proxy URL <span class="tag">optional</span></h2>
+              <h2>YouTube proxy <span id="proxyTag" class="tag is-ok">Built-in</span></h2>
             </div>
-            <p class="hint">A CORS-enabled proxy for YouTube pages and captions. Put <code>{url}</code> where the target URL goes — e.g. <code>https://proxy.example/?url={url}</code>, or paste <code>https://your-worker.workers.dev/?url=</code> (ready-to-deploy free Cloudflare Worker: <code>web/cloudflare-worker.js</code> — re-deploy it after updating to web-v2.0.1).</p>
+            <p class="hint">Nava includes a free, locked-down YouTube proxy, so YouTube search, captions and translation work out of the box — no setup needed. You can optionally replace it with your own proxy URL below.</p>
             <div class="input-row">
-              <input id="proxyUrl" class="input" type="url" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="https://proxy.example/?url={url}" aria-label="YouTube proxy URL">
+              <input id="proxyUrl" class="input" type="url" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="https://your-worker.workers.dev/?url=" aria-label="YouTube proxy URL">
             </div>
             <div class="row-actions">
               <button id="proxySave" class="btn primary" type="button">Save</button>
               <button id="proxyTest" class="btn secondary" type="button">Test</button>
-              <button id="proxyClear" class="btn ghost" type="button">Clear</button>
             </div>
+            <button id="proxyClear" class="btn ghost btn-block" type="button">Reset to default</button>
             <p id="proxyStatus" class="status-line" aria-live="polite"></p>
+            <p class="hint">Supported forms: <code>https://proxy.example/?url={url}</code> (or <code>{raw}</code>), a URL ending in <code>=</code> or <code>/</code>, or a plain base URL. Self-hosting? Deploy your own free Cloudflare Worker from <a href="https://github.com/Aras72/Nava/blob/main/web/cloudflare-worker.js" target="_blank" rel="noopener"><code>web/cloudflare-worker.js</code></a> and paste its <code>?url=</code> link above to use your own quota.</p>
           </div>
 
           <div class="card">
@@ -289,7 +290,7 @@
           </div>
 
           <div class="card about-card">
-            <span id="versionBadge" class="version">web-v2.0.1</span>
+            <span id="versionBadge" class="version">web-v2.0.2</span>
             <a class="about-link" href="https://github.com/Aras72/Nava" target="_blank" rel="noopener">github.com/Aras72/Nava</a>
           </div>
 

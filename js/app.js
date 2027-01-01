@@ -1,11 +1,12 @@
 /* Nava web app — UI glue on top of js/nava-core.js */
 import {
-  APP_VERSION, LANG_NAMES, MAX_RECORD_MS,
+  APP_VERSION, DEFAULT_PROXY_URL, LANG_NAMES, MAX_RECORD_MS,
   normalizeLang, formatElapsed, cleanCueText,
   parseSubtitles, serializeSrt, formatSrtTime, translateLines,
   TranslationChain, translateWithGemini, transcribeWithGemini,
   classifyYouTubeInput, fetchYoutubeCaptions,
   buildSearchUrl, applyProxy, normalizeProxyUrl,
+  resolveProxyUrl, isDefaultProxyUrl, normalizeProxySetting,
   parseYouTubeSearchResults, formatDurationMs, findActiveCue,
   detectIOS, shouldAutoRestartSpeech, classifySpeechError, chooseSpeechEngine,
   resolveSpeechLang, speechPackForLang, resolveTranslatePair, formatModelSize,
@@ -57,7 +58,7 @@ const els = {
   historyList: $('historyList'), clearHistory: $('clearHistory'),
   // subtitles
   subTarget: $('subTarget'),
-  proxyBadge: $('proxyBadge'), ytInput: $('ytInput'), ytGo: $('ytGo'), ytHint: $('ytHint'),
+  proxyBadge: $('proxyBadge'), proxyTag: $('proxyTag'), ytInput: $('ytInput'), ytGo: $('ytGo'), ytHint: $('ytHint'),
   ytProgress: $('ytProgress'), ytProgressFill: $('ytProgressFill'), ytProgressText: $('ytProgressText'),
   ytResults: $('ytResults'), ytPlayerWrap: $('ytPlayerWrap'), ytPlayer: $('ytPlayer'), ytCaption: $('ytCaption'),
   ytTitle: $('ytTitle'), ytOpen: $('ytOpen'), ytCopy: $('ytCopy'), ytDownload: $('ytDownload'), ytMessage: $('ytMessage'),
@@ -75,7 +76,7 @@ const els = {
 
 const state = {
   tab: 'main',
-  settings: { geminiKey: '', proxyUrl: '' },
+  settings: { geminiKey: '', proxyUrl: DEFAULT_PROXY_URL },
   prefs: { inLang: 'auto', outLang: 'fa', subTarget: 'fa', speechEngine: '' },
   history: [],
   activeEntryId: null,
@@ -215,7 +216,9 @@ for (const t of TAB_NAMES) {
 // ---------------------------------------------------------------------------
 function loadSettings() {
   state.settings.geminiKey = store.get(K.gemini, '').trim();
-  state.settings.proxyUrl = store.get(K.proxy, '').trim();
+  // Fresh visitors (no saved override) get the built-in YouTube proxy automatically.
+  const savedProxy = normalizeProxyUrl(store.get(K.proxy, ''));
+  state.settings.proxyUrl = resolveProxyUrl(savedProxy.ok ? savedProxy.value : '');
   try {
     const p = JSON.parse(store.get(K.prefs, '{}'));
     if (p && typeof p === 'object') state.prefs = { ...state.prefs, ...p };
@@ -1454,11 +1457,26 @@ let ytCaptionIdx = -2;
 let ytApiPromise = null;
 
 function updateProxyBadge() {
-  const has = !!state.settings.proxyUrl;
-  els.proxyBadge.textContent = has ? 'Proxy set' : 'No proxy';
-  els.proxyBadge.classList.toggle('is-amber', has);
-  els.proxyBadge.classList.toggle('is-muted', !has);
-  els.ytHint.hidden = has;
+  const active = state.settings.proxyUrl;
+  const ready = !!active;
+  const custom = ready && !isDefaultProxyUrl(active);
+  els.proxyBadge.textContent = ready ? (custom ? 'Custom proxy' : 'Ready') : 'No proxy';
+  els.proxyBadge.title = custom
+    ? 'YouTube proxy: your custom URL — tap to change in Settings'
+    : 'YouTube proxy: built-in — tap to change in Settings';
+  els.proxyBadge.classList.toggle('is-ok', ready && !custom);
+  els.proxyBadge.classList.toggle('is-amber', ready && custom);
+  els.proxyBadge.classList.toggle('is-muted', !ready);
+  els.ytHint.hidden = false;
+  els.ytHint.textContent = custom
+    ? 'YouTube is ready — using your custom proxy.'
+    : (ready ? 'YouTube works out of the box — the built-in proxy is ready.'
+      : 'YouTube needs a proxy — open Settings to reset it to the built-in default.');
+  if (els.proxyTag) {
+    els.proxyTag.textContent = custom ? 'Custom' : 'Built-in';
+    els.proxyTag.classList.toggle('is-ok', !custom);
+    els.proxyTag.classList.toggle('is-amber', custom);
+  }
 }
 
 els.proxyBadge.addEventListener('click', () => {
@@ -1561,7 +1579,7 @@ async function onYtGo() {
   setYtProgress(false);
 
   if (!state.settings.proxyUrl) {
-    setYtMessage('Add a Proxy URL in Settings first.', 'warn');
+    setYtMessage('The YouTube proxy is not set — open Settings and tap Reset to default.', 'warn');
     return;
   }
   if (cls.type === 'invalid-url') {
@@ -1598,7 +1616,7 @@ async function runYtSearch(query) {
 
 function handleYtError(e) {
   if (e && e.code === 'NO_PROXY') {
-    setYtMessage('Add a Proxy URL in Settings first.', 'warn');
+    setYtMessage('The YouTube proxy is not set — open Settings and tap Reset to default.', 'warn');
   } else if (e && e.name === 'AbortError') {
     setYtMessage('The request timed out — check the proxy URL in Settings and try again.', 'err');
   } else if (e && e.code && ['NO_CAPTIONS', 'NOT_PLAYABLE', 'CAPTIONS_EMPTY', 'PROXY_UPDATE_REQUIRED', 'PLAYER_FAILED'].includes(e.code)) {
@@ -2137,25 +2155,26 @@ els.geminiTest.addEventListener('click', async () => {
 });
 
 els.proxySave.addEventListener('click', () => {
-  const norm = normalizeProxyUrl(els.proxyUrl.value);
-  if (!norm.ok) {
-    setStatus(els.proxyStatus, norm.error + '.', 'err');
+  const res = normalizeProxySetting(els.proxyUrl.value);
+  if (!res.ok) {
+    setStatus(els.proxyStatus, res.error + '.', 'err');
     return;
   }
-  state.settings.proxyUrl = norm.value;
-  els.proxyUrl.value = norm.value;
-  if (norm.value) store.set(K.proxy, norm.value);
+  state.settings.proxyUrl = res.value;
+  els.proxyUrl.value = res.value;
+  if (res.stored) store.set(K.proxy, res.stored);
   else store.remove(K.proxy);
   updateProxyBadge();
-  setStatus(els.proxyStatus, norm.value ? 'Saved ✓' : 'Proxy cleared', norm.value ? 'ok' : '');
+  setStatus(els.proxyStatus, res.custom ? 'Saved ✓ — using your custom proxy.' : 'Saved ✓ — using the built-in default proxy.', 'ok');
 });
 
 els.proxyClear.addEventListener('click', () => {
-  els.proxyUrl.value = '';
-  state.settings.proxyUrl = '';
+  const res = normalizeProxySetting('');
+  state.settings.proxyUrl = res.value;
+  els.proxyUrl.value = res.value;
   store.remove(K.proxy);
   updateProxyBadge();
-  setStatus(els.proxyStatus, 'Proxy cleared');
+  setStatus(els.proxyStatus, 'Reset to the built-in default proxy ✓', 'ok');
 });
 
 els.proxyTest.addEventListener('click', async () => {
