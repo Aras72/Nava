@@ -3,6 +3,9 @@
     <string name="app_name">Nava</string>
     <string name="header_subtitle">Offline speech · translation · live subtitles · v%1$s</string>
 
+    <string name="tab_main">Main</string>
+    <string name="tab_subtitles">Subtitles</string>
+
     <string name="section_translate_to">TRANSLATE TO</string>
     <string name="lang_persian">Persian</string>
     <string name="lang_english">English</string>
@@ -17,7 +20,7 @@
     <string name="stop_edge">Stop edge handle</string>
 
     <string name="section_live">LIVE SUBTITLES</string>
-    <string name="hint_live">Captures the audio playing on your phone (for example YouTube), transcribes it offline and shows a draggable subtitle bar. Needs Android 10+; off on every start and Android asks for capture consent each time.</string>
+    <string name="hint_live">Captures the audio playing on your phone (for example YouTube), transcribes it offline and shows a draggable subtitle bar. Needs Android 10+; off on every start.</string>
     <string name="state_live_off">Off — nothing is captured</string>
     <string name="state_live_on">On — capturing playback audio</string>
     <string name="start_live">Start live subtitles</string>
@@ -25,7 +28,7 @@
     <string name="live_needs_10">Requires Android 10+</string>
 
     <string name="section_youtube">YOUTUBE SUBTITLES</string>
-    <string name="hint_youtube">Paste a YouTube link (or share a video to Nava) and tap Translate — or type a search phrase and tap Search to find videos on YouTube (no API key). Tap any result to translate it: Nava downloads YouTube\'s own captions, merges them into clean sentences and translates them offline; then the video opens with synced subtitles and can be shared as an .srt file.</string>
+    <string name="hint_youtube">Paste a YouTube link or type a search — tap a result to translate its subtitles offline and play the video with synced captions. Share .srt exports them.</string>
     <string name="yt_url_hint">YouTube link or search…</string>
     <string name="action_paste">Paste</string>
     <string name="action_translate">Translate</string>
@@ -46,6 +49,7 @@
     <string name="yt_share_title">Share subtitles</string>
     <string name="yt_shared_link">YouTube link received</string>
     <string name="yt_share_failed">Could not share .srt: %1$s</string>
+    <string name="yt_results_empty">Search results appear here.\nType a phrase above or paste a YouTube link.</string>
 
     <string name="section_models">MODELS</string>
     <string name="model_speech_ready">Speech models (EN · FA · VAD · language ID) — Ready</string>

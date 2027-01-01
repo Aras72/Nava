@@ -66,12 +66,9 @@ class EdgeOverlayService : Service() {
         private const val MODE_REC_TR = 2
         private const val MODE_BUSY = 3
 
-        // Recording limits: generous, so a short pause while thinking never cuts a sentence off.
-        // A tap on Mic/Tr stops recording immediately at any time.
-        private const val SILENCE_STOP_MS = 4500L   // silence after speech has started
-        private const val INITIAL_SILENCE_MS = 6500L // no speech at all after tapping
-        private const val MAX_RECORD_MS = 60_000L    // safety cap
-        private const val MIN_SPEECH_MS = 250
+        // Recording limits live in RecordingConfig (JVM-tested): a 10-minute safety cap,
+        // 6 s of silence after speech and 8 s of initial silence. A tap on Mic/Tr stops
+        // recording immediately at any time.
 
         @Volatile
         var running = false
@@ -113,6 +110,19 @@ class EdgeOverlayService : Service() {
     private var recordThread: Thread? = null
     private var pulse: ValueAnimator? = null
     private var collapsePending: Runnable? = null
+    private var recStartedAt = 0L
+
+    // Live elapsed-time label while recording ("Listening… 0:42"), so a long dictation is
+    // visibly still running and the user knows when the generous cap was reached.
+    private val recTimer = object : Runnable {
+        override fun run() {
+            if (mode != MODE_REC_MIC && mode != MODE_REC_TR) return
+            if (recordStop) return
+            val elapsed = SystemClock.uptimeMillis() - recStartedAt
+            showBusy("Listening… " + RecordingConfig.formatElapsed(elapsed), spinner = false)
+            main.postDelayed(this, 500)
+        }
+    }
 
     private var downRawX = 0f
     private var downRawY = 0f
@@ -187,6 +197,7 @@ class EdgeOverlayService : Service() {
     override fun onDestroy() {
         running = false
         recordStop = true
+        main.removeCallbacks(recTimer)
         cancelPulse()
         cancelCollapse()
         worker.shutdownNow()
@@ -747,12 +758,15 @@ class EdgeOverlayService : Service() {
         recordStop = false
         updateButtonStates()
         startPulse()
-        showBusy("Listening…", spinner = false)
+        recStartedAt = SystemClock.uptimeMillis()
+        main.removeCallbacks(recTimer)
+        main.post(recTimer)
+        showBusy("Listening… 0:00", spinner = false)
         recordThread = Thread({ recordLoop(m) }, "nava-edge-mic").also { it.start() }
     }
 
     private fun recordLoop(m: Int) {
-        val sampleRate = 16000
+        val sampleRate = RecordingConfig.SAMPLE_RATE
         val minBuf = AudioRecord.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
         val bufBytes = maxOf(minBuf, sampleRate / 5 * 2) * 2
         val rec = try {
@@ -781,8 +795,9 @@ class EdgeOverlayService : Service() {
         // Growable float buffer (no boxing of ~1M samples during a long recording).
         var buf = FloatArray(sampleRate * 10)
         var len = 0
-        val shortBuf = ShortArray(1600) // 100 ms
-        val maxSamples = sampleRate * (MAX_RECORD_MS / 1000L).toInt()
+        val shortBuf = ShortArray(sampleRate / 10) // 100 ms
+        val frameSamples = sampleRate * RecordingConfig.FRAME_MS / 1000 // 20 ms at 16 kHz
+        val maxSamples = RecordingConfig.maxSamples(sampleRate)
         var speechMs = 0
         var silenceMs = 0L
         var totalMs = 0L
@@ -812,7 +827,7 @@ class EdgeOverlayService : Service() {
                 readErrors = 0
                 var i = 0
                 while (i < n) {
-                    val end = minOf(i + 320, n) // 20 ms frames at 16 kHz
+                    val end = minOf(i + frameSamples, n) // 20 ms frames at 16 kHz
                     var sum = 0f
                     var count = 0
                     var k = i
@@ -825,21 +840,21 @@ class EdgeOverlayService : Service() {
                         k++
                     }
                     val rms = sqrt(sum / count.coerceAtLeast(1))
-                    val thr = (noise * 2.5f).coerceIn(0.0022f, 0.02f)
+                    val thr = RecordingConfig.silenceThreshold(noise)
                     val speech = rms > thr
                     if (speech) {
-                        speechMs += 20
+                        speechMs += RecordingConfig.FRAME_MS
                         silenceMs = 0
-                        if (speechMs >= MIN_SPEECH_MS) spoke = true
+                        if (speechMs >= RecordingConfig.MIN_SPEECH_MS) spoke = true
                     } else {
-                        silenceMs += 20
+                        silenceMs += RecordingConfig.FRAME_MS
                         noise = (noise * 0.97f + rms * 0.03f).coerceIn(0f, 0.02f)
                     }
-                    totalMs += 20
+                    totalMs += RecordingConfig.FRAME_MS
                     // Only an unfinished-thinking pause of several seconds ends a recording;
                     // tapping Mic/Tr again always stops it immediately.
-                    if (spoke && silenceMs >= SILENCE_STOP_MS) recordStop = true
-                    if (!spoke && totalMs >= INITIAL_SILENCE_MS) recordStop = true
+                    if (spoke && silenceMs >= RecordingConfig.SILENCE_STOP_MS) recordStop = true
+                    if (!spoke && totalMs >= RecordingConfig.INITIAL_SILENCE_MS) recordStop = true
                     i = end
                 }
             }
@@ -856,19 +871,28 @@ class EdgeOverlayService : Service() {
             }
         }
 
+        // True only when the generous safety cap ended the loop (not the user, not silence).
+        val capReached = !recordStop && len >= maxSamples
         if (!spoke || len < 4000) {
             main.post { finishWithError("No speech detected", m) }
             return
         }
-        val pcm = buf.copyOf(len)
-        main.post { onRecorded(pcm, m) }
+        val pcm = if (len == buf.size) buf else buf.copyOf(len)
+        buf = FloatArray(0)
+        main.post { onRecorded(pcm, m, capReached) }
     }
 
-    private fun onRecorded(pcm: FloatArray, m: Int) {
+    private fun onRecorded(pcm: FloatArray, m: Int, capReached: Boolean) {
+        main.removeCallbacks(recTimer)
         mode = MODE_BUSY
         cancelPulse()
         updateButtonStates()
-        showBusy(if (m == MODE_REC_MIC) "Transcribing…" else "Translating…", spinner = true)
+        val busyLabel = when {
+            capReached -> "10:00 limit — " + (if (m == MODE_REC_MIC) "transcribing…" else "translating…")
+            m == MODE_REC_MIC -> "Transcribing…"
+            else -> "Translating…"
+        }
+        showBusy(busyLabel, spinner = true)
         worker.execute {
             val modelsDir = ModelManager.modelsDir(this)
             if (!NativeBridge.asrReady()) {
@@ -943,6 +967,7 @@ class EdgeOverlayService : Service() {
     }
 
     private fun deliverResult(text: String, label: String) {
+        main.removeCallbacks(recTimer)
         mode = MODE_IDLE
         cancelPulse()
         updateButtonStates()
@@ -964,6 +989,7 @@ class EdgeOverlayService : Service() {
     }
 
     private fun finishWithError(msg: String, m: Int) {
+        main.removeCallbacks(recTimer)
         mode = MODE_IDLE
         cancelPulse()
         updateButtonStates()

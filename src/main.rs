@@ -15,6 +15,7 @@ mod ui;
 mod update;
 mod util;
 mod youtube;
+mod ytlayout;
 mod ytsearch;
 
 use std::sync::mpsc::channel;

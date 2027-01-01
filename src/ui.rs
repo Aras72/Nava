@@ -40,6 +40,7 @@ use crate::state::{
     LiveSubState, Phase, TranslateHotkeyChoice, TranslateTo, UpdateState,
 };
 use crate::util::{has_persian, wide, wide_nz};
+use crate::ytlayout as ytl;
 
 // ---------------------------------------------------------------------------
 // Palette (RGB bytes)
@@ -153,11 +154,8 @@ const SUB_M: f32 = 16.0;
 
 const MIC_DEFAULT_LABEL: &str = "System default";
 
-// YouTube search-results list geometry (logical px)
-const YT_ROW_TOP: f32 = 368.0;
-const YT_ROW_H: f32 = 44.0;
-const YT_ROW_PITCH: f32 = 48.0;
-const YT_VISIBLE: usize = 5;
+// YouTube search-results geometry (bounded field, 5 visible rows, scrollbar) lives in
+// crate::ytlayout — the field, card and window height never change with the result count.
 
 // History view geometry (logical px)
 const HIST_ROW_H: f32 = 68.0;
@@ -196,8 +194,8 @@ impl Layout {
     fn new(s: f32) -> Self {
         Self {
             s,
-            w: (480.0 * s).round() as i32,
-            h: (822.0 * s).round() as i32,
+            w: (ytl::WINDOW_W * s).round() as i32,
+            h: (ytl::WINDOW_H * s).round() as i32,
         }
     }
     fn f(&self, x: f32) -> f32 {
@@ -962,8 +960,11 @@ struct UiCtx {
     proxy_notice: Option<(String, bool, Instant)>,
     // YouTube view (view == 3): transient notice (text, ok, until) — e.g. "Saved ✓".
     yt_notice: Option<(String, bool, Instant)>,
-    // YouTube search-results scroll offset (rows of YT_VISIBLE).
+    // YouTube search-results scroll offset (rows of ytl::YT_VISIBLE).
     yt_results_scroll: usize,
+    // Dragging the bounded results-field scrollbar with the mouse.
+    yt_scroll_drag: bool,
+    yt_scroll_grab: f32,
 }
 
 thread_local! {
@@ -2656,7 +2657,7 @@ unsafe fn paint_proxy_inner(ctx: &UiCtx, hdc: HDC) {
 // ---------------------------------------------------------------------------
 
 fn yt_scroll_clamped(total: usize, scroll: usize) -> usize {
-    scroll.min(total.saturating_sub(YT_VISIBLE))
+    ytl::scroll_clamped(total, scroll)
 }
 
 fn yt_result_meta(item: &crate::youtube::VideoResult) -> String {
@@ -2702,10 +2703,15 @@ fn build_youtube_canvas(cw: i32, ch: i32, ctx: &UiCtx, l: &Layout, sn: &Snap) ->
         ctx.hist_pressed == YT_PROXY_CHIP,
     );
 
-    // Main card — grows in place when search results are listed (window height stays 822).
+    // Main card — constant height (crate::ytlayout::YT_CARD_BOTTOM). It no longer grows
+    // when search results are listed; the results live in their own bounded field below.
     let has_results = !sn.yt_results.is_empty();
-    let card_bottom = if has_results { 616.0 } else { 572.0 };
-    let (x0, y0, x1, y1) = l.fr(16.0, 88.0, 464.0, card_bottom);
+    let (x0, y0, x1, y1) = l.fr(
+        ytl::YT_CARD_LEFT,
+        ytl::YT_CARD_TOP,
+        ytl::YT_CARD_RIGHT,
+        ytl::YT_CARD_BOTTOM,
+    );
     let r = 14.0 * s;
     cv.shadow_round_rect(x0, y0 + 5.0 * s, x1, y1 + 5.0 * s, r, 16.0 * s, [0, 0, 0], 0.45);
     cv.round_rect(x0, y0, x1, y1, r, C_CARD, C_CARD, 1.0);
@@ -2837,15 +2843,35 @@ fn build_youtube_canvas(cw: i32, ch: i32, ctx: &UiCtx, l: &Layout, sn: &Snap) ->
         s,
     );
 
-    // Clickable search results (dark glass rows, mouse wheel scrolls when they overflow)
+    // Bounded results field: a recessed dark box with a FIXED rectangle inside the card
+    // (24,360 – 458,610). Rows are clipped inside it and scroll internally, so 5 or 50
+    // results measure the same and the field can never stretch the card or the window.
+    let (fx0, fy0, fx1, fy1) = l.fr(
+        ytl::YT_FIELD_LEFT,
+        ytl::YT_FIELD_TOP,
+        ytl::YT_FIELD_RIGHT,
+        ytl::YT_FIELD_BOTTOM,
+    );
+    let field_r = 10.0 * s;
+    cv.round_rect(fx0, fy0, fx1, fy1, field_r, C_EDIT_BG, C_EDIT_BG, 1.0);
+    cv.round_rect_stroke(fx0, fy0, fx1, fy1, field_r, (1.0 * s).max(1.0), C_EDIT_BORDER, 1.0);
+
+    // Clickable search results: dark glass rows drawn only inside the fixed field.
+    // At most 5 rows are drawn (stamped several hundred times); the mouse wheel and the
+    // field's own scrollbar move through the rest without changing any geometry.
     if has_results {
         let total = sn.yt_results.len();
-        let scroll = yt_scroll_clamped(total, ctx.yt_results_scroll);
-        let visible = YT_VISIBLE.min(total - scroll);
+        let scroll = ytl::scroll_clamped(total, ctx.yt_results_scroll);
+        let visible = ytl::visible_rows(total, scroll);
         for i in 0..visible {
             let idx = scroll + i;
-            let ry = YT_ROW_TOP + i as f32 * YT_ROW_PITCH;
-            let (rx0, ry0, rx1, ry1) = l.fr(28.0, ry, 452.0, ry + YT_ROW_H);
+            let ry = ytl::row_top(i);
+            let (rx0, ry0, rx1, ry1) = l.fr(
+                ytl::YT_ROW_LEFT,
+                ry,
+                ytl::YT_ROW_RIGHT,
+                ry + ytl::YT_ROW_H,
+            );
             let rr = 9.0 * s;
             let hov = ctx.hist_hover == idx as i32;
             let pressed = ctx.hist_pressed == idx as i32;
@@ -2862,20 +2888,33 @@ fn build_youtube_canvas(cw: i32, ch: i32, ctx: &UiCtx, l: &Layout, sn: &Snap) ->
             cv.round_rect_stroke(rx0, ry0, rx1, ry1, rr, (1.0 * s).max(1.0), rim, 1.0);
             cv.hline_fade(rx0 + rr, rx1 - rr, ry0 + 1.3 * s, (1.0 * s).max(1.0), [255, 255, 255], 0.05, 20.0 * s);
         }
-        if total > YT_VISIBLE {
-            let list_h = YT_VISIBLE as f32 * YT_ROW_PITCH - (YT_ROW_PITCH - YT_ROW_H);
-            let (tx0, ty0, tx1, ty1) = l.fr(455.0, YT_ROW_TOP, 459.0, YT_ROW_TOP + list_h);
+        // Slim scrollbar inside the field's right edge (draggable, see yt_scrollbar_hit).
+        if let Some((track_top, track_bottom, thumb_top, thumb_bottom)) =
+            ytl::scrollbar_thumb(total, scroll)
+        {
+            let (tx0, ty0, tx1, ty1) = l.fr(
+                ytl::YT_SCROLLBAR_X0,
+                track_top,
+                ytl::YT_SCROLLBAR_X1,
+                track_bottom,
+            );
             let tr = (tx1 - tx0) * 0.5;
             cv.round_rect(tx0, ty0, tx1, ty1, tr, [30, 36, 48], [30, 36, 48], 1.0);
-            let track_h = ty1 - ty0;
-            let max_scroll = (total - YT_VISIBLE) as f32;
-            let thumb_h = (track_h * YT_VISIBLE as f32 / total as f32)
-                .max(24.0 * s)
-                .min(track_h);
-            let frac = (scroll as f32 / max_scroll.max(1.0)).clamp(0.0, 1.0);
-            let thumb_y = ty0 + (track_h - thumb_h) * frac;
-            cv.round_rect(tx0, thumb_y, tx1, thumb_y + thumb_h, tr, [78, 92, 116], [64, 76, 98], 1.0);
+            let (hx0, hy0, hx1, hy1) = l.fr(
+                ytl::YT_SCROLLBAR_X0,
+                thumb_top,
+                ytl::YT_SCROLLBAR_X1,
+                thumb_bottom,
+            );
+            let (thumb_a, thumb_b) = if ctx.yt_scroll_drag {
+                ([126, 146, 178], [102, 120, 150])
+            } else {
+                ([78, 92, 116], [64, 76, 98])
+            };
+            cv.round_rect(hx0, hy0, hx1, hy1, tr, thumb_a, thumb_b, 1.0);
         }
+        // Redraw the field frame last so row shadows never leak past the bounded box.
+        cv.round_rect_stroke(fx0, fy0, fx1, fy1, field_r, (1.0 * s).max(1.0), C_EDIT_BORDER, 1.0);
     }
 
     // Back button (same spot as the History / Proxy views)
@@ -3008,12 +3047,12 @@ unsafe fn paint_youtube_inner(ctx: &UiCtx, hdc: HDC) {
 
     if has_results {
         let total = sn.yt_results.len();
-        let scroll = yt_scroll_clamped(total, ctx.yt_results_scroll);
-        let visible = YT_VISIBLE.min(total - scroll);
+        let scroll = ytl::scroll_clamped(total, ctx.yt_results_scroll);
+        let visible = ytl::visible_rows(total, scroll);
         for i in 0..visible {
             let idx = scroll + i;
             let item = &sn.yt_results[idx];
-            let ry = YT_ROW_TOP + i as f32 * YT_ROW_PITCH;
+            let ry = ytl::row_top(i);
             let persian = has_persian(&item.title);
             let (title_font, title_fmt) = if persian {
                 (
@@ -3048,7 +3087,7 @@ unsafe fn paint_youtube_inner(ctx: &UiCtx, hdc: HDC) {
         draw_text(
             mem,
             YOUTUBE_HINT,
-            l.rect(32, 372, 448, 448),
+            l.rect(36, 374, 446, 474),
             f.hint,
             C_TEXT_MUTE,
             DT_LEFT | DT_WORDBREAK | DT_NOPREFIX,
@@ -3058,7 +3097,7 @@ unsafe fn paint_youtube_inner(ctx: &UiCtx, hdc: HDC) {
             draw_text(
                 mem,
                 msg,
-                l.rect(32, 458, 448, 486),
+                l.rect(36, 484, 446, 512),
                 f.h3,
                 if *ok { C_EMERALD } else { C_CORAL },
                 DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
@@ -3067,7 +3106,7 @@ unsafe fn paint_youtube_inner(ctx: &UiCtx, hdc: HDC) {
         draw_text(
             mem,
             "Links and search queries are only sent to YouTube.",
-            l.rect(32, 496, 448, 526),
+            l.rect(36, 560, 446, 588),
             f.hint,
             C_TEXT_MUTE,
             DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
@@ -4374,6 +4413,7 @@ unsafe fn show_youtube_view(ctx: &mut UiCtx) {
     ctx.hist_hover = YT_NONE;
     ctx.hist_pressed = YT_NONE;
     ctx.yt_notice = None;
+    ctx.yt_scroll_drag = false;
     // Restore the last link typed / pasted in this session.
     let saved_url = {
         let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -4394,6 +4434,7 @@ unsafe fn leave_youtube_view(ctx: &mut UiCtx, target: u8) {
     ctx.hist_hover = HIST_NONE;
     ctx.hist_pressed = HIST_NONE;
     ctx.yt_notice = None;
+    ctx.yt_scroll_drag = false;
     let _ = ShowWindow(ctx.h_yt_edit, SW_HIDE);
     if target == 0 {
         let _ = ShowWindow(ctx.h_edit, if ctx.edit_visible { SW_SHOW } else { SW_HIDE });
@@ -4782,19 +4823,47 @@ fn hit_test_youtube(l: &Layout, x: i32, y: i32, results: usize, scroll: usize) -
     if l.contains(l.rect(16, 652, 464, 694), x, y) {
         return YT_BACK;
     }
-    // Search-result rows (codes >= 0 are row indices).
+    // Search-result rows are hit-tested only inside the bounded field (codes >= 0 are row indices).
     if results > 0 {
-        let scroll = yt_scroll_clamped(results, scroll);
-        let visible = YT_VISIBLE.min(results - scroll);
+        let scroll = ytl::scroll_clamped(results, scroll);
+        let visible = ytl::visible_rows(results, scroll);
         for i in 0..visible {
-            let ry = YT_ROW_TOP + i as f32 * YT_ROW_PITCH;
-            let r = l.rect(28.0f64, ry as f64, 452.0f64, (ry + YT_ROW_H) as f64);
+            let ry = ytl::row_top(i);
+            let r = l.rect(
+                ytl::YT_ROW_LEFT as f64,
+                ry as f64,
+                ytl::YT_ROW_RIGHT as f64,
+                (ry + ytl::YT_ROW_H) as f64,
+            );
             if l.contains(r, x, y) {
                 return (scroll + i) as i32;
             }
         }
     }
     YT_NONE
+}
+
+/// Hit-tests the bounded results field's scrollbar (logical px bounds converted to physical).
+/// Returns `Some((grab_offset_logical, hit_thumb))`: when the click is on the thumb the offset
+/// is kept so dragging doesn't jump, otherwise the thumb is centered under the pointer.
+fn yt_scrollbar_hit(l: &Layout, x: i32, y: i32, total: usize, scroll: usize) -> Option<(f32, bool)> {
+    let s = l.s.max(0.001);
+    let lx = x as f32 / s;
+    let ly = y as f32 / s;
+    if total <= ytl::YT_VISIBLE
+        || lx < ytl::YT_SCROLLBAR_HIT_LEFT
+        || lx > ytl::YT_SCROLLBAR_HIT_RIGHT
+        || ly < ytl::YT_SCROLLBAR_HIT_TOP
+        || ly > ytl::YT_SCROLLBAR_HIT_BOTTOM
+    {
+        return None;
+    }
+    let (_, _, top, bottom) = ytl::scrollbar_thumb(total, scroll)?;
+    if ly >= top && ly <= bottom {
+        Some((ly - top, true))
+    } else {
+        Some((((bottom - top) * 0.5).max(0.0), false))
+    }
 }
 
 unsafe fn do_update_link_click(ctx: &mut UiCtx) {
@@ -4866,6 +4935,18 @@ unsafe fn on_mouse_move(hwnd: HWND, lparam: LPARAM) {
         }
         if ctx.view == 3 {
             let (rn, rs) = yt_result_list(ctx);
+            if ctx.yt_scroll_drag {
+                let ly = y as f32 / ctx.layout.s.max(0.001);
+                let next = ytl::scroll_from_thumb(rn, ly, ctx.yt_scroll_grab);
+                if next != ctx.yt_results_scroll {
+                    ctx.yt_results_scroll = next;
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+                if ctx.hist_hover != YT_NONE {
+                    ctx.hist_hover = YT_NONE;
+                }
+                return;
+            }
             let h = hit_test_youtube(&ctx.layout, x, y, rn, rs);
             if h != ctx.hist_hover {
                 ctx.hist_hover = h;
@@ -4927,6 +5008,20 @@ unsafe fn on_lbutton_down(hwnd: HWND, lparam: LPARAM) {
         }
         if ctx.view == 3 {
             let (rn, rs) = yt_result_list(ctx);
+            if let Some((grab, on_thumb)) = yt_scrollbar_hit(&ctx.layout, x, y, rn, rs) {
+                ctx.yt_scroll_drag = true;
+                ctx.yt_scroll_grab = grab;
+                if !on_thumb {
+                    // Clicked the track: jump so the thumb centers under the pointer.
+                    let ly = y as f32 / ctx.layout.s.max(0.001);
+                    ctx.yt_results_scroll = ytl::scroll_from_thumb(rn, ly, grab);
+                }
+                ctx.hist_pressed = YT_NONE;
+                ctx.hist_hover = YT_NONE;
+                SetCapture(hwnd);
+                let _ = InvalidateRect(hwnd, None, false);
+                return;
+            }
             let h = hit_test_youtube(&ctx.layout, x, y, rn, rs);
             ctx.hist_pressed = h;
             ctx.hist_hover = h;
@@ -5023,6 +5118,13 @@ unsafe fn on_lbutton_up(hwnd: HWND, lparam: LPARAM) {
             return;
         }
         if ctx.view == 3 {
+            if ctx.yt_scroll_drag {
+                ctx.yt_scroll_drag = false;
+                ctx.hist_pressed = YT_NONE;
+                ctx.hist_hover = YT_NONE;
+                let _ = InvalidateRect(hwnd, None, false);
+                return;
+            }
             let (rn, rs) = yt_result_list(ctx);
             let h = hit_test_youtube(&ctx.layout, x, y, rn, rs);
             let pressed = ctx.hist_pressed;
@@ -5481,15 +5583,10 @@ unsafe extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                         .unwrap_or_else(|e| e.into_inner())
                         .yt_results
                         .len();
-                    let max_scroll = total.saturating_sub(YT_VISIBLE);
-                    if max_scroll > 0 {
-                        let step = if delta < 0 { 1 } else { -1 } * (delta.abs() / 120).max(1);
-                        let next = (ctx.yt_results_scroll as i32 + step)
-                            .clamp(0, max_scroll as i32) as usize;
-                        if next != ctx.yt_results_scroll {
-                            ctx.yt_results_scroll = next;
-                            let _ = InvalidateRect(hwnd, None, false);
-                        }
+                    let next = ytl::scroll_after_wheel(total, ctx.yt_results_scroll, delta);
+                    if next != ctx.yt_results_scroll {
+                        ctx.yt_results_scroll = next;
+                        let _ = InvalidateRect(hwnd, None, false);
                     }
                 }
             });
@@ -5497,8 +5594,16 @@ unsafe extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         }
         WM_CAPTURECHANGED => {
             let _ = try_with_ui(|ctx| {
+                let mut dirty = false;
+                if ctx.yt_scroll_drag {
+                    ctx.yt_scroll_drag = false;
+                    dirty = true;
+                }
                 if ctx.pressed != Hit::None {
                     ctx.pressed = Hit::None;
+                    dirty = true;
+                }
+                if dirty {
                     let _ = InvalidateRect(hwnd, None, false);
                 }
             });
@@ -6003,6 +6108,8 @@ pub fn run(state: Arc<Mutex<AppState>>, cmd_tx: Sender<EngineCmd>, start_minimiz
             proxy_notice: None,
             yt_notice: None,
             yt_results_scroll: 0,
+            yt_scroll_drag: false,
+            yt_scroll_grab: 0.0,
         };
         UI.with(|u| *u.borrow_mut() = Some(ctx));
 

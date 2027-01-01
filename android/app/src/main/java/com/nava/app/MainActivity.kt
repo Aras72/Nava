@@ -7,6 +7,7 @@ import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -20,11 +21,14 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.LayoutInflater
 import android.view.View
+import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.inputmethod.InputMethodManager
+import android.widget.BaseAdapter
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.ListView
 import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
@@ -39,6 +43,9 @@ class MainActivity : Activity() {
     companion object {
         private const val REQ_MIC = 5001
         private const val REQ_NOTIF = 5002
+        private const val TAB_MAIN = 0
+        private const val TAB_SUBTITLE = 1
+        private const val STATE_TAB = "active_tab"
     }
 
     private lateinit var txtVersion: TextView
@@ -67,7 +74,11 @@ class MainActivity : Activity() {
     private lateinit var btnClearHistory: TextView
     private lateinit var historyList: LinearLayout
     private lateinit var txtHistoryEmpty: TextView
-    private lateinit var rootScroll: ScrollView
+    private lateinit var rootColumn: LinearLayout
+    private lateinit var tabMain: TextView
+    private lateinit var tabSubtitle: TextView
+    private lateinit var mainScroll: ScrollView
+    private lateinit var subtitleTab: LinearLayout
     private lateinit var txtUpdateVersion: TextView
     private lateinit var btnUpdate: TextView
     private lateinit var txtUpdateStatus: TextView
@@ -79,8 +90,10 @@ class MainActivity : Activity() {
     private lateinit var progressYoutube: ProgressBar
     private lateinit var txtYoutubeStatus: TextView
     private lateinit var rowYoutubeResult: LinearLayout
-    private lateinit var cardYoutube: View
-    private lateinit var boxYoutubeResults: LinearLayout
+    private lateinit var listYoutubeResults: ListView
+    private lateinit var txtYoutubeResultsEmpty: TextView
+    private var activeTab = TAB_MAIN
+    private lateinit var ytAdapter: YouTubeResultAdapter
 
     private val main = Handler(Looper.getMainLooper())
     @Volatile
@@ -115,12 +128,16 @@ class MainActivity : Activity() {
         setContentView(R.layout.activity_main)
         bindViews()
         applySystemBarInsets()
+        setupYoutubeResultsList()
 
         val versionName = UpdateChecker.currentVersion(this)
         txtVersion.text = getString(R.string.header_subtitle, versionName)
         txtUpdateVersion.text = getString(R.string.footer_version, versionName)
         txtUpdateStatus.text = getString(R.string.update_status_idle)
         txtUpdateStatus.setTextColor(Ui.MUTED)
+
+        tabMain.setOnClickListener { selectTab(TAB_MAIN) }
+        tabSubtitle.setOnClickListener { selectTab(TAB_SUBTITLE) }
 
         segFa.setOnClickListener { setTranslateTo("fa") }
         segEn.setOnClickListener { setTranslateTo("en") }
@@ -155,6 +172,8 @@ class MainActivity : Activity() {
                 updateYoutubeActionLabel(s?.toString().orEmpty())
             }
         })
+        // Restore the selected tab (a share intent below still switches to Subtitles).
+        selectTab(savedInstanceState?.getInt(STATE_TAB, TAB_MAIN) ?: TAB_MAIN)
         if (savedInstanceState == null) handleIncomingIntent(intent)
 
         // Warm up the native library off the main thread (never blocks startup).
@@ -174,6 +193,26 @@ class MainActivity : Activity() {
         super.onNewIntent(intent)
         setIntent(intent)
         handleIncomingIntent(intent)
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putInt(STATE_TAB, activeTab)
+    }
+
+    // -----------------------------------------------------------------------
+    // Top-level tabs: Main (dictation controls, models, permissions, history) and
+    // Subtitles (live subtitles + YouTube subtitles). Switching only toggles visibility,
+    // so both pages keep their state and the screen height never changes.
+    // -----------------------------------------------------------------------
+
+    private fun selectTab(tab: Int) {
+        activeTab = if (tab == TAB_SUBTITLE) TAB_SUBTITLE else TAB_MAIN
+        val showMain = activeTab == TAB_MAIN
+        mainScroll.visibility = if (showMain) View.VISIBLE else View.GONE
+        subtitleTab.visibility = if (showMain) View.GONE else View.VISIBLE
+        styleSegment(tabMain, showMain)
+        styleSegment(tabSubtitle, !showMain)
     }
 
     private fun bindViews() {
@@ -203,7 +242,11 @@ class MainActivity : Activity() {
         btnClearHistory = findViewById(R.id.btnClearHistory)
         historyList = findViewById(R.id.historyList)
         txtHistoryEmpty = findViewById(R.id.txtHistoryEmpty)
-        rootScroll = findViewById(R.id.rootScroll)
+        rootColumn = findViewById(R.id.rootColumn)
+        tabMain = findViewById(R.id.tabMain)
+        tabSubtitle = findViewById(R.id.tabSubtitle)
+        mainScroll = findViewById(R.id.mainScroll)
+        subtitleTab = findViewById(R.id.subtitleTab)
         txtUpdateVersion = findViewById(R.id.txtUpdateVersion)
         btnUpdate = findViewById(R.id.btnUpdate)
         txtUpdateStatus = findViewById(R.id.txtUpdateStatus)
@@ -215,8 +258,55 @@ class MainActivity : Activity() {
         progressYoutube = findViewById(R.id.progressYoutube)
         txtYoutubeStatus = findViewById(R.id.txtYoutubeStatus)
         rowYoutubeResult = findViewById(R.id.rowYoutubeResult)
-        cardYoutube = findViewById(R.id.cardYoutube)
-        boxYoutubeResults = findViewById(R.id.boxYoutubeResults)
+        listYoutubeResults = findViewById(R.id.listYoutubeResults)
+        txtYoutubeResultsEmpty = findViewById(R.id.txtYoutubeResultsEmpty)
+    }
+
+    /**
+     * Bounded YouTube results field: a ListView clipped inside [R.id.boxYoutubeResults].
+     * The field gets its height from the Subtitle tab's remaining space (weight = 1), never
+     * from the number of rows, and the ListView scrolls on its own. The touch listener keeps
+     * every vertical drag inside the list so no parent can intercept it.
+     */
+    private fun setupYoutubeResultsList() {
+        ytAdapter = YouTubeResultAdapter()
+        listYoutubeResults.adapter = ytAdapter
+        listYoutubeResults.divider = ColorDrawable(0x00000000)
+        listYoutubeResults.dividerHeight = dp(6f)
+        listYoutubeResults.setOnItemClickListener { _, _, position, _ -> onYoutubeResultPicked(position) }
+        listYoutubeResults.setOnTouchListener { v, _ ->
+            v.parent?.requestDisallowInterceptTouchEvent(true)
+            false
+        }
+        txtYoutubeResultsEmpty.text = getString(R.string.yt_results_empty)
+    }
+
+    private inner class YouTubeResultAdapter : BaseAdapter() {
+        private var items: List<VideoItem> = emptyList()
+
+        fun submit(list: List<VideoItem>) {
+            items = list
+            notifyDataSetChanged()
+        }
+
+        override fun getCount(): Int = items.size
+
+        override fun getItem(position: Int): Any? = items.getOrNull(position)
+
+        override fun getItemId(position: Int): Long = position.toLong()
+
+        override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
+            val row = convertView
+                ?: LayoutInflater.from(this@MainActivity).inflate(R.layout.item_yt_result, parent, false)
+            val item = items[position]
+            row.findViewById<TextView>(R.id.txtYtTitle).text = item.title
+            val meta = listOf(item.channel, item.duration, item.views)
+                .filter { it.isNotBlank() }
+                .joinToString(" · ")
+            row.findViewById<TextView>(R.id.txtYtMeta).text = meta
+            YouTubeThumbs.load(item.videoId, row.findViewById(R.id.imgYtThumb))
+            return row
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -237,7 +327,7 @@ class MainActivity : Activity() {
                     WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
             )
         }
-        rootScroll.setOnApplyWindowInsetsListener { v, insets ->
+        rootColumn.setOnApplyWindowInsetsListener { v, insets ->
             val left: Int
             val top: Int
             val right: Int
@@ -263,7 +353,7 @@ class MainActivity : Activity() {
             v.setPadding(left, top, right, bottom)
             insets
         }
-        rootScroll.requestApplyInsets()
+        rootColumn.requestApplyInsets()
     }
 
     override fun onResume() {
@@ -872,8 +962,8 @@ class MainActivity : Activity() {
         val url = YouTubeCaptions.findFirstVideoUrl(shared) ?: return
         edtYoutubeUrl.setText(url)
         edtYoutubeUrl.setSelection(url.length)
+        selectTab(TAB_SUBTITLE)
         Toast.makeText(this, getString(R.string.yt_shared_link), Toast.LENGTH_SHORT).show()
-        rootScroll.post { rootScroll.smoothScrollTo(0, cardYoutube.top) }
     }
 
     private fun hideKeyboard() {
@@ -984,8 +1074,8 @@ class MainActivity : Activity() {
         ytSearching = true
         ytOpenWhenReady = false
         ytResults = emptyList()
-        boxYoutubeResults.removeAllViews()
-        boxYoutubeResults.visibility = View.GONE
+        renderYoutubeResults(emptyList())
+        txtYoutubeResultsEmpty.text = getString(R.string.yt_searching)
         rowYoutubeResult.visibility = View.GONE
         progressYoutube.visibility = View.VISIBLE
         progressYoutube.progress = 0
@@ -1009,54 +1099,41 @@ class MainActivity : Activity() {
                     ytResults = got
                     renderYoutubeResults(got)
                     if (got.isEmpty()) {
-                        boxYoutubeResults.visibility = View.GONE
+                        txtYoutubeResultsEmpty.text = getString(R.string.yt_search_none, query)
                         setYtStatus(getString(R.string.yt_search_none, query), Ui.AMBER)
                     } else {
                         setYtStatus(getString(R.string.yt_search_results, query, got.size), Ui.SKY)
-                        rootScroll.post { rootScroll.smoothScrollTo(0, cardYoutube.top) }
                     }
                 } else {
-                    boxYoutubeResults.removeAllViews()
-                    boxYoutubeResults.visibility = View.GONE
-                    setYtStatus(getString(R.string.yt_search_failed, e ?: "network error"), Ui.AMBER)
+                    ytResults = emptyList()
+                    renderYoutubeResults(emptyList())
+                    val msg = getString(R.string.yt_search_failed, e ?: "network error")
+                    txtYoutubeResultsEmpty.text = msg
+                    setYtStatus(msg, Ui.AMBER)
                 }
             }
         }, "nava-yt-search").start()
     }
 
     /**
-     * Renders every search result as its own dark-glass card inside [boxYoutubeResults].
+     * Pushes the search results into the bounded ListView field.
      *
-     * The container is a plain vertical LinearLayout that lives directly in the root ScrollView
-     * (replacing the old fixed-height nested ListView, which cut the list off at 4-5 rows and
-     * swallowed vertical drags). With wrap_content height the main ScrollView scrolls through
-     * all results — however many YouTube returned — with native touch scrolling.
+     * The field lives inside the Subtitle tab and gets a fixed height from the card's
+     * remaining space (weight = 1), so 5 or 50 results never make the page longer — the
+     * ListView clips the rows to the field and scrolls internally. With no results the
+     * field shows [R.id.txtYoutubeResultsEmpty] instead.
      */
     private fun renderYoutubeResults(items: List<VideoItem>) {
-        boxYoutubeResults.removeAllViews()
+        ytAdapter.submit(items)
         if (items.isEmpty()) {
-            boxYoutubeResults.visibility = View.GONE
+            listYoutubeResults.visibility = View.GONE
+            txtYoutubeResultsEmpty.visibility = View.VISIBLE
+            txtYoutubeResultsEmpty.text = getString(R.string.yt_results_empty)
             return
         }
-        val inflater = LayoutInflater.from(this)
-        for ((index, item) in items.withIndex()) {
-            val row = inflater.inflate(R.layout.item_yt_result, boxYoutubeResults, false)
-            row.findViewById<TextView>(R.id.txtYtTitle).text = item.title
-            val meta = listOf(item.channel, item.duration, item.views)
-                .filter { it.isNotBlank() }
-                .joinToString(" · ")
-            row.findViewById<TextView>(R.id.txtYtMeta).text = meta
-            YouTubeThumbs.load(item.videoId, row.findViewById(R.id.imgYtThumb))
-            val lp = row.layoutParams as? LinearLayout.LayoutParams
-                ?: LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
-            lp.width = LinearLayout.LayoutParams.MATCH_PARENT
-            lp.height = LinearLayout.LayoutParams.WRAP_CONTENT
-            lp.bottomMargin = if (index == items.lastIndex) 0 else dp(6f)
-            row.layoutParams = lp
-            row.setOnClickListener { onYoutubeResultPicked(index) }
-            boxYoutubeResults.addView(row)
-        }
-        boxYoutubeResults.visibility = View.VISIBLE
+        txtYoutubeResultsEmpty.visibility = View.GONE
+        listYoutubeResults.visibility = View.VISIBLE
+        listYoutubeResults.setSelection(0)
     }
 
     /** Tapping a search result: translate its captions right away and open the player when ready. */

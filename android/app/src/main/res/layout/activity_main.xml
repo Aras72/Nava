@@ -1,21 +1,20 @@
 <?xml version="1.0" encoding="utf-8"?>
-<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:tools="http://schemas.android.com/tools"
-    android:id="@+id/rootScroll"
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/rootColumn"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:background="@color/bg"
-    android:fillViewport="true"
-    android:scrollbars="none">
+    android:orientation="vertical">
 
+    <!-- Fixed top: brand header + the two top-level tabs (Main / Subtitles) -->
     <LinearLayout
+        android:id="@+id/topBar"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:orientation="vertical"
         android:paddingLeft="16dp"
         android:paddingTop="8dp"
-        android:paddingRight="16dp"
-        android:paddingBottom="10dp">
+        android:paddingRight="16dp">
 
         <!-- Header -->
         <LinearLayout
@@ -56,512 +55,612 @@
             </LinearLayout>
         </LinearLayout>
 
-        <!-- Translate To -->
-        <LinearLayout style="@style/Card" android:layout_marginTop="10dp">
-
-            <TextView style="@style/CardTitle" android:text="@string/section_translate_to" />
-
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="8dp"
-                android:orientation="horizontal">
-
-                <TextView
-                    android:id="@+id/segFa"
-                    style="@style/Segment"
-                    android:text="@string/lang_persian" />
-
-                <View
-                    android:layout_width="8dp"
-                    android:layout_height="1dp" />
-
-                <TextView
-                    android:id="@+id/segEn"
-                    style="@style/Segment"
-                    android:text="@string/lang_english" />
-
-                <View
-                    android:layout_width="8dp"
-                    android:layout_height="1dp" />
-
-                <TextView
-                    android:id="@+id/segTr"
-                    style="@style/Segment"
-                    android:text="@string/lang_turkish" />
-            </LinearLayout>
-
-            <TextView
-                style="@style/Hint"
-                android:layout_marginTop="6dp"
-                android:text="@string/hint_translate_to" />
-        </LinearLayout>
-
-        <!-- Edge handle -->
-        <LinearLayout style="@style/Card" android:layout_marginTop="8dp">
-
-            <TextView style="@style/CardTitle" android:text="@string/section_edge_handle" />
-
-            <TextView
-                style="@style/Hint"
-                android:layout_marginTop="5dp"
-                android:text="@string/hint_edge_handle" />
-
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="8dp"
-                android:gravity="center_vertical"
-                android:orientation="horizontal">
-
-                <TextView
-                    android:id="@+id/txtEdgeState"
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_weight="1"
-                    android:paddingEnd="10dp"
-                    android:text="@string/state_off"
-                    android:textColor="@color/bone"
-                    android:textSize="13sp" />
-
-                <TextView
-                    android:id="@+id/btnEdge"
-                    style="@style/PrimaryButton"
-                    android:text="@string/start_edge" />
-            </LinearLayout>
-        </LinearLayout>
-
-        <!-- Live subtitles -->
-        <LinearLayout style="@style/Card" android:layout_marginTop="8dp">
-
-            <TextView style="@style/CardTitle" android:text="@string/section_live" />
-
-            <TextView
-                style="@style/Hint"
-                android:layout_marginTop="5dp"
-                android:text="@string/hint_live" />
-
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="8dp"
-                android:gravity="center_vertical"
-                android:orientation="horizontal">
-
-                <TextView
-                    android:id="@+id/txtLiveState"
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_weight="1"
-                    android:paddingEnd="10dp"
-                    android:text="@string/state_live_off"
-                    android:textColor="@color/bone"
-                    android:textSize="13sp" />
-
-                <TextView
-                    android:id="@+id/btnLive"
-                    style="@style/PrimaryButton"
-                    android:text="@string/start_live" />
-            </LinearLayout>
-        </LinearLayout>
-
-        <!-- YouTube subtitles -->
+        <!-- Top-level tabs: Main (dictation controls, models, permissions, history) and
+             Subtitles (live subtitles + YouTube subtitles search/player). The tabs stay
+             fixed above the content so neither page ever grows the screen longer. -->
         <LinearLayout
-            android:id="@+id/cardYoutube"
-            style="@style/Card"
-            android:layout_marginTop="8dp">
-
-            <TextView style="@style/CardTitle" android:text="@string/section_youtube" />
-
-            <TextView
-                style="@style/Hint"
-                android:layout_marginTop="5dp"
-                android:text="@string/hint_youtube" />
-
-            <EditText
-                android:id="@+id/edtYoutubeUrl"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="8dp"
-                android:background="@drawable/bg_input"
-                android:hint="@string/yt_url_hint"
-                android:imeOptions="actionGo"
-                android:importantForAutofill="no"
-                android:inputType="text"
-                android:paddingLeft="12dp"
-                android:paddingTop="11dp"
-                android:paddingRight="12dp"
-                android:paddingBottom="11dp"
-                android:singleLine="true"
-                android:textColor="@color/bone"
-                android:textColorHint="@color/muted"
-                android:textSize="13.5sp" />
-
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="8dp"
-                android:orientation="horizontal">
-
-                <TextView
-                    android:id="@+id/btnYoutubePaste"
-                    style="@style/SecondaryButton"
-                    android:layout_width="0dp"
-                    android:layout_weight="1"
-                    android:text="@string/action_paste" />
-
-                <View
-                    android:layout_width="10dp"
-                    android:layout_height="1dp" />
-
-                <TextView
-                    android:id="@+id/btnYoutubeTranslate"
-                    style="@style/PrimaryButton"
-                    android:layout_width="0dp"
-                    android:layout_weight="2"
-                    android:text="@string/action_translate" />
-            </LinearLayout>
-
-            <ProgressBar
-                android:id="@+id/progressYoutube"
-                style="?android:attr/progressBarStyleHorizontal"
-                android:layout_width="match_parent"
-                android:layout_height="6dp"
-                android:layout_marginTop="10dp"
-                android:max="1000"
-                android:progress="0"
-                android:progressDrawable="@drawable/progress_models"
-                android:visibility="gone" />
+            android:id="@+id/tabBar"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:orientation="horizontal">
 
             <TextView
-                android:id="@+id/txtYoutubeStatus"
-                style="@style/Hint"
-                android:layout_marginTop="6dp"
-                android:text="@string/yt_idle" />
+                android:id="@+id/tabMain"
+                style="@style/Segment"
+                android:text="@string/tab_main" />
 
-            <!-- Search results: plain vertical LinearLayout inside the root ScrollView.
-                 A nested ListView here collapsed to ~4 rows and stole vertical touch events
-                 from the ScrollView, so results past the 4th were unreachable (fixed in 1.2.1).
-                 Adding every result row to this container lets the main ScrollView scroll
-                 through the whole list natively. Rows are added in code by
-                 MainActivity.renderYoutubeResults(). -->
-            <LinearLayout
-                android:id="@+id/boxYoutubeResults"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="8dp"
-                android:orientation="vertical"
-                android:visibility="gone" />
+            <View
+                android:layout_width="8dp"
+                android:layout_height="1dp" />
 
-            <LinearLayout
-                android:id="@+id/rowYoutubeResult"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="8dp"
-                android:orientation="horizontal"
-                android:visibility="gone">
-
-                <TextView
-                    android:id="@+id/btnYoutubeOpen"
-                    style="@style/PrimaryButton"
-                    android:layout_width="0dp"
-                    android:layout_weight="3"
-                    android:text="@string/action_open_video" />
-
-                <View
-                    android:layout_width="10dp"
-                    android:layout_height="1dp" />
-
-                <TextView
-                    android:id="@+id/btnYoutubeShare"
-                    style="@style/SecondaryButton"
-                    android:layout_width="0dp"
-                    android:layout_weight="2"
-                    android:text="@string/action_share_srt" />
-            </LinearLayout>
+            <TextView
+                android:id="@+id/tabSubtitle"
+                style="@style/Segment"
+                android:text="@string/tab_subtitles" />
         </LinearLayout>
-
-        <!-- Models -->
-        <LinearLayout style="@style/Card" android:layout_marginTop="8dp">
-
-            <TextView style="@style/CardTitle" android:text="@string/section_models" />
-
-            <TextView
-                android:id="@+id/txtModelSpeech"
-                style="@style/StatusLine"
-                android:layout_marginTop="6dp"
-                android:text="@string/model_speech_missing" />
-
-            <TextView
-                android:id="@+id/txtModelTurkish"
-                style="@style/StatusLine"
-                android:text="@string/model_turkish_missing" />
-
-            <TextView
-                android:id="@+id/txtModelTranslate"
-                style="@style/StatusLine"
-                android:text="@string/model_translate_missing" />
-
-            <ProgressBar
-                android:id="@+id/progressModels"
-                style="?android:attr/progressBarStyleHorizontal"
-                android:layout_width="match_parent"
-                android:layout_height="6dp"
-                android:layout_marginTop="8dp"
-                android:max="1000"
-                android:progress="0"
-                android:progressDrawable="@drawable/progress_models" />
-
-            <TextView
-                android:id="@+id/txtModelProgress"
-                style="@style/Hint"
-                android:layout_marginTop="5dp"
-                android:text="@string/model_progress_idle" />
-
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="8dp"
-                android:orientation="horizontal">
-
-                <TextView
-                    android:id="@+id/btnDownload"
-                    style="@style/PrimaryButton"
-                    android:text="@string/download_models" />
-
-                <View
-                    android:layout_width="10dp"
-                    android:layout_height="1dp" />
-
-                <TextView
-                    android:id="@+id/btnDownloadTr"
-                    style="@style/SecondaryButton"
-                    android:text="@string/download_turkish" />
-            </LinearLayout>
-        </LinearLayout>
-
-        <!-- Permissions -->
-        <LinearLayout style="@style/Card" android:layout_marginTop="8dp">
-
-            <TextView style="@style/CardTitle" android:text="@string/section_permissions" />
-
-            <!-- Microphone -->
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="8dp"
-                android:gravity="center_vertical"
-                android:orientation="horizontal">
-
-                <LinearLayout
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_weight="1"
-                    android:orientation="vertical">
-
-                    <TextView
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:text="@string/perm_mic_title"
-                        android:textColor="@color/bone"
-                        android:textSize="14sp" />
-
-                    <TextView
-                        android:id="@+id/txtPermMic"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:text="@string/state_not_granted"
-                        android:textColor="@color/muted"
-                        android:textSize="12sp" />
-                </LinearLayout>
-
-                <TextView
-                    android:id="@+id/btnPermMic"
-                    style="@style/SmallSecondary"
-                    android:text="@string/action_grant" />
-            </LinearLayout>
-
-            <!-- Display over other apps -->
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="8dp"
-                android:gravity="center_vertical"
-                android:orientation="horizontal">
-
-                <LinearLayout
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_weight="1"
-                    android:orientation="vertical">
-
-                    <TextView
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:text="@string/perm_overlay_title"
-                        android:textColor="@color/bone"
-                        android:textSize="14sp" />
-
-                    <TextView
-                        android:id="@+id/txtPermOverlay"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:text="@string/state_not_allowed"
-                        android:textColor="@color/muted"
-                        android:textSize="12sp" />
-                </LinearLayout>
-
-                <TextView
-                    android:id="@+id/btnPermOverlay"
-                    style="@style/SmallSecondary"
-                    android:text="@string/action_open" />
-            </LinearLayout>
-
-            <!-- Accessibility -->
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="8dp"
-                android:gravity="center_vertical"
-                android:orientation="horizontal">
-
-                <LinearLayout
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_weight="1"
-                    android:orientation="vertical">
-
-                    <TextView
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:text="@string/perm_a11y_title"
-                        android:textColor="@color/bone"
-                        android:textSize="14sp" />
-
-                    <TextView
-                        android:id="@+id/txtPermA11y"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:text="@string/state_off_simple"
-                        android:textColor="@color/muted"
-                        android:textSize="12sp" />
-                </LinearLayout>
-
-                <TextView
-                    android:id="@+id/btnPermA11y"
-                    style="@style/SmallSecondary"
-                    android:text="@string/action_open" />
-            </LinearLayout>
-
-            <!-- Notifications -->
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="8dp"
-                android:gravity="center_vertical"
-                android:orientation="horizontal">
-
-                <LinearLayout
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_weight="1"
-                    android:orientation="vertical">
-
-                    <TextView
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:text="@string/perm_notif_title"
-                        android:textColor="@color/bone"
-                        android:textSize="14sp" />
-
-                    <TextView
-                        android:id="@+id/txtPermNotif"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:text="@string/state_not_granted"
-                        android:textColor="@color/muted"
-                        android:textSize="12sp" />
-                </LinearLayout>
-
-                <TextView
-                    android:id="@+id/btnPermNotif"
-                    style="@style/SmallSecondary"
-                    android:text="@string/action_allow" />
-            </LinearLayout>
-        </LinearLayout>
-
-        <!-- History -->
-        <LinearLayout style="@style/Card" android:layout_marginTop="8dp">
-
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:gravity="center_vertical"
-                android:orientation="horizontal">
-
-                <TextView
-                    style="@style/CardTitle"
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_weight="1"
-                    android:text="@string/section_history" />
-
-                <TextView
-                    android:id="@+id/btnClearHistory"
-                    style="@style/SmallSecondary"
-                    android:text="@string/action_clear" />
-            </LinearLayout>
-
-            <LinearLayout
-                android:id="@+id/historyList"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="2dp"
-                android:orientation="vertical" />
-
-            <TextView
-                android:id="@+id/txtHistoryEmpty"
-                style="@style/Hint"
-                android:layout_marginTop="5dp"
-                android:text="@string/history_empty" />
-        </LinearLayout>
-
-        <!-- Update footer -->
-        <LinearLayout style="@style/Card" android:layout_marginTop="8dp">
-
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:gravity="center_vertical"
-                android:orientation="horizontal">
-
-                <TextView
-                    android:id="@+id/txtUpdateVersion"
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_weight="1"
-                    android:paddingEnd="10dp"
-                    android:textColor="@color/bone"
-                    android:textSize="13sp"
-                    android:textStyle="bold" />
-
-                <TextView
-                    android:id="@+id/btnUpdate"
-                    style="@style/SmallSecondary"
-                    android:text="@string/update_check" />
-            </LinearLayout>
-
-            <TextView
-                android:id="@+id/txtUpdateStatus"
-                style="@style/Hint"
-                android:layout_marginTop="6dp"
-                android:text="@string/update_status_idle" />
-        </LinearLayout>
-
-        <TextView
-            style="@style/Hint"
-            android:layout_marginTop="10dp"
-            android:gravity="center"
-            android:text="@string/footer_note" />
     </LinearLayout>
-</ScrollView>
+
+    <FrameLayout
+        android:id="@+id/tabContent"
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1">
+
+        <!-- =========================================================== -->
+        <!-- MAIN TAB                                                    -->
+        <!-- =========================================================== -->
+        <ScrollView
+            android:id="@+id/mainScroll"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:clipToPadding="false"
+            android:fillViewport="true"
+            android:scrollbars="none">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:paddingLeft="16dp"
+                android:paddingTop="10dp"
+                android:paddingRight="16dp"
+                android:paddingBottom="10dp">
+
+                <!-- Translate To -->
+                <LinearLayout style="@style/Card">
+
+                    <TextView style="@style/CardTitle" android:text="@string/section_translate_to" />
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="8dp"
+                        android:orientation="horizontal">
+
+                        <TextView
+                            android:id="@+id/segFa"
+                            style="@style/Segment"
+                            android:text="@string/lang_persian" />
+
+                        <View
+                            android:layout_width="8dp"
+                            android:layout_height="1dp" />
+
+                        <TextView
+                            android:id="@+id/segEn"
+                            style="@style/Segment"
+                            android:text="@string/lang_english" />
+
+                        <View
+                            android:layout_width="8dp"
+                            android:layout_height="1dp" />
+
+                        <TextView
+                            android:id="@+id/segTr"
+                            style="@style/Segment"
+                            android:text="@string/lang_turkish" />
+                    </LinearLayout>
+
+                    <TextView
+                        style="@style/Hint"
+                        android:layout_marginTop="6dp"
+                        android:text="@string/hint_translate_to" />
+                </LinearLayout>
+
+                <!-- Edge handle -->
+                <LinearLayout style="@style/Card" android:layout_marginTop="8dp">
+
+                    <TextView style="@style/CardTitle" android:text="@string/section_edge_handle" />
+
+                    <TextView
+                        style="@style/Hint"
+                        android:layout_marginTop="5dp"
+                        android:text="@string/hint_edge_handle" />
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="8dp"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal">
+
+                        <TextView
+                            android:id="@+id/txtEdgeState"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:paddingEnd="10dp"
+                            android:text="@string/state_off"
+                            android:textColor="@color/bone"
+                            android:textSize="13sp" />
+
+                        <TextView
+                            android:id="@+id/btnEdge"
+                            style="@style/PrimaryButton"
+                            android:text="@string/start_edge" />
+                    </LinearLayout>
+                </LinearLayout>
+
+                <!-- Models -->
+                <LinearLayout style="@style/Card" android:layout_marginTop="8dp">
+
+                    <TextView style="@style/CardTitle" android:text="@string/section_models" />
+
+                    <TextView
+                        android:id="@+id/txtModelSpeech"
+                        style="@style/StatusLine"
+                        android:layout_marginTop="6dp"
+                        android:text="@string/model_speech_missing" />
+
+                    <TextView
+                        android:id="@+id/txtModelTurkish"
+                        style="@style/StatusLine"
+                        android:text="@string/model_turkish_missing" />
+
+                    <TextView
+                        android:id="@+id/txtModelTranslate"
+                        style="@style/StatusLine"
+                        android:text="@string/model_translate_missing" />
+
+                    <ProgressBar
+                        android:id="@+id/progressModels"
+                        style="?android:attr/progressBarStyleHorizontal"
+                        android:layout_width="match_parent"
+                        android:layout_height="6dp"
+                        android:layout_marginTop="8dp"
+                        android:max="1000"
+                        android:progress="0"
+                        android:progressDrawable="@drawable/progress_models" />
+
+                    <TextView
+                        android:id="@+id/txtModelProgress"
+                        style="@style/Hint"
+                        android:layout_marginTop="5dp"
+                        android:text="@string/model_progress_idle" />
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="8dp"
+                        android:orientation="horizontal">
+
+                        <TextView
+                            android:id="@+id/btnDownload"
+                            style="@style/PrimaryButton"
+                            android:text="@string/download_models" />
+
+                        <View
+                            android:layout_width="10dp"
+                            android:layout_height="1dp" />
+
+                        <TextView
+                            android:id="@+id/btnDownloadTr"
+                            style="@style/SecondaryButton"
+                            android:text="@string/download_turkish" />
+                    </LinearLayout>
+                </LinearLayout>
+
+                <!-- Permissions -->
+                <LinearLayout style="@style/Card" android:layout_marginTop="8dp">
+
+                    <TextView style="@style/CardTitle" android:text="@string/section_permissions" />
+
+                    <!-- Microphone -->
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="8dp"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal">
+
+                        <LinearLayout
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:orientation="vertical">
+
+                            <TextView
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:text="@string/perm_mic_title"
+                                android:textColor="@color/bone"
+                                android:textSize="14sp" />
+
+                            <TextView
+                                android:id="@+id/txtPermMic"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:text="@string/state_not_granted"
+                                android:textColor="@color/muted"
+                                android:textSize="12sp" />
+                        </LinearLayout>
+
+                        <TextView
+                            android:id="@+id/btnPermMic"
+                            style="@style/SmallSecondary"
+                            android:text="@string/action_grant" />
+                    </LinearLayout>
+
+                    <!-- Display over other apps -->
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="8dp"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal">
+
+                        <LinearLayout
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:orientation="vertical">
+
+                            <TextView
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:text="@string/perm_overlay_title"
+                                android:textColor="@color/bone"
+                                android:textSize="14sp" />
+
+                            <TextView
+                                android:id="@+id/txtPermOverlay"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:text="@string/state_not_allowed"
+                                android:textColor="@color/muted"
+                                android:textSize="12sp" />
+                        </LinearLayout>
+
+                        <TextView
+                            android:id="@+id/btnPermOverlay"
+                            style="@style/SmallSecondary"
+                            android:text="@string/action_open" />
+                    </LinearLayout>
+
+                    <!-- Accessibility -->
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="8dp"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal">
+
+                        <LinearLayout
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:orientation="vertical">
+
+                            <TextView
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:text="@string/perm_a11y_title"
+                                android:textColor="@color/bone"
+                                android:textSize="14sp" />
+
+                            <TextView
+                                android:id="@+id/txtPermA11y"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:text="@string/state_off_simple"
+                                android:textColor="@color/muted"
+                                android:textSize="12sp" />
+                        </LinearLayout>
+
+                        <TextView
+                            android:id="@+id/btnPermA11y"
+                            style="@style/SmallSecondary"
+                            android:text="@string/action_open" />
+                    </LinearLayout>
+
+                    <!-- Notifications -->
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="8dp"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal">
+
+                        <LinearLayout
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:orientation="vertical">
+
+                            <TextView
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:text="@string/perm_notif_title"
+                                android:textColor="@color/bone"
+                                android:textSize="14sp" />
+
+                            <TextView
+                                android:id="@+id/txtPermNotif"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:text="@string/state_not_granted"
+                                android:textColor="@color/muted"
+                                android:textSize="12sp" />
+                        </LinearLayout>
+
+                        <TextView
+                            android:id="@+id/btnPermNotif"
+                            style="@style/SmallSecondary"
+                            android:text="@string/action_allow" />
+                    </LinearLayout>
+                </LinearLayout>
+
+                <!-- History -->
+                <LinearLayout style="@style/Card" android:layout_marginTop="8dp">
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal">
+
+                        <TextView
+                            style="@style/CardTitle"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:text="@string/section_history" />
+
+                        <TextView
+                            android:id="@+id/btnClearHistory"
+                            style="@style/SmallSecondary"
+                            android:text="@string/action_clear" />
+                    </LinearLayout>
+
+                    <LinearLayout
+                        android:id="@+id/historyList"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="2dp"
+                        android:orientation="vertical" />
+
+                    <TextView
+                        android:id="@+id/txtHistoryEmpty"
+                        style="@style/Hint"
+                        android:layout_marginTop="5dp"
+                        android:text="@string/history_empty" />
+                </LinearLayout>
+
+                <!-- Update footer -->
+                <LinearLayout style="@style/Card" android:layout_marginTop="8dp">
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal">
+
+                        <TextView
+                            android:id="@+id/txtUpdateVersion"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:paddingEnd="10dp"
+                            android:textColor="@color/bone"
+                            android:textSize="13sp"
+                            android:textStyle="bold" />
+
+                        <TextView
+                            android:id="@+id/btnUpdate"
+                            style="@style/SmallSecondary"
+                            android:text="@string/update_check" />
+                    </LinearLayout>
+
+                    <TextView
+                        android:id="@+id/txtUpdateStatus"
+                        style="@style/Hint"
+                        android:layout_marginTop="6dp"
+                        android:text="@string/update_status_idle" />
+                </LinearLayout>
+
+                <TextView
+                    style="@style/Hint"
+                    android:layout_marginTop="10dp"
+                    android:gravity="center"
+                    android:text="@string/footer_note" />
+            </LinearLayout>
+        </ScrollView>
+
+        <!-- =========================================================== -->
+        <!-- SUBTITLES TAB                                               -->
+        <!-- Fixed-height page: the YouTube card fills the remaining     -->
+        <!-- height and the results field inside it takes whatever is    -->
+        <!-- left — the page itself NEVER grows with the number of       -->
+        <!-- results; the ListView scrolls internally.                   -->
+        <!-- =========================================================== -->
+        <LinearLayout
+            android:id="@+id/subtitleTab"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:orientation="vertical"
+            android:paddingLeft="16dp"
+            android:paddingTop="10dp"
+            android:paddingRight="16dp"
+            android:paddingBottom="10dp"
+            android:visibility="gone">
+
+            <!-- Live subtitles -->
+            <LinearLayout style="@style/Card">
+
+                <TextView style="@style/CardTitle" android:text="@string/section_live" />
+
+                <TextView
+                    style="@style/Hint"
+                    android:layout_marginTop="5dp"
+                    android:text="@string/hint_live" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        android:id="@+id/txtLiveState"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:paddingEnd="10dp"
+                        android:text="@string/state_live_off"
+                        android:textColor="@color/bone"
+                        android:textSize="13sp" />
+
+                    <TextView
+                        android:id="@+id/btnLive"
+                        style="@style/PrimaryButton"
+                        android:text="@string/start_live" />
+                </LinearLayout>
+            </LinearLayout>
+
+            <!-- YouTube subtitles: link / search input + actions + status + a bounded,
+                 internally scrolling results field that fills the rest of the page. -->
+            <LinearLayout
+                android:id="@+id/cardYoutube"
+                style="@style/Card"
+                android:layout_height="0dp"
+                android:layout_marginTop="8dp"
+                android:layout_weight="1">
+
+                <TextView style="@style/CardTitle" android:text="@string/section_youtube" />
+
+                <TextView
+                    style="@style/Hint"
+                    android:layout_marginTop="5dp"
+                    android:text="@string/hint_youtube" />
+
+                <EditText
+                    android:id="@+id/edtYoutubeUrl"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:background="@drawable/bg_input"
+                    android:hint="@string/yt_url_hint"
+                    android:imeOptions="actionGo"
+                    android:importantForAutofill="no"
+                    android:inputType="text"
+                    android:paddingLeft="12dp"
+                    android:paddingTop="11dp"
+                    android:paddingRight="12dp"
+                    android:paddingBottom="11dp"
+                    android:singleLine="true"
+                    android:textColor="@color/bone"
+                    android:textColorHint="@color/muted"
+                    android:textSize="13.5sp" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        android:id="@+id/btnYoutubePaste"
+                        style="@style/SecondaryButton"
+                        android:layout_width="0dp"
+                        android:layout_weight="1"
+                        android:text="@string/action_paste" />
+
+                    <View
+                        android:layout_width="10dp"
+                        android:layout_height="1dp" />
+
+                    <TextView
+                        android:id="@+id/btnYoutubeTranslate"
+                        style="@style/PrimaryButton"
+                        android:layout_width="0dp"
+                        android:layout_weight="2"
+                        android:text="@string/action_translate" />
+                </LinearLayout>
+
+                <ProgressBar
+                    android:id="@+id/progressYoutube"
+                    style="?android:attr/progressBarStyleHorizontal"
+                    android:layout_width="match_parent"
+                    android:layout_height="6dp"
+                    android:layout_marginTop="10dp"
+                    android:max="1000"
+                    android:progress="0"
+                    android:progressDrawable="@drawable/progress_models"
+                    android:visibility="gone" />
+
+                <TextView
+                    android:id="@+id/txtYoutubeStatus"
+                    style="@style/Hint"
+                    android:layout_marginTop="6dp"
+                    android:ellipsize="end"
+                    android:maxLines="2"
+                    android:text="@string/yt_idle" />
+
+                <LinearLayout
+                    android:id="@+id/rowYoutubeResult"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:orientation="horizontal"
+                    android:visibility="gone">
+
+                    <TextView
+                        android:id="@+id/btnYoutubeOpen"
+                        style="@style/PrimaryButton"
+                        android:layout_width="0dp"
+                        android:layout_weight="3"
+                        android:text="@string/action_open_video" />
+
+                    <View
+                        android:layout_width="10dp"
+                        android:layout_height="1dp" />
+
+                    <TextView
+                        android:id="@+id/btnYoutubeShare"
+                        style="@style/SecondaryButton"
+                        android:layout_width="0dp"
+                        android:layout_weight="2"
+                        android:text="@string/action_share_srt" />
+                </LinearLayout>
+
+                <!-- Bounded results field: fixed by the card's remaining height (weight=1),
+                     clipped by the FrameLayout and scrolled internally by the ListView.
+                     Adding 5 or 50 results never changes the field height or the page. -->
+                <FrameLayout
+                    android:id="@+id/boxYoutubeResults"
+                    android:layout_width="match_parent"
+                    android:layout_height="0dp"
+                    android:layout_marginTop="8dp"
+                    android:layout_weight="1"
+                    android:background="@drawable/bg_input"
+                    android:minHeight="96dp">
+
+                    <ListView
+                        android:id="@+id/listYoutubeResults"
+                        android:layout_width="match_parent"
+                        android:layout_height="match_parent"
+                        android:clipToPadding="false"
+                        android:divider="@null"
+                        android:dividerHeight="0dp"
+                        android:padding="4dp"
+                        android:scrollbarStyle="insideOverlay"
+                        android:scrollbars="vertical"
+                        android:visibility="gone" />
+
+                    <TextView
+                        android:id="@+id/txtYoutubeResultsEmpty"
+                        android:layout_width="match_parent"
+                        android:layout_height="match_parent"
+                        android:gravity="center"
+                        android:lineSpacingMultiplier="1.15"
+                        android:padding="14dp"
+                        android:text="@string/yt_results_empty"
+                        android:textColor="@color/muted"
+                        android:textSize="12.5sp" />
+                </FrameLayout>
+            </LinearLayout>
+        </LinearLayout>
+    </FrameLayout>
+</LinearLayout>
