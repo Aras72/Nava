@@ -7,7 +7,8 @@ import {
   extractYtInitialPlayerResponse, parsePlayerInfo, pickCaptionTrack, langMatches,
   parseCaptionsBody, mergeCaptionCues, classifyYouTubeInput,
   buildWatchUrl, buildSearchUrl, buildCaptionUrl, applyProxy, normalizeProxyUrl,
-  parseYouTubeSearchResults, formatDurationMs, findActiveCue
+  parseYouTubeSearchResults, formatDurationMs, findActiveCue,
+  detectIOS, shouldAutoRestartSpeech, classifySpeechError, chooseSpeechEngine
 } from './nava-core.js';
 
 const $ = (id) => document.getElementById(id);
@@ -41,7 +42,7 @@ const els = {
   tabBtns: { main: $('tabbtn-main'), subs: $('tabbtn-subs'), settings: $('tabbtn-settings') },
   // main
   inLang: $('inLang'), outLang: $('outLang'),
-  micCard: document.querySelector('.mic-card'), micBtn: $('micBtn'), micStatus: $('micStatus'), micHint: $('micHint'),
+  micCard: document.querySelector('.mic-card'), micBtn: $('micBtn'), micStatus: $('micStatus'), micHint: $('micHint'), micEngine: $('micEngine'),
   transcript: $('transcript'), copyTranscript: $('copyTranscript'),
   translation: $('translation'), trProvider: $('trProvider'), copyTranslation: $('copyTranslation'),
   translateBtn: $('translateBtn'), transStatus: $('transStatus'),
@@ -67,7 +68,7 @@ const els = {
 const state = {
   tab: 'main',
   settings: { geminiKey: '', proxyUrl: '' },
-  prefs: { inLang: 'auto', outLang: 'fa', subTarget: 'fa' },
+  prefs: { inLang: 'auto', outLang: 'fa', subTarget: 'fa', speechEngine: '' },
   history: [],
   activeEntryId: null,
   translateToken: 0,
@@ -212,6 +213,7 @@ function loadSettings() {
   if (!['auto', 'fa', 'en', 'tr'].includes(state.prefs.inLang)) state.prefs.inLang = 'auto';
   if (!['none', 'fa', 'en', 'tr'].includes(state.prefs.outLang)) state.prefs.outLang = 'fa';
   if (!['fa', 'en', 'tr'].includes(state.prefs.subTarget)) state.prefs.subTarget = 'fa';
+  if (!['', 'speech', 'gemini'].includes(state.prefs.speechEngine)) state.prefs.speechEngine = '';
 
   els.inLang.value = state.prefs.inLang;
   els.outLang.value = state.prefs.outLang;
@@ -521,6 +523,15 @@ els.transcript.addEventListener('input', () => autoGrow(els.transcript));
 // ---------------------------------------------------------------------------
 const SR = window.SpeechRecognition || window.webkitSpeechRecognition || null;
 const SR_LANG = { fa: 'fa-IR', en: 'en-US', tr: 'tr-TR' };
+const IS_IOS = detectIOS(navigator);
+
+// iPhone Safari re-prompts for the microphone on every programmatic start() and ends a
+// dictation session after a short pause, so on iOS each tap is one clean explicit session.
+const IOS_PERMISSION_HINT = 'Microphone is blocked. In Safari tap the aA / ••• menu on this page → Website Settings → Microphone → Allow. Voice typing also needs Dictation on: Settings → General → Keyboard → Enable Dictation. Then tap the mic again.';
+const PERMISSION_HINT = 'Microphone permission was denied. Allow microphone access for this site, then tap the mic again — or type below.';
+const IOS_NO_TEXT_HINT = 'Nothing was heard. Check that Dictation is on in Settings → General → Keyboard and that Microphone is allowed for this site, then tap the mic and speak after “Listening…” appears.';
+const IOS_GEMINI_HINT = 'Safari voice typing stops after a short pause. Add a free Gemini key in Settings → Gemini API key and Nava records your voice instead — more reliable for long Persian speech.';
+const IOS_CONTINUE_HINT = 'Tap the mic again to keep speaking.';
 
 let listening = false;
 let listenMode = null; // 'speech' | 'gemini'
@@ -539,6 +550,7 @@ let mediaRecorder = null;
 let mediaStream = null;
 let mediaChunks = [];
 let recordMime = '';
+let speechSessionError = '';
 
 function deviceSpeechLang(code) {
   if (SR_LANG[code]) return SR_LANG[code];
@@ -553,11 +565,35 @@ function showMicHint(text) {
   els.micHint.textContent = text || '';
 }
 
+function micPermissionHint() {
+  return IS_IOS ? IOS_PERMISSION_HINT : PERMISSION_HINT;
+}
+
+function currentSpeechEngine() {
+  return chooseSpeechEngine({
+    isIOS: IS_IOS,
+    hasSR: !!SR,
+    hasGeminiKey: !!state.settings.geminiKey,
+    preference: state.prefs.speechEngine
+  });
+}
+
+function updateMicEngineUI() {
+  if (!els.micEngine) return;
+  const both = !!SR && !!state.settings.geminiKey;
+  els.micEngine.hidden = !both;
+  if (!both) return;
+  const engine = currentSpeechEngine();
+  els.micEngine.textContent = engine === 'gemini'
+    ? 'Engine: Gemini recording · switch to Safari voice'
+    : 'Engine: Safari voice · switch to Gemini recording';
+  els.micEngine.classList.toggle('is-gemini', engine === 'gemini');
+}
+
 function updateMicHintForCapabilities() {
+  updateMicEngineUI();
   if (listening || transcribing) return;
-  if (SR) { showMicHint(''); return; }
-  if (state.settings.geminiKey) { showMicHint(''); return; }
-  // Only show the note once the user actually tries; keep the idle screen clean.
+  // Keep the idle screen clean; hints appear only after the user actually tries.
   showMicHint('');
 }
 
@@ -583,18 +619,24 @@ function renderLiveTranscript() {
 function makeRecognizer(lang) {
   const r = new SR();
   r.lang = lang;
-  r.continuous = true;
+  // iOS Safari ignores continuous mode and re-prompts for the mic on every automatic
+  // start(); there, one clean explicit session per tap is all we ever run.
+  r.continuous = !IS_IOS;
   r.interimResults = true;
   r.maxAlternatives = 1;
 
   r.onresult = (event) => {
-    restartCount = 0;
+    if (!listening || recognizer !== r) return;
+    if (!IS_IOS) restartCount = 0;
     let interim = '';
     for (let i = event.resultIndex; i < event.results.length; i++) {
       const result = event.results[i];
       const piece = result && result[0] ? result[0].transcript : '';
-      if (result.isFinal) finalText = joinParts(finalText, piece);
-      else interim = joinParts(interim, piece);
+      if (result && result.isFinal) {
+        if (piece && piece.trim()) finalText = joinParts(finalText, piece);
+      } else if (piece) {
+        interim = joinParts(interim, piece);
+      }
     }
     interimText = interim;
     renderLiveTranscript();
@@ -602,23 +644,41 @@ function makeRecognizer(lang) {
 
   r.onerror = (event) => {
     const err = (event && event.error) || '';
+    if (!listening || recognizer !== r) return;
+    speechSessionError = err;
+    // Silence and aborts just end the session; onend decides whether a restart is allowed.
     if (err === 'no-speech' || err === 'aborted') return;
-    if (err === 'not-allowed' || err === 'service-not-allowed') {
-      stopListening({ discard: true });
-      showMicHint('Microphone or speech permission was denied. Allow it in Safari, or type below.');
-      return;
-    }
-    if (err === 'network') {
-      stopListening({ discard: true });
-      showMicHint('Speech recognition is unreachable right now. Check your connection or type below.');
-      return;
-    }
+    const kind = classifySpeechError(err);
     stopListening({ discard: true });
-    showMicHint(`Speech recognition stopped (${err}). Type or paste text below instead.`);
+    if (kind === 'permission') {
+      showMicHint(micPermissionHint());
+    } else if (kind === 'network') {
+      showMicHint('Speech recognition is unreachable right now. Check your connection or type below.');
+    } else {
+      showMicHint(`Speech recognition stopped (${err}). Type or paste text below instead.`);
+    }
   };
 
   r.onend = () => {
+    if (recognizer !== r) return;
     if (!listening || listenMode !== 'speech') return;
+    const err = speechSessionError;
+    speechSessionError = '';
+    recognizer = null; // the session has already ended — nothing left to abort
+    if (!shouldAutoRestartSpeech({ isIOS: IS_IOS, listening, mode: 'speech', error: err })) {
+      if (IS_IOS) {
+        // One explicit session per tap on iPhone: commit what was heard and stop.
+        const hadText = !!(finalText.trim() || interimText.trim());
+        stopListening({ note: hadText ? 'Tap to speak again' : 'Tap to speak' });
+        if (!hadText) showMicHint(IOS_NO_TEXT_HINT);
+        else if (!state.settings.geminiKey) showMicHint(IOS_GEMINI_HINT);
+        else showMicHint(IOS_CONTINUE_HINT);
+        return;
+      }
+      // Permission errors were already reported in onerror; anything else ends cleanly.
+      stopListening({ note: 'Tap to speak' });
+      return;
+    }
     restartRecognition();
   };
 
@@ -626,7 +686,7 @@ function makeRecognizer(lang) {
 }
 
 function restartRecognition() {
-  if (!listening || listenMode !== 'speech') return;
+  if (!listening || listenMode !== 'speech' || IS_IOS) return;
   if (Date.now() - listenStartedAt >= MAX_RECORD_MS) {
     stopListening({ note: 'Stopped at 10:00' });
     return;
@@ -644,7 +704,7 @@ function restartRecognition() {
   }
   clearTimeout(restartTimer);
   restartTimer = setTimeout(() => {
-    if (!listening || listenMode !== 'speech') return;
+    if (!listening || listenMode !== 'speech' || IS_IOS) return;
     try {
       recognizer = makeRecognizer(currentSrLang);
       recognizer.start();
@@ -661,6 +721,7 @@ function startSpeech() {
   baseText = els.transcript.value.trim();
   finalText = '';
   interimText = '';
+  speechSessionError = '';
   listenStartedAt = Date.now();
   restartWindowStart = listenStartedAt;
   restartCount = 0;
@@ -759,7 +820,10 @@ async function startGeminiRecording() {
   try {
     stream = await navigator.mediaDevices.getUserMedia({ audio: true });
   } catch (e) {
-    showMicHint('Microphone permission was denied. Allow it in Safari, or type below.');
+    const name = e && e.name;
+    if (name === 'NotAllowedError' || name === 'SecurityError') showMicHint(micPermissionHint());
+    else if (name === 'NotFoundError') showMicHint('No microphone was found on this device. Type or paste text below.');
+    else showMicHint('Could not open the microphone. Type or paste text below.');
     return;
   }
   const candidates = ['audio/mp4', 'audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus'];
@@ -857,18 +921,30 @@ async function onMicClick() {
     return;
   }
   if (transcribing) return;
-  if (SR) {
-    startSpeech();
+  const engine = currentSpeechEngine();
+  if (engine === 'gemini') {
+    await startGeminiRecording();
     return;
   }
-  if (state.settings.geminiKey) {
-    await startGeminiRecording();
+  if (engine === 'speech') {
+    startSpeech();
     return;
   }
   showMicHint("Speech recognition isn't available in this browser. Type or paste text below — or add a Gemini key in Settings for audio transcription.");
 }
 
 els.micBtn.addEventListener('click', onMicClick);
+
+if (els.micEngine) {
+  els.micEngine.addEventListener('click', () => {
+    if (listening || transcribing) return;
+    const current = currentSpeechEngine();
+    state.prefs.speechEngine = current === 'gemini' ? 'speech' : 'gemini';
+    savePrefs();
+    updateMicEngineUI();
+    showMicHint('');
+  });
+}
 
 // ---------------------------------------------------------------------------
 // Subtitles tab — YouTube

@@ -3,7 +3,7 @@
  * No DOM access here so every function can be tested directly under Node.
  */
 
-export const APP_VERSION = 'web-v1.0.0';
+export const APP_VERSION = 'web-v1.0.1';
 export const GEMINI_MODEL = 'gemini-3.5-flash-lite';
 export const LANG_NAMES = { fa: 'Persian', en: 'English', tr: 'Turkish' };
 export const MAX_RECORD_MS = 10 * 60 * 1000;
@@ -1168,4 +1168,61 @@ export function findActiveCue(cues, tSec) {
     if (i < ans && ms - list[i].endMs > 4000) break;
   }
   return -1;
+}
+
+// ---------------------------------------------------------------------------
+// Speech engine selection (iOS-safe dictation)
+// ---------------------------------------------------------------------------
+
+/** True on iPhone/iPad/iPod (including iPadOS reporting itself as a Mac with touch). */
+export function detectIOS(navLike = {}) {
+  const ua = String(navLike.userAgent || '');
+  const platform = String(navLike.platform || '');
+  const touch = Number(navLike.maxTouchPoints || 0);
+  return /iPad|iPhone|iPod/.test(ua) || (platform === 'MacIntel' && touch > 1);
+}
+
+/** Errors after which the microphone must never be started again without a tap. */
+export const SPEECH_BLOCKING_ERRORS = Object.freeze(['not-allowed', 'service-not-allowed', 'aborted']);
+
+/**
+ * Whether a finished speech-recognition session may be restarted automatically.
+ * iOS Safari asks for the microphone again on every programmatic start() and drops
+ * the session after a short pause without returning text, so on iOS each session is
+ * one explicit user tap. Permission errors never auto-restart on any platform.
+ */
+export function shouldAutoRestartSpeech({ isIOS = false, listening = true, mode = 'speech', error = '' } = {}) {
+  if (!listening || mode !== 'speech') return false;
+  if (isIOS) return false;
+  const err = String(error || '').toLowerCase();
+  if (SPEECH_BLOCKING_ERRORS.includes(err)) return false;
+  return true;
+}
+
+/** Map a SpeechRecognition error code to the kind of message the UI should show. */
+export function classifySpeechError(error) {
+  const err = String(error || '').toLowerCase();
+  if (err === 'not-allowed' || err === 'service-not-allowed') return 'permission';
+  if (err === 'network') return 'network';
+  if (err === 'no-speech' || err === 'aborted') return 'silent';
+  return 'other';
+}
+
+/**
+ * Pick the recording engine for a mic tap.
+ *   'speech'  → Web Speech API (Safari / Chrome dictation)
+ *   'gemini'  → MediaRecorder → Gemini audio transcription
+ *   ''        → neither available
+ * On iOS a saved Gemini key wins by default: Safari's webkitSpeechRecognition stops
+ * after a short pause and often returns empty text for Persian. `preference` is an
+ * explicit choice ('speech' | 'gemini' | '') from the engine switch under the mic.
+ */
+export function chooseSpeechEngine({ isIOS = false, hasSR = false, hasGeminiKey = false, preference = '' } = {}) {
+  const pref = String(preference || '');
+  if (pref === 'gemini' && hasGeminiKey) return 'gemini';
+  if (pref === 'speech' && hasSR) return 'speech';
+  if (isIOS && hasGeminiKey) return 'gemini';
+  if (hasSR) return 'speech';
+  if (hasGeminiKey) return 'gemini';
+  return '';
 }
