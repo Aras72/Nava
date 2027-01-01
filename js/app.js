@@ -1,0 +1,1671 @@
+/* Nava web app — UI glue on top of js/nava-core.js */
+import {
+  APP_VERSION, LANG_NAMES, MAX_RECORD_MS,
+  normalizeLang, formatElapsed, cleanCueText,
+  parseSubtitles, serializeSrt, formatSrtTime, translateLines,
+  TranslationChain, translateWithGemini, transcribeWithGemini,
+  extractYtInitialPlayerResponse, parsePlayerInfo, pickCaptionTrack, langMatches,
+  parseCaptionsBody, mergeCaptionCues, classifyYouTubeInput,
+  buildWatchUrl, buildSearchUrl, buildCaptionUrl, applyProxy, normalizeProxyUrl,
+  parseYouTubeSearchResults, formatDurationMs, findActiveCue
+} from './nava-core.js';
+
+const $ = (id) => document.getElementById(id);
+const store = {
+  get(key, fallback = '') {
+    try { const v = localStorage.getItem(key); return v == null ? fallback : v; } catch { return fallback; }
+  },
+  set(key, value) {
+    try { localStorage.setItem(key, value); } catch { /* storage full or blocked */ }
+  },
+  remove(key) {
+    try { localStorage.removeItem(key); } catch { /* ignore */ }
+  }
+};
+
+const K = {
+  gemini: 'nava.geminiKey',
+  proxy: 'nava.proxyUrl',
+  prefs: 'nava.prefs',
+  history: 'nava.history'
+};
+
+// ---------------------------------------------------------------------------
+// DOM references
+// ---------------------------------------------------------------------------
+const els = {
+  app: $('app'),
+  offlineChip: $('offlineChip'),
+  // tabs
+  tabMain: $('tab-main'), tabSubs: $('tab-subs'), tabSettings: $('tab-settings'),
+  tabBtns: { main: $('tabbtn-main'), subs: $('tabbtn-subs'), settings: $('tabbtn-settings') },
+  // main
+  inLang: $('inLang'), outLang: $('outLang'),
+  micCard: document.querySelector('.mic-card'), micBtn: $('micBtn'), micStatus: $('micStatus'), micHint: $('micHint'),
+  transcript: $('transcript'), copyTranscript: $('copyTranscript'),
+  translation: $('translation'), trProvider: $('trProvider'), copyTranslation: $('copyTranslation'),
+  translateBtn: $('translateBtn'), transStatus: $('transStatus'),
+  historyList: $('historyList'), clearHistory: $('clearHistory'),
+  // subtitles
+  subTarget: $('subTarget'),
+  proxyBadge: $('proxyBadge'), ytInput: $('ytInput'), ytGo: $('ytGo'), ytHint: $('ytHint'),
+  ytProgress: $('ytProgress'), ytProgressFill: $('ytProgressFill'), ytProgressText: $('ytProgressText'),
+  ytResults: $('ytResults'), ytPlayerWrap: $('ytPlayerWrap'), ytPlayer: $('ytPlayer'), ytCaption: $('ytCaption'),
+  ytTitle: $('ytTitle'), ytOpen: $('ytOpen'), ytCopy: $('ytCopy'), ytDownload: $('ytDownload'), ytMessage: $('ytMessage'),
+  dropZone: $('dropZone'), subFile: $('subFile'), subPaste: $('subPaste'), subLoadPaste: $('subLoadPaste'),
+  subMeta: $('subMeta'), subTranslate: $('subTranslate'),
+  subProgress: $('subProgress'), subProgressFill: $('subProgressFill'), subProgressText: $('subProgressText'), subCancel: $('subCancel'),
+  subSearchRow: $('subSearchRow'), subSearch: $('subSearch'), subCount: $('subCount'), subPrev: $('subPrev'), subNext: $('subNext'),
+  cueBox: $('cueBox'), subCopy: $('subCopy'), subDownload: $('subDownload'),
+  // settings
+  geminiKey: $('geminiKey'), geminiToggle: $('geminiToggle'), geminiSave: $('geminiSave'), geminiTest: $('geminiTest'),
+  geminiClear: $('geminiClear'), geminiStatus: $('geminiStatus'),
+  proxyUrl: $('proxyUrl'), proxySave: $('proxySave'), proxyTest: $('proxyTest'), proxyClear: $('proxyClear'), proxyStatus: $('proxyStatus'),
+  installBtn: $('installBtn'), versionBadge: $('versionBadge')
+};
+
+const state = {
+  tab: 'main',
+  settings: { geminiKey: '', proxyUrl: '' },
+  prefs: { inLang: 'auto', outLang: 'fa', subTarget: 'fa' },
+  history: [],
+  activeEntryId: null,
+  translateToken: 0,
+  deferredInstall: null
+};
+
+const chain = new TranslationChain({ geminiKey: '' });
+
+// ---------------------------------------------------------------------------
+// Small UI helpers
+// ---------------------------------------------------------------------------
+function uid() {
+  return Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+}
+
+function setDir(el, rtl) {
+  el.classList.toggle('rtl', !!rtl);
+  if (el.tagName === 'TEXTAREA' || el.tagName === 'DIV' || el.tagName === 'P') el.dir = rtl ? 'rtl' : 'ltr';
+}
+
+function isPersianText(text) {
+  return /[\u0600-\u06FF]/.test(String(text || ''));
+}
+
+function autoGrow(el) {
+  if (!el) return;
+  el.style.height = 'auto';
+  const next = Math.max(92, Math.min(180, el.scrollHeight + 2));
+  el.style.height = next + 'px';
+}
+
+function setStatus(el, text, kind = '') {
+  if (!el) return;
+  el.textContent = text || '';
+  const base = el.classList.contains('status-text') ? 'status-text' : 'status-line';
+  el.className = base + (kind ? ' ' + kind : '');
+}
+
+function flashButton(btn, label, cls = 'copied', ms = 1500) {
+  if (!btn) return;
+  if (!btn.dataset.label) btn.dataset.label = btn.textContent;
+  btn.textContent = label;
+  btn.classList.add(cls);
+  clearTimeout(btn._flashTimer);
+  btn._flashTimer = setTimeout(() => {
+    btn.textContent = btn.dataset.label;
+    btn.classList.remove(cls);
+  }, ms);
+}
+
+function fallbackCopy(text) {
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.setAttribute('readonly', '');
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  ta.style.top = '0';
+  document.body.appendChild(ta);
+  ta.select();
+  ta.setSelectionRange(0, text.length);
+  const ok = document.execCommand && document.execCommand('copy');
+  ta.remove();
+  if (!ok) throw new Error('copy failed');
+}
+
+async function copyText(text, btn) {
+  if (!text || !String(text).trim()) return false;
+  try {
+    if (navigator.clipboard && window.isSecureContext) await navigator.clipboard.writeText(String(text));
+    else fallbackCopy(String(text));
+    if (btn) flashButton(btn, 'Copied ✓');
+    return true;
+  } catch (e) {
+    try {
+      fallbackCopy(String(text));
+      if (btn) flashButton(btn, 'Copied ✓');
+      return true;
+    } catch (e2) {
+      if (btn) flashButton(btn, 'Copy failed', 'confirm');
+      return false;
+    }
+  }
+}
+
+function downloadTextFile(text, filename, mime = 'application/x-subrip;charset=utf-8') {
+  const blob = new Blob([text], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.rel = 'noopener';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+}
+
+function fmtHistoryTime(ts) {
+  try {
+    return new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }).format(new Date(ts));
+  } catch {
+    return new Date(ts).toLocaleString();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Tabs
+// ---------------------------------------------------------------------------
+const TAB_NAMES = ['main', 'subs', 'settings'];
+
+function switchTab(name, { writeHash = true } = {}) {
+  if (!TAB_NAMES.includes(name)) name = 'main';
+  state.tab = name;
+  for (const t of TAB_NAMES) {
+    const on = t === name;
+    const panel = els['tab' + t.charAt(0).toUpperCase() + t.slice(1)];
+    const btn = els.tabBtns[t];
+    panel.classList.toggle('is-active', on);
+    panel.hidden = !on;
+    btn.classList.toggle('is-active', on);
+    btn.setAttribute('aria-selected', on ? 'true' : 'false');
+  }
+  if (writeHash) {
+    try { history.replaceState(null, '', '#' + name); } catch { /* ignore */ }
+  }
+}
+
+for (const t of TAB_NAMES) {
+  els.tabBtns[t].addEventListener('click', () => switchTab(t));
+}
+
+// ---------------------------------------------------------------------------
+// Settings / prefs persistence
+// ---------------------------------------------------------------------------
+function loadSettings() {
+  state.settings.geminiKey = store.get(K.gemini, '').trim();
+  state.settings.proxyUrl = store.get(K.proxy, '').trim();
+  try {
+    const p = JSON.parse(store.get(K.prefs, '{}'));
+    if (p && typeof p === 'object') state.prefs = { ...state.prefs, ...p };
+  } catch { /* ignore */ }
+  if (!['auto', 'fa', 'en', 'tr'].includes(state.prefs.inLang)) state.prefs.inLang = 'auto';
+  if (!['none', 'fa', 'en', 'tr'].includes(state.prefs.outLang)) state.prefs.outLang = 'fa';
+  if (!['fa', 'en', 'tr'].includes(state.prefs.subTarget)) state.prefs.subTarget = 'fa';
+
+  els.inLang.value = state.prefs.inLang;
+  els.outLang.value = state.prefs.outLang;
+  els.subTarget.value = state.prefs.subTarget;
+  els.geminiKey.value = state.settings.geminiKey;
+  els.proxyUrl.value = state.settings.proxyUrl;
+  chain.setGeminiKey(state.settings.geminiKey);
+  els.versionBadge.textContent = APP_VERSION;
+  updateProxyBadge();
+  updateMicHintForCapabilities();
+}
+
+function savePrefs() {
+  state.prefs.inLang = els.inLang.value;
+  state.prefs.outLang = els.outLang.value;
+  state.prefs.subTarget = els.subTarget.value;
+  store.set(K.prefs, JSON.stringify(state.prefs));
+}
+
+els.inLang.addEventListener('change', savePrefs);
+els.outLang.addEventListener('change', () => {
+  savePrefs();
+  const rtl = els.outLang.value === 'fa';
+  if (!els.translation.classList.contains('is-empty')) setDir(els.translation, rtl);
+});
+els.subTarget.addEventListener('change', savePrefs);
+
+// ---------------------------------------------------------------------------
+// History storage
+// ---------------------------------------------------------------------------
+function loadHistory() {
+  try {
+    const raw = JSON.parse(store.get(K.history, '[]'));
+    if (Array.isArray(raw)) {
+      state.history = raw.filter((e) => e && typeof e.text === 'string' && e.text.trim()).slice(0, 100);
+    }
+  } catch {
+    state.history = [];
+  }
+}
+
+function saveHistory() {
+  store.set(K.history, JSON.stringify(state.history.slice(0, 100)));
+}
+
+function langLabel(lang) {
+  if (!lang || lang === 'auto') return 'AUTO';
+  return String(lang).toUpperCase();
+}
+
+function renderHistory() {
+  const list = els.historyList;
+  list.innerHTML = '';
+  if (!state.history.length) {
+    const empty = document.createElement('div');
+    empty.className = 'empty';
+    empty.textContent = 'No history yet';
+    list.appendChild(empty);
+    return;
+  }
+  for (const entry of state.history) {
+    const item = document.createElement('div');
+    item.className = 'history-item';
+
+    const head = document.createElement('div');
+    head.className = 'hi-head';
+    const badge = document.createElement('span');
+    badge.className = 'hi-badge';
+    const target = entry.target && entry.target !== 'none' ? entry.target.toUpperCase() : '';
+    badge.textContent = target ? `${langLabel(entry.lang)}→${target}` : langLabel(entry.lang);
+    const time = document.createElement('span');
+    time.textContent = fmtHistoryTime(entry.ts);
+    head.appendChild(badge);
+    head.appendChild(time);
+
+    const orig = document.createElement('div');
+    orig.className = 'hi-orig';
+    orig.textContent = entry.text;
+    orig.dir = entry.lang === 'fa' || (entry.lang !== 'en' && entry.lang !== 'tr' && isPersianText(entry.text)) ? 'rtl' : 'ltr';
+
+    item.appendChild(head);
+    item.appendChild(orig);
+
+    if (entry.translation) {
+      const tr = document.createElement('div');
+      tr.className = 'hi-tr';
+      tr.textContent = entry.translation;
+      tr.dir = entry.target === 'fa' ? 'rtl' : 'ltr';
+      item.appendChild(tr);
+    }
+
+    const actions = document.createElement('div');
+    actions.className = 'hi-actions';
+
+    const copyBtn = document.createElement('button');
+    copyBtn.type = 'button';
+    copyBtn.className = 'mini-btn';
+    copyBtn.textContent = 'Copy';
+    copyBtn.addEventListener('click', () => copyText(entry.translation || entry.text, copyBtn));
+
+    const retransBtn = document.createElement('button');
+    retransBtn.type = 'button';
+    retransBtn.className = 'mini-btn';
+    retransBtn.textContent = 'Re-translate';
+    retransBtn.addEventListener('click', () => {
+      let to = els.outLang.value;
+      if (to === 'none') to = entry.target && entry.target !== 'none' ? entry.target : 'fa';
+      entry.target = to;
+      translateEntry(entry);
+    });
+
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.className = 'mini-btn';
+    delBtn.textContent = '✕';
+    delBtn.setAttribute('aria-label', 'Delete history item');
+    delBtn.addEventListener('click', () => {
+      const i = state.history.findIndex((e) => e.id === entry.id);
+      if (i >= 0) state.history.splice(i, 1);
+      if (state.activeEntryId === entry.id) state.activeEntryId = null;
+      saveHistory();
+      renderHistory();
+    });
+
+    actions.appendChild(copyBtn);
+    actions.appendChild(retransBtn);
+    actions.appendChild(delBtn);
+    item.appendChild(actions);
+    list.appendChild(item);
+  }
+}
+
+let clearArmed = false;
+let clearTimer = null;
+function resetClearButton() {
+  clearArmed = false;
+  els.clearHistory.textContent = 'Clear all';
+  els.clearHistory.classList.remove('confirm');
+  clearTimeout(clearTimer);
+}
+els.clearHistory.addEventListener('click', () => {
+  if (!state.history.length) return;
+  if (!clearArmed) {
+    clearArmed = true;
+    els.clearHistory.textContent = 'Tap again';
+    els.clearHistory.classList.add('confirm');
+    clearTimer = setTimeout(resetClearButton, 3000);
+    return;
+  }
+  state.history = [];
+  state.activeEntryId = null;
+  saveHistory();
+  renderHistory();
+  resetClearButton();
+});
+
+// ---------------------------------------------------------------------------
+// Translation panel
+// ---------------------------------------------------------------------------
+function clearTranslationPanel() {
+  els.translation.textContent = 'Translation appears here';
+  els.translation.classList.add('is-empty');
+  els.translation.classList.remove('rtl');
+  els.translation.dir = 'ltr';
+  els.trProvider.hidden = true;
+  els.trProvider.textContent = '';
+  setStatus(els.transStatus, '');
+}
+
+function setTranslationPanel(text, provider, target, note = '', kind = '') {
+  const hasText = !!(text && String(text).trim());
+  els.translation.textContent = hasText ? text : 'Translation appears here';
+  els.translation.classList.toggle('is-empty', !hasText);
+  setDir(els.translation, target === 'fa' || (target === 'auto' && isPersianText(text)));
+  if (provider) {
+    els.trProvider.hidden = false;
+    els.trProvider.textContent = provider === 'same-language' ? 'same language' : `via ${provider}`;
+  } else {
+    els.trProvider.hidden = true;
+  }
+  setStatus(els.transStatus, note, kind);
+}
+
+async function translateEntry(entry, { panel = false } = {}) {
+  if (!entry || !entry.text || !entry.text.trim()) return;
+  const to = entry.target && entry.target !== 'none' ? entry.target : null;
+  if (!to) {
+    if (panel) {
+      clearTranslationPanel();
+      setStatus(els.transStatus, 'Pick a target language to translate', 'warn');
+    }
+    return;
+  }
+  entry.translation = entry.translation || '';
+  const from = entry.lang && entry.lang !== 'auto' ? entry.lang : 'auto';
+  if (panel) {
+    els.translation.classList.add('is-empty');
+    els.translation.textContent = 'Translating…';
+    els.trProvider.hidden = true;
+    setStatus(els.transStatus, 'Translating…');
+  }
+  const token = ++state.translateToken;
+  try {
+    const res = await chain.translate(entry.text, { from, to });
+    entry.translation = res.text;
+    entry.provider = res.provider;
+    saveHistory();
+    renderHistory();
+    if (panel && token === state.translateToken && state.activeEntryId === entry.id) {
+      const note = res.provider === 'same-language'
+        ? 'Same language — no translation needed'
+        : `Translated ✓ — ${from === 'auto' ? 'auto' : from} → ${to} · via ${res.provider}`;
+      setTranslationPanel(res.text, res.provider, to, note, 'ok');
+    }
+  } catch (e) {
+    if (panel && token === state.translateToken && state.activeEntryId === entry.id) {
+      els.translation.classList.add('is-empty');
+      els.translation.textContent = 'Translation unavailable';
+      els.translation.dir = 'ltr';
+      els.translation.classList.remove('rtl');
+      els.trProvider.hidden = true;
+      setStatus(els.transStatus, 'Translation failed — check your connection or add a Gemini key in Settings.', 'err');
+    }
+  }
+}
+
+function translateCurrent() {
+  const text = els.transcript.value.trim();
+  if (!text) {
+    setStatus(els.transStatus, 'Nothing to translate yet', 'warn');
+    return;
+  }
+  const target = els.outLang.value;
+  if (target === 'none') {
+    setStatus(els.transStatus, 'Pick a target language first', 'warn');
+    return;
+  }
+  let entry = state.history.find((e) => e.id === state.activeEntryId) || null;
+  if (!entry || entry.text !== text) {
+    entry = {
+      id: uid(),
+      ts: Date.now(),
+      lang: els.inLang.value,
+      target,
+      text,
+      translation: '',
+      provider: ''
+    };
+    state.history.unshift(entry);
+    if (state.history.length > 100) state.history.length = 100;
+    state.activeEntryId = entry.id;
+    saveHistory();
+    renderHistory();
+  } else {
+    entry.target = target;
+  }
+  translateEntry(entry, { panel: true });
+}
+
+function commitTranscript(text, langCode) {
+  const clean = String(text || '').trim();
+  if (!clean) return;
+  els.transcript.value = clean;
+  autoGrow(els.transcript);
+  const target = els.outLang.value;
+  const entry = {
+    id: uid(),
+    ts: Date.now(),
+    lang: langCode || els.inLang.value,
+    target,
+    text: clean,
+    translation: '',
+    provider: ''
+  };
+  state.history.unshift(entry);
+  if (state.history.length > 100) state.history.length = 100;
+  state.activeEntryId = entry.id;
+  saveHistory();
+  renderHistory();
+  if (target !== 'none') {
+    translateEntry(entry, { panel: true });
+  } else {
+    clearTranslationPanel();
+    setStatus(els.transStatus, 'Pick a target language to translate', 'warn');
+  }
+}
+
+els.translateBtn.addEventListener('click', translateCurrent);
+
+els.copyTranscript.addEventListener('click', () => {
+  const ok = copyText(els.transcript.value, els.copyTranscript);
+  if (!ok) setStatus(els.transStatus, 'Nothing to copy', 'warn');
+});
+
+els.copyTranslation.addEventListener('click', () => {
+  if (els.translation.classList.contains('is-empty')) {
+    setStatus(els.transStatus, 'Nothing to copy yet', 'warn');
+    return;
+  }
+  copyText(els.translation.textContent, els.copyTranslation);
+});
+
+els.transcript.addEventListener('input', () => autoGrow(els.transcript));
+
+// ---------------------------------------------------------------------------
+// Speech recognition (Web Speech API) + Gemini audio fallback
+// ---------------------------------------------------------------------------
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition || null;
+const SR_LANG = { fa: 'fa-IR', en: 'en-US', tr: 'tr-TR' };
+
+let listening = false;
+let listenMode = null; // 'speech' | 'gemini'
+let recognizer = null;
+let currentSrLang = 'en-US';
+let listenStartedAt = 0;
+let listenTimer = null;
+let restartTimer = null;
+let restartWindowStart = 0;
+let restartCount = 0;
+let baseText = '';
+let finalText = '';
+let interimText = '';
+let transcribing = false;
+let mediaRecorder = null;
+let mediaStream = null;
+let mediaChunks = [];
+let recordMime = '';
+
+function deviceSpeechLang(code) {
+  if (SR_LANG[code]) return SR_LANG[code];
+  const nav = (navigator.language || 'en-US').toLowerCase();
+  if (nav.startsWith('fa')) return 'fa-IR';
+  if (nav.startsWith('tr')) return 'tr-TR';
+  return 'en-US';
+}
+
+function showMicHint(text) {
+  els.micHint.hidden = !text;
+  els.micHint.textContent = text || '';
+}
+
+function updateMicHintForCapabilities() {
+  if (listening || transcribing) return;
+  if (SR) { showMicHint(''); return; }
+  if (state.settings.geminiKey) { showMicHint(''); return; }
+  // Only show the note once the user actually tries; keep the idle screen clean.
+  showMicHint('');
+}
+
+function setListeningUI(on) {
+  els.micCard.classList.toggle('is-listening', on);
+  els.micBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
+  els.micBtn.setAttribute('aria-label', on ? 'Stop listening' : 'Start listening');
+}
+
+function setBusyUI(on) {
+  els.micCard.classList.toggle('is-busy', on);
+}
+
+function joinParts(...parts) {
+  return parts.map((p) => String(p || '').trim()).filter(Boolean).join(' ');
+}
+
+function renderLiveTranscript() {
+  els.transcript.value = joinParts(baseText, finalText, interimText);
+  autoGrow(els.transcript);
+}
+
+function makeRecognizer(lang) {
+  const r = new SR();
+  r.lang = lang;
+  r.continuous = true;
+  r.interimResults = true;
+  r.maxAlternatives = 1;
+
+  r.onresult = (event) => {
+    restartCount = 0;
+    let interim = '';
+    for (let i = event.resultIndex; i < event.results.length; i++) {
+      const result = event.results[i];
+      const piece = result && result[0] ? result[0].transcript : '';
+      if (result.isFinal) finalText = joinParts(finalText, piece);
+      else interim = joinParts(interim, piece);
+    }
+    interimText = interim;
+    renderLiveTranscript();
+  };
+
+  r.onerror = (event) => {
+    const err = (event && event.error) || '';
+    if (err === 'no-speech' || err === 'aborted') return;
+    if (err === 'not-allowed' || err === 'service-not-allowed') {
+      stopListening({ discard: true });
+      showMicHint('Microphone or speech permission was denied. Allow it in Safari, or type below.');
+      return;
+    }
+    if (err === 'network') {
+      stopListening({ discard: true });
+      showMicHint('Speech recognition is unreachable right now. Check your connection or type below.');
+      return;
+    }
+    stopListening({ discard: true });
+    showMicHint(`Speech recognition stopped (${err}). Type or paste text below instead.`);
+  };
+
+  r.onend = () => {
+    if (!listening || listenMode !== 'speech') return;
+    restartRecognition();
+  };
+
+  return r;
+}
+
+function restartRecognition() {
+  if (!listening || listenMode !== 'speech') return;
+  if (Date.now() - listenStartedAt >= MAX_RECORD_MS) {
+    stopListening({ note: 'Stopped at 10:00' });
+    return;
+  }
+  const now = Date.now();
+  if (now - restartWindowStart > 4000) {
+    restartWindowStart = now;
+    restartCount = 0;
+  }
+  restartCount++;
+  if (restartCount > 10) {
+    stopListening({ note: 'Tap to speak' });
+    showMicHint('Speech recognition kept stopping. Tap the mic to try again, or type below.');
+    return;
+  }
+  clearTimeout(restartTimer);
+  restartTimer = setTimeout(() => {
+    if (!listening || listenMode !== 'speech') return;
+    try {
+      recognizer = makeRecognizer(currentSrLang);
+      recognizer.start();
+    } catch (e) {
+      stopListening({ note: 'Tap to speak' });
+      showMicHint('Speech recognition could not restart. Tap the mic to try again.');
+    }
+  }, 200);
+}
+
+function startSpeech() {
+  const mode = els.inLang.value;
+  currentSrLang = deviceSpeechLang(mode);
+  baseText = els.transcript.value.trim();
+  finalText = '';
+  interimText = '';
+  listenStartedAt = Date.now();
+  restartWindowStart = listenStartedAt;
+  restartCount = 0;
+  showMicHint('');
+  listening = true;
+  listenMode = 'speech';
+  setListeningUI(true);
+  els.micStatus.textContent = 'Listening… 0:00';
+  listenTimer = setInterval(tick, 250);
+  try {
+    recognizer = makeRecognizer(currentSrLang);
+    recognizer.start();
+  } catch (e) {
+    stopListening({ discard: true });
+    showMicHint('Speech recognition could not start. Tap the mic to try again.');
+  }
+}
+
+function tick() {
+  if (!listening) return;
+  const elapsed = Date.now() - listenStartedAt;
+  if (elapsed >= MAX_RECORD_MS) {
+    stopListening({ note: 'Stopped at 10:00' });
+    return;
+  }
+  els.micStatus.textContent = `Listening… ${formatElapsed(elapsed / 1000)}`;
+}
+
+function stopListening({ discard = false, note = '' } = {}) {
+  if (!listening) return;
+  const mode = listenMode;
+  listening = false;
+  listenMode = null;
+  clearInterval(listenTimer);
+  listenTimer = null;
+  clearTimeout(restartTimer);
+  restartTimer = null;
+  setListeningUI(false);
+
+  if (mode === 'speech') {
+    const r = recognizer;
+    recognizer = null;
+    try { if (r) r.abort(); } catch { /* ignore */ }
+    if (discard) {
+      els.transcript.value = baseText;
+      autoGrow(els.transcript);
+      els.micStatus.textContent = note || 'Tap to speak';
+      return;
+    }
+    const captured = joinParts(finalText, interimText);
+    if (captured) {
+      commitTranscript(joinParts(baseText, captured), els.inLang.value);
+    } else {
+      els.transcript.value = baseText;
+    }
+    els.micStatus.textContent = note || 'Tap to speak';
+    return;
+  }
+
+  if (mode === 'gemini') {
+    if (discard) {
+      if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+        mediaRecorder.onstop = () => stopMediaStream();
+        try { mediaRecorder.stop(); } catch { /* ignore */ }
+      } else {
+        stopMediaStream();
+      }
+      mediaChunks = [];
+      els.micStatus.textContent = note || 'Tap to speak';
+      return;
+    }
+    els.micStatus.textContent = 'Transcribing…';
+    try {
+      if (mediaRecorder && mediaRecorder.state !== 'inactive') mediaRecorder.stop();
+      else finalizeGeminiRecording();
+    } catch (e) {
+      stopMediaStream();
+      els.micStatus.textContent = 'Tap to speak';
+    }
+  }
+}
+
+function stopMediaStream() {
+  if (mediaStream) {
+    try { mediaStream.getTracks().forEach((t) => t.stop()); } catch { /* ignore */ }
+  }
+  mediaStream = null;
+}
+
+async function startGeminiRecording() {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || typeof MediaRecorder === 'undefined') {
+    showMicHint('Audio recording is not available in this browser. Type or paste text below.');
+    return;
+  }
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch (e) {
+    showMicHint('Microphone permission was denied. Allow it in Safari, or type below.');
+    return;
+  }
+  const candidates = ['audio/mp4', 'audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus'];
+  let chosen = '';
+  for (const m of candidates) {
+    if (typeof MediaRecorder.isTypeSupported === 'function' && MediaRecorder.isTypeSupported(m)) { chosen = m; break; }
+  }
+  try {
+    mediaRecorder = chosen ? new MediaRecorder(stream, { mimeType: chosen }) : new MediaRecorder(stream);
+  } catch (e) {
+    try { stream.getTracks().forEach((t) => t.stop()); } catch { /* ignore */ }
+    showMicHint('Could not start recording in this browser. Type or paste text below.');
+    return;
+  }
+  mediaStream = stream;
+  recordMime = mediaRecorder.mimeType || chosen || 'audio/webm';
+  mediaChunks = [];
+  baseText = els.transcript.value.trim();
+  finalText = '';
+  interimText = '';
+  listenStartedAt = Date.now();
+  showMicHint('');
+  mediaRecorder.ondataavailable = (ev) => {
+    if (ev.data && ev.data.size) mediaChunks.push(ev.data);
+  };
+  mediaRecorder.onstop = () => {
+    stopMediaStream();
+    finalizeGeminiRecording();
+  };
+  mediaRecorder.onerror = () => {
+    stopMediaStream();
+    listening = false;
+    listenMode = null;
+    clearInterval(listenTimer);
+    listenTimer = null;
+    setListeningUI(false);
+    els.micStatus.textContent = 'Tap to speak';
+    showMicHint('Recording stopped unexpectedly. Tap the mic to try again.');
+  };
+  listening = true;
+  listenMode = 'gemini';
+  setListeningUI(true);
+  els.micStatus.textContent = 'Listening… 0:00';
+  listenTimer = setInterval(tick, 250);
+  mediaRecorder.start(1000);
+}
+
+function blobToBase64(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const s = String(reader.result || '');
+      const comma = s.indexOf(',');
+      resolve(comma >= 0 ? s.slice(comma + 1) : s);
+    };
+    reader.onerror = () => reject(new Error('could not read audio'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+async function finalizeGeminiRecording() {
+  if (!mediaChunks.length) {
+    els.micStatus.textContent = 'Tap to speak';
+    return;
+  }
+  const blob = new Blob(mediaChunks, { type: recordMime || 'audio/webm' });
+  mediaChunks = [];
+  if (blob.size > 18 * 1024 * 1024) {
+    els.micStatus.textContent = 'Tap to speak';
+    showMicHint('This recording is too large for Gemini transcription. Try a shorter clip.');
+    return;
+  }
+  transcribing = true;
+  setBusyUI(true);
+  els.micStatus.textContent = 'Transcribing…';
+  try {
+    const b64 = await blobToBase64(blob);
+    const hintLang = normalizeLang(els.inLang.value) || '';
+    const out = await transcribeWithGemini(fetch.bind(window), state.settings.geminiKey, b64, recordMime || 'audio/webm', { hintLang });
+    transcribing = false;
+    setBusyUI(false);
+    els.micStatus.textContent = 'Tap to speak';
+    if (out) commitTranscript(joinParts(baseText, out), els.inLang.value);
+  } catch (e) {
+    transcribing = false;
+    setBusyUI(false);
+    els.micStatus.textContent = 'Tap to speak';
+    showMicHint(`Gemini transcription failed: ${e && e.message ? e.message : e}. Tap the mic to try again or type below.`);
+  }
+}
+
+async function onMicClick() {
+  if (listening) {
+    stopListening();
+    return;
+  }
+  if (transcribing) return;
+  if (SR) {
+    startSpeech();
+    return;
+  }
+  if (state.settings.geminiKey) {
+    await startGeminiRecording();
+    return;
+  }
+  showMicHint("Speech recognition isn't available in this browser. Type or paste text below — or add a Gemini key in Settings for audio transcription.");
+}
+
+els.micBtn.addEventListener('click', onMicClick);
+
+// ---------------------------------------------------------------------------
+// Subtitles tab — YouTube
+// ---------------------------------------------------------------------------
+let ytOpToken = 0;
+let ytCues = [];
+let ytTrLang = 'fa';
+let ytVideoId = '';
+let ytPlayer = null;
+let ytWatchTimer = null;
+let ytCaptionIdx = -2;
+let ytApiPromise = null;
+
+function updateProxyBadge() {
+  const has = !!state.settings.proxyUrl;
+  els.proxyBadge.textContent = has ? 'Proxy set' : 'No proxy';
+  els.proxyBadge.classList.toggle('is-amber', has);
+  els.proxyBadge.classList.toggle('is-muted', !has);
+  els.ytHint.hidden = has;
+}
+
+els.proxyBadge.addEventListener('click', () => {
+  switchTab('settings');
+  setTimeout(() => els.proxyUrl.focus(), 60);
+});
+
+function setYtMessage(text, kind = '') {
+  els.ytMessage.hidden = !text;
+  els.ytMessage.textContent = text || '';
+  els.ytMessage.className = 'status-line' + (kind ? ' ' + kind : '');
+}
+
+function setYtProgress(show, pct = 0, text = '') {
+  els.ytProgress.hidden = !show;
+  if (show) {
+    els.ytProgressFill.style.width = `${Math.max(0, Math.min(100, pct))}%`;
+    if (text != null) els.ytProgressText.textContent = text;
+  }
+}
+
+async function proxyFetchText(target) {
+  const proxy = state.settings.proxyUrl;
+  if (!proxy) {
+    const err = new Error('NO_PROXY');
+    err.code = 'NO_PROXY';
+    throw err;
+  }
+  const url = applyProxy(proxy, target);
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 25000);
+  try {
+    const res = await fetch(url, { method: 'GET', signal: ctrl.signal, credentials: 'omit', cache: 'no-store' });
+    if (!res.ok) {
+      const err = new Error(`Proxy returned HTTP ${res.status}`);
+      err.status = res.status;
+      throw err;
+    }
+    return await res.text();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function renderYtResults(results) {
+  els.ytResults.innerHTML = '';
+  for (const item of results) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'yt-item';
+    if (item.thumbnail) {
+      const img = document.createElement('img');
+      img.className = 'yt-thumb';
+      img.src = item.thumbnail;
+      img.alt = '';
+      img.loading = 'lazy';
+      img.referrerPolicy = 'no-referrer';
+      img.addEventListener('error', () => { img.style.visibility = 'hidden'; });
+      btn.appendChild(img);
+    }
+    const info = document.createElement('span');
+    info.className = 'yt-info';
+    const title = document.createElement('span');
+    title.className = 'yt-title';
+    title.textContent = item.title;
+    const sub = document.createElement('span');
+    sub.className = 'yt-sub';
+    sub.textContent = [item.channel, item.duration, item.views].filter(Boolean).join(' · ');
+    info.appendChild(title);
+    info.appendChild(sub);
+    btn.appendChild(info);
+    btn.addEventListener('click', () => {
+      els.ytInput.value = `https://www.youtube.com/watch?v=${item.videoId}`;
+      els.ytResults.hidden = true;
+      startYtVideo(item.videoId);
+    });
+    els.ytResults.appendChild(btn);
+  }
+  els.ytResults.hidden = results.length === 0;
+}
+
+async function onYtGo() {
+  const raw = els.ytInput.value.trim();
+  const cls = classifyYouTubeInput(raw);
+  if (cls.type === 'empty') return;
+  setYtMessage('');
+  els.ytResults.hidden = true;
+  setYtProgress(false);
+
+  if (!state.settings.proxyUrl) {
+    setYtMessage('Add a Proxy URL in Settings first.', 'warn');
+    return;
+  }
+  if (cls.type === 'invalid-url') {
+    setYtMessage('That link is not a YouTube video. Paste a YouTube link or type a search query.', 'warn');
+    return;
+  }
+  if (cls.type === 'search') {
+    await runYtSearch(cls.query);
+    return;
+  }
+  await startYtVideo(cls.videoId);
+}
+
+async function runYtSearch(query) {
+  const token = ++ytOpToken;
+  setYtMessage('');
+  setYtProgress(true, 30, 'Searching YouTube…');
+  try {
+    const html = await proxyFetchText(buildSearchUrl(query));
+    if (token !== ytOpToken) return;
+    const results = parseYouTubeSearchResults(html);
+    setYtProgress(false);
+    if (!results.length) {
+      setYtMessage('No results found for that search.', 'warn');
+      return;
+    }
+    renderYtResults(results);
+  } catch (e) {
+    if (token !== ytOpToken) return;
+    setYtProgress(false);
+    handleYtError(e);
+  }
+}
+
+function handleYtError(e) {
+  if (e && e.code === 'NO_PROXY') {
+    setYtMessage('Add a Proxy URL in Settings first.', 'warn');
+  } else if (e && e.name === 'AbortError') {
+    setYtMessage('The request timed out — check the proxy URL in Settings and try again.', 'err');
+  } else {
+    setYtMessage(`YouTube request failed: ${e && e.message ? e.message : e}. Check the proxy URL in Settings.`, 'err');
+  }
+}
+
+function destroyYtPlayer() {
+  clearInterval(ytWatchTimer);
+  ytWatchTimer = null;
+  ytPlayer = null;
+  ytCaptionIdx = -2;
+  els.ytCaption.hidden = true;
+  els.ytCaption.textContent = '';
+  els.ytPlayer.innerHTML = '';
+}
+
+async function startYtVideo(videoId) {
+  const token = ++ytOpToken;
+  setYtMessage('');
+  els.ytResults.hidden = true;
+  els.ytPlayerWrap.hidden = true;
+  els.ytCopy.disabled = true;
+  els.ytDownload.disabled = true;
+  destroyYtPlayer();
+  ytCues = [];
+  ytVideoId = videoId;
+  setYtProgress(true, 8, 'Fetching captions…');
+  try {
+    const html = await proxyFetchText(buildWatchUrl(videoId));
+    if (token !== ytOpToken) return;
+    const info = parsePlayerInfo(extractYtInitialPlayerResponse(html));
+    if (!info) throw new Error('could not read the video page');
+    if (!info.tracks.length) {
+      if (info.reason) throw new Error(`no captions available (${info.reason})`);
+      if (info.status && info.status !== 'OK') throw new Error(`YouTube returned ${info.status}`);
+      throw new Error('this video has no captions');
+    }
+    const title = info.title || videoId;
+    const target = els.subTarget.value;
+    const picked = pickCaptionTrack(info.tracks, target);
+    if (!picked) throw new Error('no caption track found');
+
+    const captionBody = await proxyFetchText(buildCaptionUrl(picked.track.baseUrl));
+    if (token !== ytOpToken) return;
+    const rawCues = parseCaptionsBody(captionBody);
+    if (!rawCues.length) throw new Error(`the caption track "${picked.track.name}" is empty`);
+    const cues = mergeCaptionCues(rawCues);
+    if (!cues.length) throw new Error('no readable captions found');
+
+    let providers = [];
+    let failures = 0;
+    let alreadyTarget = false;
+    if (picked.alreadyTarget && langMatches(picked.track.lang, target)) {
+      alreadyTarget = true;
+      for (const cue of cues) cue.translation = null;
+    } else {
+      const lines = cues.map((c) => cleanCueText(c.text));
+      const from = normalizeLang(picked.track.lang) || 'auto';
+      setYtProgress(true, 12, `Translating 0% (0 / ${lines.length} lines)…`);
+      const res = await translateLines(chain, lines, {
+        from,
+        to: target,
+        onProgress: (p) => {
+          if (token !== ytOpToken) return;
+          const pct = p.total ? Math.round((p.done / p.total) * 100) : 0;
+          setYtProgress(true, 12 + Math.round(pct * 0.88), `Translating ${pct}% (${p.done} / ${p.total} lines)…`);
+        },
+        shouldCancel: () => token !== ytOpToken
+      });
+      if (token !== ytOpToken) return;
+      providers = res.providers;
+      failures = res.failures.length;
+      const trLang = target;
+      cues.forEach((cue, i) => {
+        if (res.completed[i]) {
+          cue.translation = res.results[i];
+          cue.trLang = trLang;
+        }
+      });
+    }
+    if (token !== ytOpToken) return;
+
+    ytCues = cues;
+    ytTrLang = target;
+    ytVideoId = videoId;
+    els.ytTitle.textContent = title;
+    els.ytOpen.href = `https://www.youtube.com/watch?v=${videoId}`;
+    setYtProgress(false);
+    els.ytPlayerWrap.hidden = false;
+    els.ytCopy.disabled = false;
+    els.ytDownload.disabled = false;
+    const ready = `Ready! ${cueLabel(cues.length)}` +
+      (alreadyTarget ? ` · already in ${LANG_NAMES[target] || target}` : (providers.length ? ` · via ${providers.join(', ')}` : '')) +
+      (failures ? ` · ${failures} kept original` : '');
+    setYtMessage(ready, failures ? 'warn' : 'ok');
+    mountYtPlayer(videoId, token);
+  } catch (e) {
+    if (token !== ytOpToken) return;
+    setYtProgress(false);
+    els.ytPlayerWrap.hidden = true;
+    handleYtError(e);
+  }
+}
+
+function loadYouTubeApi() {
+  if (window.YT && typeof window.YT.Player === 'function') return Promise.resolve(window.YT);
+  if (ytApiPromise) return ytApiPromise;
+  ytApiPromise = new Promise((resolve, reject) => {
+    let done = false;
+    const finish = (fn, arg) => { if (done) return; done = true; fn(arg); };
+    const prev = window.onYouTubeIframeAPIReady;
+    window.onYouTubeIframeAPIReady = () => {
+      if (typeof prev === 'function') { try { prev(); } catch { /* ignore */ } }
+      finish(resolve, window.YT);
+    };
+    const script = document.createElement('script');
+    script.src = 'https://www.youtube.com/iframe_api';
+    script.async = true;
+    script.onerror = () => finish(reject, new Error('YouTube player script blocked'));
+    document.head.appendChild(script);
+    setTimeout(() => {
+      if (window.YT && typeof window.YT.Player === 'function') finish(resolve, window.YT);
+      else finish(reject, new Error('YouTube player timed out'));
+    }, 8000);
+  }).catch((e) => {
+    ytApiPromise = null;
+    throw e;
+  });
+  return ytApiPromise;
+}
+
+function createPlainYtIframe(videoId) {
+  const frame = document.createElement('iframe');
+  frame.src = `https://www.youtube.com/embed/${encodeURIComponent(videoId)}?playsinline=1&rel=0`;
+  frame.allow = 'accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture';
+  frame.allowFullscreen = true;
+  frame.title = 'YouTube player';
+  els.ytPlayer.appendChild(frame);
+}
+
+function mountYtPlayer(videoId, token) {
+  destroyYtPlayer();
+  const mount = document.createElement('div');
+  mount.id = 'ytMount';
+  els.ytPlayer.appendChild(mount);
+  // Plain iframe plays immediately; the IFrame API takes over when it loads so the
+  // translated caption overlay can follow the playhead.
+  loadYouTubeApi().then((YT) => {
+    if (token !== ytOpToken || ytVideoId !== videoId) return;
+    els.ytPlayer.innerHTML = '';
+    const holder = document.createElement('div');
+    holder.id = 'ytMount';
+    els.ytPlayer.appendChild(holder);
+    try {
+      ytPlayer = new YT.Player(holder, {
+        videoId,
+        playerVars: { playsinline: 1, rel: 0, modestbranding: 1, origin: window.location.origin },
+        events: {
+          onReady: () => startYtCaptionWatch(),
+          onStateChange: () => startYtCaptionWatch()
+        }
+      });
+    } catch (e) {
+      createPlainYtIframe(videoId);
+    }
+  }).catch(() => {
+    if (token !== ytOpToken || ytVideoId !== videoId) return;
+    els.ytPlayer.innerHTML = '';
+    createPlainYtIframe(videoId);
+  });
+}
+
+function startYtCaptionWatch() {
+  if (ytWatchTimer) return;
+  ytWatchTimer = setInterval(() => {
+    if (!ytPlayer || typeof ytPlayer.getCurrentTime !== 'function') return;
+    let t = 0;
+    try { t = ytPlayer.getCurrentTime() || 0; } catch { return; }
+    updateYtCaptionOverlay(t);
+  }, 250);
+}
+
+function updateYtCaptionOverlay(t) {
+  const idx = findActiveCue(ytCues, t);
+  if (idx === ytCaptionIdx) return;
+  ytCaptionIdx = idx;
+  if (idx < 0) {
+    els.ytCaption.hidden = true;
+    els.ytCaption.textContent = '';
+    return;
+  }
+  const cue = ytCues[idx];
+  const text = cue.translation || cleanCueText(cue.text);
+  els.ytCaption.textContent = text;
+  els.ytCaption.dir = ytTrLang === 'fa' && cue.translation ? 'rtl' : 'auto';
+  els.ytCaption.hidden = !text;
+}
+
+els.ytGo.addEventListener('click', onYtGo);
+els.ytInput.addEventListener('keydown', (ev) => {
+  if (ev.key === 'Enter') { ev.preventDefault(); onYtGo(); }
+});
+els.ytCopy.addEventListener('click', () => {
+  if (!ytCues.length) return;
+  copyText(serializeSrt(ytCues), els.ytCopy);
+});
+els.ytDownload.addEventListener('click', () => {
+  if (!ytCues.length) return;
+  downloadTextFile(serializeSrt(ytCues), `youtube-${ytVideoId}.${ytTrLang}.srt`);
+});
+
+// ---------------------------------------------------------------------------
+// Subtitles tab — SRT / VTT files
+// ---------------------------------------------------------------------------
+let subCues = [];
+let subFileName = '';
+let subTranslating = false;
+let subCancelFlag = false;
+let subMatches = [];
+let subMatchIdx = -1;
+
+function setSubProgress(show, pct = 0, text = '') {
+  els.subProgress.hidden = !show;
+  if (show) {
+    els.subProgressFill.style.width = `${Math.max(0, Math.min(100, pct))}%`;
+    if (text != null) els.subProgressText.textContent = text;
+  }
+}
+
+function cueLabel(n) {
+  return `${n} ${n === 1 ? 'cue' : 'cues'}`;
+}
+
+function updateSubMeta() {
+  if (!subCues.length) {
+    els.subMeta.textContent = 'SRT / VTT';
+    els.subMeta.className = 'tag';
+    return;
+  }
+  const translated = subCues.some((c) => c.translation);
+  els.subMeta.textContent = `${cueLabel(subCues.length)}${translated ? ' · translated' : ''}`;
+  els.subMeta.className = 'tag' + (translated ? ' is-amber' : '');
+}
+
+function loadSubtitleText(text, name = '') {
+  const parsed = parseSubtitles(text, name);
+  if (!parsed.cues.length) {
+    setSubProgress(false);
+    els.subMeta.textContent = 'No cues';
+    els.subMeta.className = 'tag is-muted';
+    els.cueBox.innerHTML = '';
+    const empty = document.createElement('div');
+    empty.className = 'empty';
+    empty.textContent = 'No cues found — check the SRT/VTT format';
+    els.cueBox.appendChild(empty);
+    els.subSearchRow.hidden = true;
+    els.subCopy.disabled = true;
+    els.subDownload.disabled = true;
+    els.subTranslate.disabled = true;
+    return;
+  }
+  subCues = parsed.cues;
+  subFileName = (name || 'subtitles').replace(/\.[^.]+$/, '').replace(/[^\w\u0600-\u06FF.-]+/g, '-').slice(0, 48) || 'subtitles';
+  subMatches = [];
+  subMatchIdx = -1;
+  els.subSearch.value = '';
+  els.subSearchRow.hidden = false;
+  els.subTranslate.disabled = false;
+  els.subCopy.disabled = true;
+  els.subDownload.disabled = true;
+  setSubProgress(false);
+  updateSubMeta();
+  renderCueBox();
+}
+
+function renderCueBox() {
+  const box = els.cueBox;
+  box.innerHTML = '';
+  if (!subCues.length) {
+    const empty = document.createElement('div');
+    empty.className = 'empty';
+    empty.textContent = 'Load a subtitle file to preview cues';
+    box.appendChild(empty);
+    return;
+  }
+  subCues.forEach((cue, i) => {
+    const el = document.createElement('div');
+    el.className = 'cue';
+    el.dataset.idx = String(i);
+
+    const head = document.createElement('div');
+    head.className = 'cue-head';
+    const idx = document.createElement('span');
+    idx.className = 'cue-index';
+    idx.textContent = `#${i + 1}`;
+    const time = document.createElement('span');
+    time.textContent = `${cue.startRaw || formatSrtTime(cue.startMs)} → ${cue.endRaw || formatSrtTime(cue.endMs)}`;
+    head.appendChild(idx);
+    head.appendChild(time);
+
+    const orig = document.createElement('div');
+    orig.className = 'cue-orig';
+    orig.textContent = cleanCueText(cue.text);
+    orig.dir = 'auto';
+
+    el.appendChild(head);
+    el.appendChild(orig);
+
+    if (cue.translation) {
+      const tr = document.createElement('div');
+      tr.className = 'cue-tr';
+      tr.textContent = cue.translation;
+      tr.dir = cue.trLang === 'fa' ? 'rtl' : 'ltr';
+      el.appendChild(tr);
+    }
+    box.appendChild(el);
+  });
+  applySubSearch();
+}
+
+function updateSubCount(q) {
+  if (!subCues.length) { els.subCount.textContent = ''; return; }
+  if (!q) {
+    els.subCount.textContent = cueLabel(subCues.length);
+  } else if (subMatches.length) {
+    els.subCount.textContent = `${subMatchIdx + 1} / ${subMatches.length}`;
+  } else {
+    els.subCount.textContent = `0 / ${subCues.length}`;
+  }
+}
+
+function focusSubMatch(idx, scroll = true) {
+  if (!subMatches.length) return;
+  subMatchIdx = ((idx % subMatches.length) + subMatches.length) % subMatches.length;
+  const nodes = els.cueBox.querySelectorAll('.cue');
+  nodes.forEach((n) => n.classList.remove('is-active-match'));
+  const el = nodes[subMatches[subMatchIdx]];
+  if (el) {
+    el.classList.add('is-active-match');
+    if (scroll && el.scrollIntoView) el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  }
+  updateSubCount(els.subSearch.value.trim());
+}
+
+function applySubSearch() {
+  const q = els.subSearch.value.trim().toLowerCase();
+  const nodes = els.cueBox.querySelectorAll('.cue');
+  subMatches = [];
+  nodes.forEach((el, i) => {
+    const cue = subCues[i];
+    if (!cue) return;
+    const hay = `${cleanCueText(cue.text)} ${cue.translation || ''}`.toLowerCase();
+    const match = !q || hay.includes(q);
+    el.classList.toggle('is-hidden', !match);
+    el.classList.toggle('is-match', !!q && match);
+    el.classList.remove('is-active-match');
+    if (q && match) subMatches.push(i);
+  });
+  subMatchIdx = subMatches.length ? 0 : -1;
+  updateSubCount(q);
+  if (subMatchIdx >= 0) focusSubMatch(0, true);
+}
+
+els.subSearch.addEventListener('input', applySubSearch);
+els.subPrev.addEventListener('click', () => focusSubMatch(subMatchIdx - 1));
+els.subNext.addEventListener('click', () => focusSubMatch(subMatchIdx + 1));
+
+els.subFile.addEventListener('change', async () => {
+  const file = els.subFile.files && els.subFile.files[0];
+  if (!file) return;
+  try {
+    const text = await file.text();
+    loadSubtitleText(text, file.name || 'subtitles.srt');
+  } catch (e) {
+    els.subMeta.textContent = 'Read failed';
+    els.subMeta.className = 'tag is-muted';
+  }
+  els.subFile.value = '';
+});
+
+els.subLoadPaste.addEventListener('click', () => {
+  const raw = els.subPaste.value;
+  if (!raw.trim()) return;
+  loadSubtitleText(raw, 'subtitles.srt');
+});
+
+// Drag & drop
+['dragenter', 'dragover'].forEach((evt) => {
+  els.dropZone.addEventListener(evt, (e) => {
+    e.preventDefault();
+    els.dropZone.classList.add('drag');
+  });
+});
+['dragleave', 'drop'].forEach((evt) => {
+  els.dropZone.addEventListener(evt, (e) => {
+    e.preventDefault();
+    els.dropZone.classList.remove('drag');
+  });
+});
+els.dropZone.addEventListener('drop', async (e) => {
+  const file = e.dataTransfer && e.dataTransfer.files ? e.dataTransfer.files[0] : null;
+  if (!file) return;
+  try {
+    const text = await file.text();
+    loadSubtitleText(text, file.name || 'subtitles.srt');
+  } catch (err) {
+    els.subMeta.textContent = 'Read failed';
+    els.subMeta.className = 'tag is-muted';
+  }
+});
+
+els.subCancel.addEventListener('click', () => {
+  if (subTranslating) {
+    subCancelFlag = true;
+    els.subProgressText.textContent = 'Cancelling…';
+  }
+});
+
+async function translateSubtitles() {
+  if (subTranslating || !subCues.length) return;
+  const to = els.subTarget.value;
+  subTranslating = true;
+  subCancelFlag = false;
+  els.subTranslate.disabled = true;
+  els.subCancel.hidden = false;
+  setSubProgress(true, 0, `Translating 0% (0 / ${subCues.length} lines)…`);
+  const lines = subCues.map((c) => cleanCueText(c.text));
+  try {
+    const res = await translateLines(chain, lines, {
+      from: 'auto',
+      to,
+      onProgress: (p) => {
+        const pct = p.total ? Math.round((p.done / p.total) * 100) : 0;
+        setSubProgress(true, pct, `Translating ${pct}% (${p.done} / ${p.total} lines)…`);
+      },
+      shouldCancel: () => subCancelFlag
+    });
+    let applied = 0;
+    res.results.forEach((text, i) => {
+      if (res.completed[i] && text.trim()) {
+        subCues[i].translation = text;
+        subCues[i].trLang = to;
+        applied++;
+      }
+    });
+    renderCueBox();
+    updateSubMeta();
+    const anyTranslation = applied > 0;
+    els.subCopy.disabled = !anyTranslation;
+    els.subDownload.disabled = !anyTranslation;
+    if (res.cancelled) {
+      setSubProgress(true, subCues.length ? Math.round((applied / subCues.length) * 100) : 0,
+        `Cancelled — ${applied} / ${subCues.length} translated`);
+      setStatus(els.subProgressText, els.subProgressText.textContent, 'warn');
+      els.subProgressText.classList.add('warn');
+      els.subCancel.hidden = true;
+    } else {
+      els.subProgressFill.style.width = '100%';
+      const parts = [`Ready! ${cueLabel(subCues.length)}`];
+      if (res.providers.length) parts.push(`via ${res.providers.join(', ')}`);
+      if (res.failures.length) parts.push(`${res.failures.length} kept original`);
+      els.subProgressText.textContent = parts.join(' · ');
+      els.subProgressText.className = 'status-text' + (res.failures.length ? ' warn' : ' ok');
+      els.subCancel.hidden = true;
+    }
+  } catch (e) {
+    setSubProgress(true, 0, `Translation failed: ${e && e.message ? e.message : e}`);
+    els.subProgressText.className = 'status-text err';
+    els.subCancel.hidden = true;
+  } finally {
+    subTranslating = false;
+    els.subTranslate.disabled = false;
+  }
+}
+
+els.subTranslate.addEventListener('click', translateSubtitles);
+
+els.subCopy.addEventListener('click', () => {
+  if (!subCues.length) return;
+  copyText(serializeSrt(subCues), els.subCopy);
+});
+
+els.subDownload.addEventListener('click', () => {
+  if (!subCues.length) return;
+  downloadTextFile(serializeSrt(subCues), `${subFileName}.${els.subTarget.value}.srt`);
+});
+
+// ---------------------------------------------------------------------------
+// Settings tab handlers
+// ---------------------------------------------------------------------------
+els.geminiToggle.addEventListener('click', () => {
+  const hidden = els.geminiKey.type === 'password';
+  els.geminiKey.type = hidden ? 'text' : 'password';
+  els.geminiToggle.textContent = hidden ? 'Hide' : 'Show';
+});
+
+els.geminiSave.addEventListener('click', () => {
+  const value = els.geminiKey.value.trim();
+  state.settings.geminiKey = value;
+  if (value) store.set(K.gemini, value);
+  else store.remove(K.gemini);
+  chain.setGeminiKey(value);
+  updateMicHintForCapabilities();
+  setStatus(els.geminiStatus, value ? 'Saved ✓' : 'Key cleared', value ? 'ok' : '');
+});
+
+els.geminiClear.addEventListener('click', () => {
+  els.geminiKey.value = '';
+  state.settings.geminiKey = '';
+  store.remove(K.gemini);
+  chain.setGeminiKey('');
+  updateMicHintForCapabilities();
+  setStatus(els.geminiStatus, 'Key cleared');
+});
+
+els.geminiTest.addEventListener('click', async () => {
+  const key = (els.geminiKey.value.trim() || state.settings.geminiKey).trim();
+  if (!key) {
+    setStatus(els.geminiStatus, 'Enter a Gemini key first.', 'warn');
+    return;
+  }
+  els.geminiTest.disabled = true;
+  setStatus(els.geminiStatus, 'Testing Gemini…');
+  try {
+    const out = await translateWithGemini(fetch.bind(window), key, 'Hello', { from: 'en', to: 'fa', timeoutMs: 15000 });
+    const preview = out.length > 32 ? out.slice(0, 32) + '…' : out;
+    setStatus(els.geminiStatus, `Working ✓ — Gemini replied: ${preview}`, 'ok');
+  } catch (e) {
+    const code = e && e.status;
+    if (code === 400 || code === 401 || code === 403 || code === 404) {
+      setStatus(els.geminiStatus, `Key rejected (HTTP ${code}). Check the key and try again.`, 'err');
+    } else if (code === 429) {
+      setStatus(els.geminiStatus, 'Gemini rate limit reached (HTTP 429). Try again in a minute.', 'warn');
+    } else {
+      setStatus(els.geminiStatus, `Test failed: ${e && e.message ? e.message : e}`, 'err');
+    }
+  } finally {
+    els.geminiTest.disabled = false;
+  }
+});
+
+els.proxySave.addEventListener('click', () => {
+  const norm = normalizeProxyUrl(els.proxyUrl.value);
+  if (!norm.ok) {
+    setStatus(els.proxyStatus, norm.error + '.', 'err');
+    return;
+  }
+  state.settings.proxyUrl = norm.value;
+  els.proxyUrl.value = norm.value;
+  if (norm.value) store.set(K.proxy, norm.value);
+  else store.remove(K.proxy);
+  updateProxyBadge();
+  setStatus(els.proxyStatus, norm.value ? 'Saved ✓' : 'Proxy cleared', norm.value ? 'ok' : '');
+});
+
+els.proxyClear.addEventListener('click', () => {
+  els.proxyUrl.value = '';
+  state.settings.proxyUrl = '';
+  store.remove(K.proxy);
+  updateProxyBadge();
+  setStatus(els.proxyStatus, 'Proxy cleared');
+});
+
+els.proxyTest.addEventListener('click', async () => {
+  const norm = normalizeProxyUrl(els.proxyUrl.value || state.settings.proxyUrl);
+  if (!norm.ok) {
+    setStatus(els.proxyStatus, norm.error + '.', 'err');
+    return;
+  }
+  if (!norm.value) {
+    setStatus(els.proxyStatus, 'Enter a proxy URL first.', 'warn');
+    return;
+  }
+  els.proxyTest.disabled = true;
+  setStatus(els.proxyStatus, 'Testing proxy…');
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 15000);
+  try {
+    const res = await fetch(applyProxy(norm.value, 'https://www.youtube.com/robots.txt'), {
+      method: 'GET', signal: ctrl.signal, credentials: 'omit', cache: 'no-store'
+    });
+    if (!res.ok) {
+      setStatus(els.proxyStatus, `Proxy answered with HTTP ${res.status} — YouTube may be blocking this proxy.`, 'err');
+    } else {
+      const text = await res.text();
+      if (/user-agent/i.test(text)) {
+        setStatus(els.proxyStatus, 'Reachable ✓ — YouTube responded through the proxy.', 'ok');
+      } else {
+        setStatus(els.proxyStatus, 'Reachable, but the reply did not look like YouTube. Check the proxy format.', 'warn');
+      }
+    }
+  } catch (e) {
+    if (e && e.name === 'AbortError') setStatus(els.proxyStatus, 'Test timed out — no response from the proxy.', 'err');
+    else setStatus(els.proxyStatus, `Test failed: ${e && e.message ? e.message : e} (check CORS and the proxy URL)`, 'err');
+  } finally {
+    clearTimeout(timer);
+    els.proxyTest.disabled = false;
+  }
+});
+
+els.installBtn.addEventListener('click', async () => {
+  if (!state.deferredInstall) return;
+  state.deferredInstall.prompt();
+  try { await state.deferredInstall.userChoice; } catch { /* ignore */ }
+  state.deferredInstall = null;
+  els.installBtn.hidden = true;
+});
+
+// ---------------------------------------------------------------------------
+// Online/offline chip, install prompt, service worker
+// ---------------------------------------------------------------------------
+function updateOnline() {
+  els.offlineChip.hidden = navigator.onLine !== false;
+}
+window.addEventListener('online', updateOnline);
+window.addEventListener('offline', updateOnline);
+
+window.addEventListener('beforeinstallprompt', (e) => {
+  e.preventDefault();
+  state.deferredInstall = e;
+  els.installBtn.hidden = false;
+});
+
+window.addEventListener('hashchange', () => {
+  const name = window.location.hash.replace('#', '');
+  if (TAB_NAMES.includes(name) && name !== state.tab) switchTab(name, { writeHash: false });
+});
+
+// ---------------------------------------------------------------------------
+// Init
+// ---------------------------------------------------------------------------
+function init() {
+  els.transcript.dir = 'auto';
+  els.subPaste.dir = 'auto';
+  els.versionBadge.textContent = APP_VERSION;
+  loadSettings();
+  loadHistory();
+  renderHistory();
+  clearTranslationPanel();
+  renderCueBox();
+  updateSubMeta();
+  updateOnline();
+
+  const fromHash = window.location.hash.replace('#', '');
+  switchTab(TAB_NAMES.includes(fromHash) ? fromHash : 'main', { writeHash: false });
+
+  if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
+    navigator.serviceWorker.register('./sw.js').catch(() => { /* offline shell simply unavailable */ });
+  }
+}
+
+init();

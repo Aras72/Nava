@@ -1,0 +1,277 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Nava — Voice to Text &amp; Translate</title>
+  <meta name="description" content="Nava for iPhone: speech to text, translation, subtitle translation and history — right in your browser.">
+  <meta name="theme-color" content="#0B0C0E">
+  <meta name="color-scheme" content="dark">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Nava">
+  <meta name="format-detection" content="telephone=no">
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png">
+  <link rel="icon" type="image/png" sizes="32x32" href="./icons/favicon-32.png">
+  <link rel="icon" type="image/png" sizes="64x64" href="./icons/favicon-64.png">
+  <link rel="preload" href="./fonts/Vazirmatn-Regular.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="./app.css">
+</head>
+<body>
+  <div id="app" class="app">
+    <header class="topbar">
+      <div class="brand">
+        <img class="brand-icon" src="./icons/favicon-64.png" width="30" height="30" alt="">
+        <span class="brand-name">Nava</span>
+        <span class="brand-fa" lang="fa" dir="rtl">نوا</span>
+      </div>
+      <span id="offlineChip" class="chip" hidden>Offline</span>
+    </header>
+
+    <main class="content">
+      <!-- ============================== MAIN ============================== -->
+      <section id="tab-main" class="tab-panel is-active" role="tabpanel" aria-labelledby="tabbtn-main">
+        <div class="scroll">
+
+          <div class="card lang-card">
+            <label class="field">
+              <span>Speak</span>
+              <select id="inLang">
+                <option value="auto">Auto</option>
+                <option value="fa">Persian</option>
+                <option value="en">English</option>
+                <option value="tr">Turkish</option>
+              </select>
+            </label>
+            <span class="lang-arrow" aria-hidden="true">→</span>
+            <label class="field">
+              <span>Translate to</span>
+              <select id="outLang">
+                <option value="none">None</option>
+                <option value="fa">Persian</option>
+                <option value="en">English</option>
+                <option value="tr">Turkish</option>
+              </select>
+            </label>
+          </div>
+
+          <div class="card mic-card">
+            <div class="mic-wrap">
+              <span class="mic-ring" aria-hidden="true"></span>
+              <span class="mic-ring delay" aria-hidden="true"></span>
+              <button id="micBtn" class="mic-btn" type="button" aria-label="Start listening" aria-pressed="false">
+                <svg viewBox="0 0 24 24" width="34" height="34" aria-hidden="true">
+                  <path d="M12 14.5a3.2 3.2 0 0 0 3.2-3.2V6.2a3.2 3.2 0 1 0-6.4 0v5.1A3.2 3.2 0 0 0 12 14.5Zm5.6-3.3a.9.9 0 0 0-1.8 0 3.8 3.8 0 0 1-7.6 0 .9.9 0 0 0-1.8 0 5.6 5.6 0 0 0 4.7 5.5V19H9.6a.9.9 0 0 0 0 1.8h4.8a.9.9 0 0 0 0-1.8h-1.5v-2.3a5.6 5.6 0 0 0 4.7-5.5Z" fill="currentColor"/>
+                </svg>
+              </button>
+            </div>
+            <div id="micStatus" class="mic-status">Tap to speak</div>
+            <div id="micHint" class="mic-hint" hidden></div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>Transcript</h2>
+              <button id="copyTranscript" class="pill-btn" type="button">Copy</button>
+            </div>
+            <textarea id="transcript" class="text-area" rows="4" placeholder="Speak or type here…" spellcheck="false" autocapitalize="sentences"></textarea>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>Translation <span id="trProvider" class="tag" hidden></span></h2>
+              <button id="copyTranslation" class="pill-btn" type="button">Copy</button>
+            </div>
+            <div id="translation" class="translation-out is-empty" tabindex="0" aria-live="polite">Translation appears here</div>
+            <div class="card-actions">
+              <button id="translateBtn" class="btn secondary" type="button">Translate</button>
+              <span id="transStatus" class="status-text" aria-live="polite"></span>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>History</h2>
+              <button id="clearHistory" class="pill-btn danger" type="button">Clear all</button>
+            </div>
+            <div id="historyList" class="history-list" aria-live="polite">
+              <div class="empty">No history yet</div>
+            </div>
+          </div>
+
+        </div>
+      </section>
+
+      <!-- ============================ SUBTITLES =========================== -->
+      <section id="tab-subs" class="tab-panel" role="tabpanel" aria-labelledby="tabbtn-subs" hidden>
+        <div class="scroll">
+
+          <div class="card lang-card">
+            <label class="field">
+              <span>Translate subtitles to</span>
+              <select id="subTarget">
+                <option value="fa">Persian</option>
+                <option value="en">English</option>
+                <option value="tr">Turkish</option>
+              </select>
+            </label>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>YouTube</h2>
+              <button id="proxyBadge" class="tag tag-btn" type="button" title="YouTube proxy setting">No proxy</button>
+            </div>
+            <div class="input-row">
+              <input id="ytInput" class="input" type="text" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="YouTube link or search…" enterkeyhint="go">
+              <button id="ytGo" class="btn primary" type="button">Go</button>
+            </div>
+            <p id="ytHint" class="hint">Direct browser requests to YouTube are blocked (CORS) — add a Proxy URL in Settings.</p>
+            <div id="ytProgress" class="progress" hidden>
+              <div class="progress-track"><span id="ytProgressFill" class="progress-fill"></span></div>
+              <span id="ytProgressText" class="status-text"></span>
+            </div>
+            <div id="ytResults" class="yt-results" hidden></div>
+            <div id="ytPlayerWrap" class="player-wrap" hidden>
+              <div class="player-frame">
+                <div id="ytPlayer"></div>
+                <div id="ytCaption" class="yt-caption" hidden></div>
+              </div>
+              <div class="player-meta">
+                <span id="ytTitle" class="player-title"></span>
+                <a id="ytOpen" class="player-link" href="https://www.youtube.com" target="_blank" rel="noopener">Open on YouTube</a>
+              </div>
+              <div class="row-actions">
+                <button id="ytCopy" class="btn secondary" type="button" disabled>Copy all</button>
+                <button id="ytDownload" class="btn secondary" type="button" disabled>Download .srt</button>
+              </div>
+            </div>
+            <p id="ytMessage" class="status-line" hidden></p>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>Subtitle file</h2>
+              <span id="subMeta" class="tag">SRT / VTT</span>
+            </div>
+            <label id="dropZone" class="drop-zone" for="subFile">
+              <input id="subFile" type="file" accept=".srt,.vtt,text/vtt,application/x-subrip" hidden>
+              <span class="drop-strong">Choose .srt / .vtt</span>
+              <span class="drop-sub">or drop it here</span>
+            </label>
+            <details class="paste-details">
+              <summary>Paste subtitle text</summary>
+              <textarea id="subPaste" class="text-area" rows="4" placeholder="Paste SRT or VTT here…" spellcheck="false"></textarea>
+              <button id="subLoadPaste" class="btn secondary" type="button">Load pasted text</button>
+            </details>
+            <button id="subTranslate" class="btn primary btn-block" type="button" disabled>Translate Subtitles</button>
+            <div id="subProgress" class="progress" hidden>
+              <div class="progress-track"><span id="subProgressFill" class="progress-fill"></span></div>
+              <div class="progress-row">
+                <span id="subProgressText" class="status-text" aria-live="polite"></span>
+                <button id="subCancel" class="mini-btn" type="button">Cancel</button>
+              </div>
+            </div>
+            <div id="subSearchRow" class="search-row" hidden>
+              <input id="subSearch" class="input small" type="search" placeholder="Search cues…" autocomplete="off" spellcheck="false">
+              <span id="subCount" class="status-text"></span>
+              <button id="subPrev" class="mini-btn" type="button" aria-label="Previous match">↑</button>
+              <button id="subNext" class="mini-btn" type="button" aria-label="Next match">↓</button>
+            </div>
+            <div id="cueBox" class="cue-box" tabindex="0">
+              <div class="empty">Load a subtitle file to preview cues</div>
+            </div>
+            <div class="row-actions">
+              <button id="subCopy" class="btn secondary" type="button" disabled>Copy all</button>
+              <button id="subDownload" class="btn secondary" type="button" disabled>Download .srt</button>
+            </div>
+          </div>
+
+        </div>
+      </section>
+
+      <!-- ============================= SETTINGS =========================== -->
+      <section id="tab-settings" class="tab-panel" role="tabpanel" aria-labelledby="tabbtn-settings" hidden>
+        <div class="scroll">
+
+          <div class="card">
+            <div class="card-head">
+              <h2>Gemini API key <span class="tag">optional</span></h2>
+            </div>
+            <p class="hint">Used first for translation, and for audio transcription when speech recognition isn't available. Stored only in this browser.</p>
+            <div class="input-row">
+              <input id="geminiKey" class="input" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="AIza…" aria-label="Gemini API key">
+              <button id="geminiToggle" class="mini-btn wide" type="button">Show</button>
+            </div>
+            <div class="row-actions">
+              <button id="geminiSave" class="btn primary" type="button">Save</button>
+              <button id="geminiTest" class="btn secondary" type="button">Test</button>
+              <button id="geminiClear" class="btn ghost" type="button">Clear</button>
+            </div>
+            <p id="geminiStatus" class="status-line" aria-live="polite"></p>
+            <p class="hint">Free key: <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">aistudio.google.com/apikey</a></p>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>YouTube proxy URL <span class="tag">optional</span></h2>
+            </div>
+            <p class="hint">A CORS-enabled GET proxy for YouTube pages. Put <code>{url}</code> where the target URL goes — e.g. <code>https://proxy.example/?url={url}</code></p>
+            <div class="input-row">
+              <input id="proxyUrl" class="input" type="url" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="https://proxy.example/?url={url}" aria-label="YouTube proxy URL">
+            </div>
+            <div class="row-actions">
+              <button id="proxySave" class="btn primary" type="button">Save</button>
+              <button id="proxyTest" class="btn secondary" type="button">Test</button>
+              <button id="proxyClear" class="btn ghost" type="button">Clear</button>
+            </div>
+            <p id="proxyStatus" class="status-line" aria-live="polite"></p>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>Add to Home Screen</h2>
+            </div>
+            <ol class="steps">
+              <li>
+                <span class="step-n">1</span>
+                <div>Open this page in <b>Safari</b> and tap the Share button
+                  <svg class="inline-ic" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M12 3.3 8.4 6.9a.8.8 0 0 0 1.1 1.1l1.7-1.7V14a.8.8 0 0 0 1.6 0V6.3l1.7 1.7a.8.8 0 1 0 1.1-1.1L12 3.3ZM6 10.5a.8.8 0 0 0-.8.8v7.2c0 .9.7 1.6 1.6 1.6h10.4c.9 0 1.6-.7 1.6-1.6v-7.2a.8.8 0 0 0-1.6 0v7.2H6.8v-7.2a.8.8 0 0 0-.8-.8Z" fill="currentColor"/></svg>
+                </div>
+              </li>
+              <li><span class="step-n">2</span><div>Scroll down and tap <b>Add to Home Screen</b>.</div></li>
+              <li><span class="step-n">3</span><div>Tap <b>Add</b> — Nava opens full-screen like a native app.</div></li>
+            </ol>
+            <button id="installBtn" class="btn secondary" type="button" hidden>Install app</button>
+          </div>
+
+          <div class="card about-card">
+            <span id="versionBadge" class="version">web-v1.0.0</span>
+            <a class="about-link" href="https://github.com/Aras72/Nava" target="_blank" rel="noopener">github.com/Aras72/Nava</a>
+          </div>
+
+        </div>
+      </section>
+    </main>
+
+    <nav class="tabbar" role="tablist" aria-label="Nava sections">
+      <button id="tabbtn-main" class="tab-btn is-active" type="button" role="tab" aria-selected="true" aria-controls="tab-main" data-tab="main">
+        <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M12 14.5a3.2 3.2 0 0 0 3.2-3.2V6.2a3.2 3.2 0 1 0-6.4 0v5.1A3.2 3.2 0 0 0 12 14.5Zm5.6-3.3a.9.9 0 0 0-1.8 0 3.8 3.8 0 0 1-7.6 0 .9.9 0 0 0-1.8 0 5.6 5.6 0 0 0 4.7 5.5V19H9.6a.9.9 0 0 0 0 1.8h4.8a.9.9 0 0 0 0-1.8h-1.5v-2.3a5.6 5.6 0 0 0 4.7-5.5Z" fill="currentColor"/></svg>
+        <span>Main</span>
+      </button>
+      <button id="tabbtn-subs" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="tab-subs" data-tab="subs">
+        <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M5 5h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Zm0 1.8a.2.2 0 0 0-.2.2v10c0 .1.1.2.2.2h14a.2.2 0 0 0 .2-.2V7a.2.2 0 0 0-.2-.2H5Zm2.2 3.4h9.6a.8.8 0 0 1 0 1.6H7.2a.8.8 0 0 1 0-1.6Zm0 4h4.6a.8.8 0 0 1 0 1.6H7.2a.8.8 0 0 1 0-1.6Zm6.4 0h3.2a.8.8 0 0 1 0 1.6h-3.2a.8.8 0 0 1 0-1.6Z" fill="currentColor"/></svg>
+        <span>Subtitles</span>
+      </button>
+      <button id="tabbtn-settings" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="tab-settings" data-tab="settings">
+        <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M10.6 3.3h2.8l.4 2.2c.5.2 1 .4 1.4.8l2.1-.8 1.4 2.4-1.7 1.4c.1.5.1 1 0 1.5l1.7 1.4-1.4 2.4-2.1-.8c-.4.4-.9.6-1.4.8l-.4 2.2h-2.8l-.4-2.2c-.5-.2-1-.4-1.4-.8l-2.1.8-1.4-2.4 1.7-1.4c-.1-.5-.1-1 0-1.5L4.3 8l1.4-2.4 2.1.8c.4-.4.9-.6 1.4-.8l.4-2.3ZM12 9.2a2.8 2.8 0 1 0 0 5.6 2.8 2.8 0 0 0 0-5.6Z" fill="currentColor"/></svg>
+        <span>Settings</span>
+      </button>
+    </nav>
+  </div>
+
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>

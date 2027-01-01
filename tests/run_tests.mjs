@@ -1,0 +1,839 @@
+#!/usr/bin/env node
+/*
+ * Nava web test suite — zero dependencies, runs under Node 18+.
+ *   node web/tests/run_tests.mjs
+ */
+import assert from 'node:assert/strict';
+import { readFileSync, existsSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import * as core from '../js/nava-core.js';
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const webRoot = join(__dirname, '..');
+
+let passed = 0;
+let failed = 0;
+const failures = [];
+
+async function test(name, fn) {
+  try {
+    await fn();
+    passed++;
+    console.log(`  ok   ${name}`);
+  } catch (e) {
+    failed++;
+    failures.push({ name, error: e });
+    console.log(`  FAIL ${name}`);
+    console.log(`       ${e && e.stack ? e.stack.split('\n').slice(0, 3).join('\n       ') : e}`);
+  }
+}
+
+function group(title) {
+  console.log(`\n${title}`);
+}
+
+function jsonResponse(obj, status = 200) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    json: async () => obj,
+    text: async () => JSON.stringify(obj)
+  };
+}
+
+function textResponse(text, status = 200) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    text: async () => text,
+    json: async () => JSON.parse(text)
+  };
+}
+
+// ---------------------------------------------------------------------------
+group('Timestamps & SRT/VTT parsing');
+
+await test('parseTimestamp handles SRT, VTT and hour-less forms', () => {
+  assert.equal(core.parseTimestamp('00:00:01,000'), 1000);
+  assert.equal(core.parseTimestamp('01:02:03,456'), 3723456);
+  assert.equal(core.parseTimestamp('00:01.500'), 1500);
+  assert.equal(core.parseTimestamp('1:02:03.5'), 3723500);
+  assert.equal(core.parseTimestamp('00:00:01,05'), 1050);
+  assert.equal(core.parseTimestamp('99:99:99,000'), null);
+  assert.equal(core.parseTimestamp('nonsense'), null);
+});
+
+await test('formatSrtTime formats and round-trips', () => {
+  assert.equal(core.formatSrtTime(0), '00:00:00,000');
+  assert.equal(core.formatSrtTime(3723456), '01:02:03,456');
+  assert.equal(core.formatSrtTime(-5), '00:00:00,000');
+  assert.equal(core.parseTimestamp(core.formatSrtTime(98765432)), 98765432);
+});
+
+await test('parseSrt parses indices, multiline text, CRLF and BOM', () => {
+  const srt = '\uFEFF1\r\n00:00:01,000 --> 00:00:04,000\r\nHello <i>world</i>\r\n\r\n2\r\n00:00:05,000 --> 00:00:07,500\r\nLine one\r\nLine two\r\n\r\n';
+  const res = core.parseSrt(srt);
+  assert.equal(res.format, 'srt');
+  assert.equal(res.cues.length, 2);
+  assert.equal(res.cues[0].index, 1);
+  assert.equal(res.cues[0].startMs, 1000);
+  assert.equal(res.cues[0].endMs, 4000);
+  assert.equal(res.cues[0].text, 'Hello <i>world</i>');
+  assert.equal(res.cues[1].text, 'Line one\nLine two');
+  assert.equal(res.cues[1].endMs, 7500);
+  assert.equal(core.cleanCueText(res.cues[0].text), 'Hello world');
+});
+
+await test('parseSrt keeps original timestamps for lossless output', () => {
+  const srt = '7\n00:00:01,000 --> 00:00:04,250\nText\n';
+  const res = core.parseSrt(srt);
+  assert.equal(res.cues.length, 1);
+  assert.equal(res.cues[0].startRaw, '00:00:01,000');
+  assert.equal(res.cues[0].endRaw, '00:00:04,250');
+  const out = core.serializeSrt(res.cues, { useTranslation: false });
+  assert.match(out, /00:00:01,000 --> 00:00:04,250/);
+  assert.match(out, /^1\n/);
+  const odd = core.parseSrt('3\n0:00:01,000 --> 0:00:04,250\nText\n');
+  assert.match(core.serializeSrt(odd.cues, { useTranslation: false }), /00:00:01,000 --> 00:00:04,250/);
+});
+
+await test('parseSrt skips malformed blocks without crashing', () => {
+  const srt = 'garbage block\n\n1\n00:00:01,000 --> 00:00:02,000\nGood\n\n2\nbad timing\nNope\n';
+  const res = core.parseSrt(srt);
+  assert.equal(res.cues.length, 1);
+  assert.equal(res.cues[0].text, 'Good');
+  assert.ok(res.skipped >= 2);
+  assert.deepEqual(core.parseSrt('').cues, []);
+});
+
+await test('parseSrt preserves cue text lines with a blank line inside? (split safeguard)', () => {
+  const srt = '1\n00:00:01,000 --> 00:00:02,000\nOnly first\n';
+  assert.equal(core.parseSrt(srt).cues[0].text, 'Only first');
+});
+
+await test('parseVtt handles header, NOTE/STYLE blocks, identifiers, mm:ss and normalizes to SRT times', () => {
+  const vtt = `WEBVTT - Demo
+
+STYLE
+::cue { color: white; }
+
+NOTE this is a comment
+spanning lines
+
+intro
+00:01.500 --> 00:04.000 align:center
+Hello <b>there</b>
+
+00:00:05.000 --> 00:00:07.250 line:90%
+Second &amp; last
+`;
+  const res = core.parseVtt(vtt);
+  assert.equal(res.format, 'vtt');
+  assert.equal(res.cues.length, 2);
+  assert.equal(res.cues[0].startMs, 1500);
+  assert.equal(res.cues[0].endMs, 4000);
+  assert.equal(res.cues[0].startRaw, '00:00:01,500');
+  assert.equal(res.cues[1].startMs, 5000);
+  assert.equal(res.cues[1].endMs, 7250);
+  assert.equal(core.cleanCueText(res.cues[1].text), 'Second & last');
+  const out = core.serializeSrt(res.cues, { useTranslation: false });
+  assert.match(out, /00:00:01,500 --> 00:00:04,000\nHello there/);
+  assert.match(out, /00:00:05,000 --> 00:00:07,250\nSecond & last/);
+});
+
+await test('parseSubtitles auto-detects VTT and SRT (and .vtt hint)', () => {
+  assert.equal(core.parseSubtitles('WEBVTT\n\n00:01.000 --> 00:02.000\nA\n').format, 'vtt');
+  assert.equal(core.parseSubtitles('1\n00:00:01,000 --> 00:00:02,000\nA\n').format, 'srt');
+  assert.equal(core.parseSubtitles('00:01.000 --> 00:02.000\nA\n', 'clip.vtt').format, 'vtt');
+});
+
+await test('cleanCueText removes tags, VTT timestamps, ASS tags and decodes entities', () => {
+  assert.equal(core.cleanCueText('{\\an8}<i>Hi</i> <00:00:01.200>there &amp; <font color="x">you</font>'), 'Hi there & you');
+  assert.equal(core.decodeEntities('&#65;&#x42;&nbsp;&hellip;'), 'AB …');
+  assert.equal(core.decodeEntities('no entities'), 'no entities');
+});
+
+await test('serializeSrt uses translations, cleans originals when missing and numbers sequentially', () => {
+  const cues = [
+    { index: 5, startMs: 1000, endMs: 2000, startRaw: '00:00:01,000', endRaw: '00:00:02,000', text: '<i>Hello</i>', translation: 'سلام' },
+    { index: 9, startMs: 2000, endMs: 3000, startRaw: '00:00:02,000', endRaw: '00:00:03,000', text: 'World', translation: null }
+  ];
+  const out = core.serializeSrt(cues);
+  assert.equal(out, '1\n00:00:01,000 --> 00:00:02,000\nسلام\n\n2\n00:00:02,000 --> 00:00:03,000\nWorld\n');
+  const orig = core.serializeSrt(cues, { useTranslation: false });
+  assert.match(orig, /\nHello\n/);
+  assert.deepEqual(core.serializeSrt([]), '');
+});
+
+// ---------------------------------------------------------------------------
+group('Batching & line translation');
+
+await test('batchCues respects maxCues and maxChars and covers every index once', () => {
+  const cues = Array.from({ length: 10 }, (_, i) => ({ text: `line ${i}` }));
+  const all = core.batchCues(cues, { maxCues: 100, maxChars: 10000 });
+  assert.deepEqual(all, [[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]]);
+  const byCount = core.batchCues(cues, { maxCues: 3, maxChars: 10000 });
+  assert.deepEqual(byCount, [[0, 1, 2], [3, 4, 5], [6, 7, 8], [9]]);
+  const long = [{ text: 'a'.repeat(30) }, { text: 'b'.repeat(30) }, { text: 'c'.repeat(5) }];
+  const byChars = core.batchCues(long, { maxCues: 10, maxChars: 40 });
+  assert.deepEqual(byChars, [[0], [1, 2]]);
+  assert.deepEqual(core.batchCues([], {}), []);
+});
+
+await test('splitTranslatedBlock returns lines only when the count matches', () => {
+  assert.deepEqual(core.splitTranslatedBlock('a\nb\nc\n', 3), ['a', 'b', 'c']);
+  assert.deepEqual(core.splitTranslatedBlock('\n a \n b \n', 2), ['a', 'b']);
+  assert.equal(core.splitTranslatedBlock('a\nb', 3), null);
+  assert.deepEqual(core.splitTranslatedBlock('only', 1), ['only']);
+  assert.deepEqual(core.splitTranslatedBlock('x', 0), []);
+});
+
+await test('translateLines translates batches and reports progress', async () => {
+  const calls = [];
+  const chain = {
+    translate: async (text, opts) => {
+      calls.push({ text, opts });
+      return { text: text.split('\n').map((l) => `[${l}]`).join('\n'), provider: 'Mock' };
+    }
+  };
+  const lines = ['one', 'two', 'three', 'four', 'five'];
+  const progress = [];
+  const res = await core.translateLines(chain, lines, {
+    from: 'en', to: 'fa', maxCues: 2, onProgress: (p) => progress.push(p)
+  });
+  assert.deepEqual(res.results, ['[one]', '[two]', '[three]', '[four]', '[five]']);
+  assert.deepEqual(res.failures, []);
+  assert.deepEqual(res.providers, ['Mock']);
+  assert.equal(calls.length, 3);
+  assert.equal(calls[0].text, 'one\ntwo');
+  assert.equal(calls[0].opts.to, 'fa');
+  assert.equal(progress[progress.length - 1].done, 5);
+  assert.equal(progress[progress.length - 1].total, 5);
+  assert.equal(res.cancelled, false);
+});
+
+await test('translateLines falls back to per-line when batch line count mismatches', async () => {
+  let call = 0;
+  const chain = {
+    translate: async (text) => {
+      call++;
+      if (call === 1) return { text: 'merged into one line', provider: 'Mock' };
+      return { text: `T(${text})`, provider: 'Mock' };
+    }
+  };
+  const res = await core.translateLines(chain, ['a', 'b'], { to: 'fa', maxCues: 10 });
+  assert.deepEqual(res.results, ['T(a)', 'T(b)']);
+  assert.equal(call, 3);
+});
+
+await test('translateLines keeps original text on per-line failures and records them', async () => {
+  const chain = {
+    translate: async (text) => {
+      if (text.includes('bad')) throw new Error('offline');
+      return { text: `ok:${text}`, provider: 'Mock' };
+    }
+  };
+  const res = await core.translateLines(chain, ['good', 'bad'], { to: 'fa', maxCues: 1 });
+  assert.deepEqual(res.results, ['ok:good', 'bad']);
+  assert.equal(res.failures.length, 1);
+  assert.equal(res.failures[0].index, 1);
+});
+
+await test('translateLines supports cancellation between batches and keeps blanks', async () => {
+  let n = 0;
+  const chain = {
+    translate: async (t) => { n++; return { text: t.toUpperCase(), provider: 'Mock' }; }
+  };
+  const res = await core.translateLines(chain, ['a', 'b', 'c'], {
+    to: 'fa', maxCues: 1, shouldCancel: () => n >= 1
+  });
+  assert.equal(res.cancelled, true);
+  assert.equal(res.results[0], 'A');
+  assert.equal(res.results[1], 'b');
+  const blanks = await core.translateLines(chain, ['', 'x'], { to: 'fa' });
+  assert.deepEqual(blanks.results, ['', 'X']);
+});
+
+// ---------------------------------------------------------------------------
+group('Provider parsers');
+
+await test('parseGtx joins segments', () => {
+  assert.equal(core.parseGtx([[['Hello ', 'سلام', null], ['world', 'دنیا', null]]]), 'Hello world');
+  assert.equal(core.parseGtx([[['only', 'x']]]), 'only');
+  assert.equal(core.parseGtx([]), null);
+  assert.equal(core.parseGtx(null), null);
+  assert.equal(core.parseGtx([['not nested']]), null);
+});
+
+await test('parseDict handles string, string[] and sentence objects', () => {
+  assert.equal(core.parseDict(['hello']), 'hello');
+  assert.equal(core.parseDict('hi'), 'hi');
+  assert.equal(core.parseDict([['bonjour', 'x']]), 'bonjour');
+  assert.equal(core.parseDict({ sentences: [{ trans: 'a' }, { trans: 'b' }] }), 'ab');
+  assert.equal(core.parseDict([]), null);
+  assert.equal(core.parseDict({}), null);
+});
+
+await test('parseMyMemory validates status and rejects quota messages', () => {
+  assert.equal(core.parseMyMemory({ responseStatus: 200, responseData: { translatedText: 'hello &amp; bye' } }), 'hello & bye');
+  assert.equal(core.parseMyMemory({ responseStatus: 403, responseData: { translatedText: 'x' } }), null);
+  assert.equal(core.parseMyMemory({ responseStatus: 200, responseData: { translatedText: 'MYMEMORY WARNING: YOU USED ALL AVAILABLE FREE TRANSLATIONS' } }), null);
+  assert.equal(core.parseMyMemory({}), null);
+});
+
+await test('extractGeminiText joins text parts', () => {
+  assert.equal(core.extractGeminiText({ candidates: [{ content: { parts: [{ text: 'hel' }, { text: ' lo ' }] } }] }), 'hel lo');
+  assert.equal(core.extractGeminiText({ candidates: [] }), null);
+  assert.equal(core.extractGeminiText(null), null);
+});
+
+// ---------------------------------------------------------------------------
+group('Provider requests (mock fetch)');
+
+await test('translateWithGoogleGtx builds the right URL and parses the reply', async () => {
+  let seenUrl = '';
+  const mock = async (url) => { seenUrl = url; return jsonResponse([[['Hello', 'سلام', null]]]); };
+  const out = await core.translateWithGoogleGtx(mock, 'سلام', { from: 'fa', to: 'en' });
+  assert.equal(out, 'Hello');
+  assert.match(seenUrl, /translate\.googleapis\.com\/translate_a\/single\?client=gtx&sl=fa&tl=en&dt=t&q=%D8%B3%D9%84%D8%A7%D9%85/);
+});
+
+await test('translateWithGoogleGtx throws on HTTP errors', async () => {
+  const mock = async () => jsonResponse({}, 429);
+  await assert.rejects(() => core.translateWithGoogleGtx(mock, 'x', { to: 'en' }), /HTTP 429/);
+});
+
+await test('translateWithMyMemory uses autodetect for auto and skips same language', async () => {
+  let seenUrl = '';
+  const mock = async (url) => {
+    seenUrl = url;
+    return jsonResponse({ responseStatus: 200, responseData: { translatedText: 'hi' } });
+  };
+  assert.equal(await core.translateWithMyMemory(mock, 'سلام', { from: 'auto', to: 'en' }), 'hi');
+  assert.match(seenUrl, /langpair=autodetect%7Cen/);
+  assert.equal(await core.translateWithMyMemory(mock, 'same', { from: 'en', to: 'en' }), 'same');
+});
+
+await test('translateWithLingva tries instances until one answers', async () => {
+  const seen = [];
+  const mock = async (url) => {
+    seen.push(url);
+    if (url.includes('lingva.ml')) return jsonResponse({}, 403);
+    return jsonResponse({ translation: 'Bonjour' });
+  };
+  const out = await core.translateWithLingva(mock, 'Hello', { to: 'fr', instances: ['lingva.ml', 'mirror.test'] });
+  assert.equal(out, 'Bonjour');
+  assert.equal(seen.length, 2);
+  assert.match(seen[1], /mirror\.test\/api\/v1\/auto\/fr\/Hello/);
+});
+
+await test('translateWithLingva throws after all instances fail', async () => {
+  const mock = async () => jsonResponse({}, 500);
+  await assert.rejects(() => core.translateWithLingva(mock, 'x', { to: 'en', instances: ['a.test', 'b.test'] }), /Lingva/);
+});
+
+await test('translateWithGemini posts prompt + text and parses the candidates', async () => {
+  let seen = null;
+  const mock = async (url, opts) => {
+    seen = { url, opts };
+    return jsonResponse({ candidates: [{ content: { parts: [{ text: 'سلام' }] } }] });
+  };
+  const out = await core.translateWithGemini(mock, 'AIzaTEST', 'Hello', { from: 'en', to: 'fa', context: 'prev line' });
+  assert.equal(out, 'سلام');
+  assert.match(seen.url, /models\/gemini-3\.5-flash-lite:generateContent\?key=AIzaTEST$/);
+  assert.equal(seen.opts.method, 'POST');
+  const body = JSON.parse(seen.opts.body);
+  assert.match(body.contents[0].parts[0].text, /Persian/);
+  assert.match(body.contents[0].parts[0].text, /Hello/);
+  assert.match(body.contents[0].parts[0].text, /prev line/);
+  assert.ok(seen.opts.signal, 'uses an AbortSignal for timeout');
+});
+
+await test('translateWithGemini surfaces HTTP status for cooldown decisions', async () => {
+  const mock = async () => jsonResponse({}, 429);
+  await assert.rejects(() => core.translateWithGemini(mock, 'k', 'x', { to: 'fa' }), (e) => e.status === 429);
+});
+
+await test('transcribeWithGemini sends inline audio with mime type', async () => {
+  let body = null;
+  const mock = async (url, opts) => {
+    body = JSON.parse(opts.body);
+    return jsonResponse({ candidates: [{ content: { parts: [{ text: 'سلام دنیا' }] } }] });
+  };
+  const out = await core.transcribeWithGemini(mock, 'k', 'QUJD', 'audio/mp4', { hintLang: 'fa' });
+  assert.equal(out, 'سلام دنیا');
+  const parts = body.contents[0].parts;
+  assert.equal(parts[1].inline_data.mime_type, 'audio/mp4');
+  assert.equal(parts[1].inline_data.data, 'QUJD');
+  assert.match(parts[0].text, /Persian/);
+});
+
+await test('TranslationChain prefers Gemini when a key is set', async () => {
+  const urls = [];
+  const mock = async (url) => {
+    urls.push(url);
+    if (url.includes('generativelanguage')) return jsonResponse({ candidates: [{ content: { parts: [{ text: 'G' }] } }] });
+    return jsonResponse([[['FREE', 'x']]]);
+  };
+  const chain = new core.TranslationChain({ geminiKey: 'k', fetchImpl: mock });
+  const res = await chain.translate('hi', { from: 'en', to: 'fa' });
+  assert.equal(res.provider, 'Gemini');
+  assert.equal(res.text, 'G');
+  assert.equal(urls.length, 1);
+});
+
+await test('TranslationChain falls back to free providers on Gemini 429 and cools down', async () => {
+  let geminiCalls = 0;
+  let now = 1_000_000;
+  const mock = async (url) => {
+    if (url.includes('generativelanguage')) { geminiCalls++; return jsonResponse({}, 429); }
+    return jsonResponse([[['Hello', 'سلام', null]]]);
+  };
+  const chain = new core.TranslationChain({ geminiKey: 'k', fetchImpl: mock, now: () => now });
+  const r1 = await chain.translate('سلام', { from: 'fa', to: 'en' });
+  assert.equal(r1.provider, 'Google');
+  assert.equal(r1.text, 'Hello');
+  assert.equal(geminiCalls, 1);
+  now += 30_000;
+  const r2 = await chain.translate('سلام', { from: 'fa', to: 'en' });
+  assert.equal(r2.provider, 'Google');
+  assert.equal(geminiCalls, 1, 'Gemini is skipped during cooldown');
+  now += 31_000;
+  await chain.translate('سلام', { from: 'fa', to: 'en' });
+  assert.equal(geminiCalls, 2, 'Gemini retried after cooldown');
+  chain.setGeminiKey('k2');
+  await chain.translate('سلام', { from: 'fa', to: 'en' });
+  assert.equal(geminiCalls, 3, 'saving a new key resets cooldown');
+});
+
+await test('TranslationChain walks the free chain, remembers the working provider', async () => {
+  const order = [];
+  const mock = async (url) => {
+    if (url.includes('translate.googleapis')) { order.push('gtx'); return jsonResponse({}, 500); }
+    if (url.includes('clients5.google')) { order.push('dict'); return jsonResponse(['Bonjour']); }
+    order.push('other');
+    return jsonResponse({}, 500);
+  };
+  const chain = new core.TranslationChain({ fetchImpl: mock });
+  const r1 = await chain.translate('Hello', { from: 'en', to: 'fr' });
+  assert.equal(r1.provider, 'Google dict');
+  assert.equal(r1.text, 'Bonjour');
+  assert.deepEqual(order, ['gtx', 'dict']);
+  order.length = 0;
+  const r2 = await chain.translate('Hello', { from: 'en', to: 'fr' });
+  assert.equal(r2.provider, 'Google dict');
+  assert.deepEqual(order, ['dict']);
+});
+
+await test('TranslationChain throws with attempts when every provider fails', async () => {
+  const mock = async () => jsonResponse({}, 503);
+  const chain = new core.TranslationChain({ fetchImpl: mock, timeoutMs: 50 });
+  await assert.rejects(
+    () => chain.translate('Hello', { from: 'en', to: 'fa' }),
+    (e) => e.attempts && e.attempts.length === 4 && /Google/.test(e.message) && /Lingva/.test(e.message)
+  );
+});
+
+await test('TranslationChain short-circuits same language and empty text', async () => {
+  let calls = 0;
+  const chain = new core.TranslationChain({ fetchImpl: async () => { calls++; return jsonResponse([]); } });
+  assert.deepEqual(await chain.translate('Hello', { from: 'en', to: 'en' }), { text: 'Hello', provider: 'same-language' });
+  assert.deepEqual(await chain.translate('   ', { from: 'en', to: 'fa' }), { text: '', provider: 'none' });
+  assert.equal(calls, 0);
+  await assert.rejects(() => chain.translate('x', {}), /target language/);
+});
+
+// ---------------------------------------------------------------------------
+group('YouTube links, proxy & pages');
+
+await test('extractVideoId handles every common link shape', () => {
+  const id = 'dQw4w9WgXcQ';
+  assert.equal(core.extractVideoId(id), id);
+  assert.equal(core.extractVideoId(`https://www.youtube.com/watch?v=${id}`), id);
+  assert.equal(core.extractVideoId(`https://www.youtube.com/watch?feature=share&v=${id}&t=42`), id);
+  assert.equal(core.extractVideoId(`https://youtu.be/${id}?si=abc`), id);
+  assert.equal(core.extractVideoId(`https://m.youtube.com/watch?v=${id}`), id);
+  assert.equal(core.extractVideoId(`https://music.youtube.com/watch?v=${id}`), id);
+  assert.equal(core.extractVideoId(`https://www.youtube-nocookie.com/embed/${id}`), id);
+  assert.equal(core.extractVideoId(`https://www.youtube.com/shorts/${id}`), id);
+  assert.equal(core.extractVideoId(`https://www.youtube.com/live/${id}?feature=share`), id);
+  assert.equal(core.extractVideoId(`https://www.youtube.com/v/${id}`), id);
+  assert.equal(core.extractVideoId(`watch this: https://youtu.be/${id} lol`), id);
+  assert.equal(core.extractVideoId('https://example.com/watch?v=dQw4w9WgXcQ'), null);
+  assert.equal(core.extractVideoId('https://www.youtube.com/watch?v=short'), null);
+  assert.equal(core.extractVideoId('not a link'), null);
+  assert.equal(core.extractVideoId(''), null);
+  assert.equal(core.extractVideoId(`https://youtube.com/watch?v=${id}&list=PL123`), id);
+});
+
+await test('extractVideoIdFromText finds a YouTube link inside shared text', () => {
+  const id = 'abcDEF12345';
+  assert.equal(core.extractVideoIdFromText(`Look at example.com/x then https://youtu.be/${id} !`), id);
+  assert.equal(core.extractVideoIdFromText('no links here'), null);
+});
+
+await test('classifyYouTubeInput separates links, searches and invalid URLs', () => {
+  assert.deepEqual(core.classifyYouTubeInput('  '), { type: 'empty' });
+  assert.deepEqual(core.classifyYouTubeInput('dQw4w9WgXcQ'), { type: 'video', videoId: 'dQw4w9WgXcQ' });
+  assert.deepEqual(core.classifyYouTubeInput('https://youtu.be/dQw4w9WgXcQ'), { type: 'video', videoId: 'dQw4w9WgXcQ' });
+  assert.deepEqual(core.classifyYouTubeInput('nava app tutorial'), { type: 'search', query: 'nava app tutorial' });
+  assert.deepEqual(core.classifyYouTubeInput('example.com/watch?v=dQw4w9WgXcQ'), { type: 'invalid-url' });
+  assert.deepEqual(core.classifyYouTubeInput('https://vimeo.com/12345'), { type: 'invalid-url' });
+});
+
+await test('applyProxy supports template, prefix and query forms', () => {
+  const target = 'https://www.youtube.com/watch?v=abc&x=1';
+  const enc = encodeURIComponent(target);
+  assert.equal(core.applyProxy('', target), target);
+  assert.equal(core.applyProxy('https://p.example/?url={url}', target), `https://p.example/?url=${enc}`);
+  assert.equal(core.applyProxy('https://p.example/fetch?raw={raw}', target), `https://p.example/fetch?raw=${target}`);
+  assert.equal(core.applyProxy('https://p.example/fetch?u=', target), `https://p.example/fetch?u=${enc}`);
+  assert.equal(core.applyProxy('https://p.example/', target), `https://p.example/${enc}`);
+  assert.equal(core.applyProxy('https://p.example/api?key=1', target), `https://p.example/api?key=1&url=${enc}`);
+  assert.equal(core.applyProxy('https://p.example/api', target), `https://p.example/api?url=${enc}`);
+});
+
+await test('normalizeProxyUrl accepts http(s) and rejects junk', () => {
+  assert.deepEqual(core.normalizeProxyUrl(''), { ok: true, value: '' });
+  assert.deepEqual(core.normalizeProxyUrl('  https://p.example/?url={url} '), { ok: true, value: 'https://p.example/?url={url}' });
+  assert.equal(core.normalizeProxyUrl('http://localhost:8080/').ok, true);
+  assert.equal(core.normalizeProxyUrl('ftp://p.example').ok, false);
+  assert.equal(core.normalizeProxyUrl('not a url').ok, false);
+});
+
+await test('buildWatchUrl/buildSearchUrl/buildCaptionUrl are well formed', () => {
+  assert.match(core.buildWatchUrl('dQw4w9WgXcQ'), /youtube\.com\/watch\?v=dQw4w9WgXcQ/);
+  assert.match(core.buildSearchUrl('hello world'), /search_query=hello%20world/);
+  assert.equal(core.buildCaptionUrl('https://www.youtube.com/api/timedtext?v=x'), 'https://www.youtube.com/api/timedtext?v=x&fmt=json3');
+  assert.equal(core.buildCaptionUrl('https://www.youtube.com/api/timedtext?v=x&fmt=json3'), 'https://www.youtube.com/api/timedtext?v=x&fmt=json3');
+  assert.equal(core.buildCaptionUrl('//www.youtube.com/api/timedtext?v=x'), 'https://www.youtube.com/api/timedtext?v=x&fmt=json3');
+});
+
+await test('extractAssignedJson parses raw object assignment and escaped JS string form', () => {
+  const html1 = '<html><script>var ytInitialPlayerResponse = {"videoDetails":{"title":"Hi } \\"quoted\\""},"playabilityStatus":{"status":"OK"}};</script></html>';
+  const j1 = core.extractAssignedJson(html1, 'ytInitialPlayerResponse');
+  assert.equal(j1.videoDetails.title, 'Hi } "quoted"');
+  assert.equal(j1.playabilityStatus.status, 'OK');
+
+  const payload = JSON.stringify({ videoDetails: { title: 'Escaped', videoId: 'dQw4w9WgXcQ' }, playabilityStatus: { status: 'OK' } });
+  const escaped = payload.replace(/[{}":,]/g, (c) => '\\x' + c.charCodeAt(0).toString(16).padStart(2, '0'));
+  const html2 = `<script>var ytInitialData = '${escaped}'; var x=1;</script>`;
+  const j2 = core.extractAssignedJson(html2, 'ytInitialData');
+  assert.equal(j2.videoDetails.title, 'Escaped');
+  assert.equal(core.extractAssignedJson('<html>nothing</html>', 'ytInitialData'), null);
+  assert.equal(core.extractAssignedJson('', 'x'), null);
+});
+
+await test('extractYtInitialPlayerResponse accepts raw JSON or a watch page', () => {
+  const raw = { videoDetails: { title: 'T', videoId: 'dQw4w9WgXcQ' }, playabilityStatus: { status: 'OK' } };
+  assert.equal(core.extractYtInitialPlayerResponse(JSON.stringify(raw)).videoDetails.title, 'T');
+  const html = `<script>ytInitialPlayerResponse = ${JSON.stringify(raw)};</script>`;
+  assert.equal(core.extractYtInitialPlayerResponse(html).videoDetails.title, 'T');
+  assert.equal(core.extractYtInitialPlayerResponse('<html></html>'), null);
+});
+
+await test('parsePlayerInfo builds tracks and pickCaptionTrack prefers target → English → any', () => {
+  const player = {
+    videoDetails: { videoId: 'dQw4w9WgXcQ', title: 'Demo' },
+    playabilityStatus: { status: 'OK' },
+    captions: {
+      playerCaptionsTracklistRenderer: {
+        captionTracks: [
+          { baseUrl: 'https://yt/tt?lang=fa', languageCode: 'fa', kind: 'asr', vssId: 'a.fa', name: { simpleText: 'Persian (auto)' } },
+          { baseUrl: 'https://yt/tt?lang=en', languageCode: 'en', kind: 'asr', vssId: 'a.en', name: { runs: [{ text: 'English (auto)' }] } },
+          { baseUrl: 'https://yt/tt?lang=en-US', languageCode: 'en-US', vssId: '.en', name: { simpleText: 'English' } },
+          { baseUrl: '', languageCode: 'xx', name: { simpleText: 'Broken' } },
+          { baseUrl: 'https://yt/tt?lang=tr', languageCode: 'tr', vssId: '.tr', name: { simpleText: 'Turkish' } }
+        ]
+      }
+    }
+  };
+  const info = core.parsePlayerInfo(player);
+  assert.equal(info.videoId, 'dQw4w9WgXcQ');
+  assert.equal(info.title, 'Demo');
+  assert.equal(info.tracks.length, 4, 'track without baseUrl is dropped');
+  assert.equal(info.tracks[0].isAuto, true);
+  assert.equal(info.tracks[1].name, 'English (auto)');
+
+  const fa = core.pickCaptionTrack(info.tracks, 'fa');
+  assert.equal(fa.track.lang, 'fa');
+  assert.equal(fa.alreadyTarget, true);
+  const tr = core.pickCaptionTrack(info.tracks, 'tr');
+  assert.equal(tr.track.lang, 'tr');
+  assert.equal(tr.alreadyTarget, true);
+  // Target French is missing → manual English wins over auto.
+  const fr = core.pickCaptionTrack(info.tracks, 'fr');
+  assert.equal(fr.track.lang, 'en-US');
+  assert.equal(fr.alreadyTarget, false);
+  // Only auto tracks left → picks auto English.
+  const onlyAuto = core.pickCaptionTrack([info.tracks[0], info.tracks[1]], 'fr');
+  assert.equal(onlyAuto.track.lang, 'en');
+  // Other languages only → first non-auto.
+  const other = core.pickCaptionTrack([info.tracks[0], info.tracks[2]], 'fr');
+  assert.equal(other.track.lang, 'en-US');
+  assert.equal(core.pickCaptionTrack([], 'fa'), null);
+  assert.equal(core.parsePlayerInfo(null), null);
+});
+
+await test('parseJson3 joins segs, decodes entities, defaults duration and sorts', () => {
+  const json3 = {
+    events: [
+      { tStartMs: 5000, dDurationMs: 1200, segs: [{ utf8: 'world' }, { utf8: ' &amp;' }, { utf8: ' more' }] },
+      { tStartMs: 1000, dDurationMs: 0, segs: [{ utf8: ' Hello' }] },
+      { tStartMs: 2000, dDurationMs: 500, segs: [{ utf8: '  ' }] },
+      { tStartMs: 3000, utf8: 'utf8 fallback' }
+    ]
+  };
+  const cues = core.parseJson3(JSON.stringify(json3));
+  assert.equal(cues.length, 3);
+  assert.equal(cues[0].startMs, 1000);
+  assert.equal(cues[0].endMs, 2500, 'zero duration defaults to 1500ms');
+  assert.equal(cues[0].text, 'Hello');
+  assert.equal(cues[1].text, 'utf8 fallback');
+  assert.equal(cues[2].text, 'world & more');
+  assert.deepEqual(core.parseJson3('not json'), []);
+  assert.deepEqual(core.parseJson3('{"events":[]}'), []);
+});
+
+await test('parseCaptionsXml handles timedtext <text> and srv3 <p> bodies', () => {
+  const xml = '<?xml version="1.0"?><transcript><text start="1.5" dur="2.0">Hi &amp; <b>bye</b></text><text start="4" dur="1">Next</text></transcript>';
+  const cues = core.parseCaptionsXml(xml);
+  assert.equal(cues.length, 2);
+  assert.equal(cues[0].startMs, 1500);
+  assert.equal(cues[0].endMs, 3500);
+  assert.equal(cues[0].text, 'Hi & bye');
+  const srv3 = '<timedtext><body><p t="2000" d="1500"><s>Hello</s><s> there</s></p></body></timedtext>';
+  const c2 = core.parseCaptionsXml(srv3);
+  assert.equal(c2.length, 1);
+  assert.equal(c2[0].startMs, 2000);
+  assert.equal(c2[0].text, 'Hello there');
+  assert.deepEqual(core.parseCaptionsBody('{"events":[{"tStartMs":0,"dDurationMs":1000,"segs":[{"utf8":"x"}]}]}').map((c) => c.text), ['x']);
+  assert.deepEqual(core.parseCaptionsBody('<text start="0" dur="1">y</text>').map((c) => c.text), ['y']);
+  assert.deepEqual(core.parseCaptionsBody('garbage'), []);
+});
+
+await test('mergeCaptionCues merges short fragments, respects limits and never overlaps', () => {
+  const raw = [
+    { startMs: 0, endMs: 700, text: 'Hello' },
+    { startMs: 700, endMs: 1400, text: 'world.' },
+    { startMs: 1500, endMs: 2200, text: 'A new' },
+    { startMs: 2200, endMs: 2900, text: 'sentence' },
+    { startMs: 6000, endMs: 7000, text: 'Far away' },
+    { startMs: 6500, endMs: 8000, text: 'overlap' }
+  ];
+  const cues = core.mergeCaptionCues(raw);
+  assert.equal(cues[0].text, 'Hello world.');
+  assert.equal(cues[0].startMs, 0);
+  assert.equal(cues[0].endMs, 1400);
+  assert.ok(cues[1].text.startsWith('A new'));
+  // "sentence" has no sentence punctuation → merges with "A new", then breaks at gap 3100ms.
+  assert.equal(cues[1].endMs, 2900);
+  assert.ok(cues[2].startMs === 6000);
+  for (let i = 0; i < cues.length - 1; i++) {
+    assert.ok(cues[i].endMs <= cues[i + 1].startMs, 'no overlap between merged cues');
+  }
+  assert.deepEqual(cues.map((c, i) => c.index), cues.map((_, i) => i + 1));
+  assert.match(cues[0].startRaw, /^00:00:00,000$/);
+  assert.equal(core.mergeCaptionCues([]).length, 0);
+});
+
+await test('mergeCaptionCues breaks long runs at sentence end and at 6s', () => {
+  const raw = [];
+  let t = 0;
+  for (let i = 0; i < 8; i++) {
+    raw.push({ startMs: t, endMs: t + 1000, text: 'word' });
+    t += 1000;
+  }
+  const cues = core.mergeCaptionCues(raw);
+  assert.ok(cues.every((c) => c.endMs - c.startMs <= 6000), 'no merged cue over 6s');
+  assert.equal(cues.length >= 2, true);
+  const dot = core.mergeCaptionCues([
+    { startMs: 0, endMs: 800, text: 'One.' },
+    { startMs: 800, endMs: 1600, text: 'Two' }
+  ]);
+  assert.equal(dot[0].text, 'One.');
+  assert.equal(dot[1].text, 'Two');
+});
+
+await test('parseYouTubeSearchResults parses desktop videoRenderer markup', () => {
+  const data = {
+    contents: {
+      twoColumnSearchResultsRenderer: {
+        primaryContents: {
+          sectionListRenderer: {
+            contents: [{
+              itemSectionRenderer: {
+                contents: [
+                  {
+                    videoRenderer: {
+                      videoId: 'dQw4w9WgXcQ',
+                      title: { runs: [{ text: 'First ' }, { text: 'video' }] },
+                      ownerText: { runs: [{ text: 'Channel One' }] },
+                      lengthText: { simpleText: '3:32' },
+                      viewCountText: { simpleText: '1,234 views' },
+                      thumbnail: { thumbnails: [{ url: 'https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg' }] }
+                    }
+                  },
+                  { videoRenderer: { videoId: 'dQw4w9WgXcQ', title: { simpleText: 'Duplicate' } } },
+                  { videoRenderer: { videoId: 'bad', title: { simpleText: 'Invalid id dropped' } } },
+                  {
+                    videoRenderer: {
+                      videoId: 'abcDEF12345',
+                      title: { simpleText: 'Second' },
+                      longBylineText: { runs: [{ text: 'Channel Two' }] },
+                      lengthText: { simpleText: '1:02:03' },
+                      shortViewCountText: { simpleText: '42 views' }
+                    }
+                  }
+                ]
+              }
+            }]
+          }
+        }
+      }
+    }
+  };
+  const html = `<html><script>var ytInitialData = ${JSON.stringify(data)};</script></html>`;
+  const results = core.parseYouTubeSearchResults(html);
+  assert.equal(results.length, 2);
+  assert.equal(results[0].title, 'First video');
+  assert.equal(results[0].channel, 'Channel One');
+  assert.equal(results[0].duration, '3:32');
+  assert.equal(results[0].views, '1,234 views');
+  assert.equal(results[0].thumbnail, 'https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg');
+  assert.equal(results[1].title, 'Second');
+  assert.equal(results[1].channel, 'Channel Two');
+  assert.equal(core.parseYouTubeSearchResults(html, { limit: 1 }).length, 1);
+  assert.deepEqual(core.parseYouTubeSearchResults('<html>no data</html>'), []);
+  assert.deepEqual(core.parseYouTubeSearchResults(''), []);
+});
+
+await test('parseYouTubeSearchResults parses mobile videoWithContextRenderer and escaped ytInitialData', () => {
+  const data = {
+    contents: {
+      singleColumnSearchResultsRenderer: {
+        primaryContents: {
+          sectionListRenderer: {
+            contents: [{
+              itemSectionRenderer: {
+                contents: [{
+                  videoWithContextRenderer: {
+                    headline: { runs: [{ text: 'Mobile result' }] },
+                    thumbnail: { thumbnails: [{ url: 'https://i.ytimg.com/vi/OvYG0py03h0/mqdefault.jpg' }] },
+                    shortBylineText: { runs: [{ text: 'Mobile Channel' }] },
+                    lengthText: { runs: [{ text: '4:56' }] },
+                    shortViewCountText: { runs: [{ text: '88 views' }] },
+                    navigationEndpoint: { watchEndpoint: { videoId: 'OvYG0py03h0' } }
+                  }
+                }]
+              }
+            }]
+          }
+        }
+      }
+    }
+  };
+  const payload = JSON.stringify(data).replace(/[{}":,]/g, (c) => '\\x' + c.charCodeAt(0).toString(16).padStart(2, '0'));
+  const html = `<script>var ytInitialData = '${payload}';</script>`;
+  const results = core.parseYouTubeSearchResults(html);
+  assert.equal(results.length, 1);
+  assert.deepEqual(results[0], {
+    videoId: 'OvYG0py03h0',
+    title: 'Mobile result',
+    channel: 'Mobile Channel',
+    duration: '4:56',
+    views: '88 views',
+    thumbnail: 'https://i.ytimg.com/vi/OvYG0py03h0/mqdefault.jpg'
+  });
+});
+
+await test('parseYouTubeSearchResults handles raw ytInitialData JSON input', () => {
+  const data = { a: { videoRenderer: { videoId: 'dQw4w9WgXcQ', title: { simpleText: 'Raw JSON' } } } };
+  const results = core.parseYouTubeSearchResults(JSON.stringify(data));
+  assert.equal(results.length, 1);
+  assert.equal(results[0].title, 'Raw JSON');
+});
+
+await test('findActiveCue finds the right cue and gaps return -1', () => {
+  const cues = [
+    { startMs: 0, endMs: 1000, text: 'a' },
+    { startMs: 2000, endMs: 3000, text: 'b' },
+    { startMs: 3000, endMs: 4500, text: 'c' }
+  ];
+  assert.equal(core.findActiveCue(cues, 0.5), 0);
+  assert.equal(core.findActiveCue(cues, 1.5), -1);
+  assert.equal(core.findActiveCue(cues, 2.9), 1);
+  assert.equal(core.findActiveCue(cues, 3.0), 2);
+  assert.equal(core.findActiveCue(cues, 9), -1);
+  assert.equal(core.findActiveCue([], 1), -1);
+});
+
+await test('formatElapsed, formatDurationMs and isValidVideoId', () => {
+  assert.equal(core.formatElapsed(0), '0:00');
+  assert.equal(core.formatElapsed(12), '0:12');
+  assert.equal(core.formatElapsed(600), '10:00');
+  assert.equal(core.formatDurationMs(62000), '1:02');
+  assert.equal(core.formatDurationMs(3723000), '1:02:03');
+  assert.equal(core.isValidVideoId('dQw4w9WgXcQ'), true);
+  assert.equal(core.isValidVideoId('short'), false);
+  assert.equal(core.isValidVideoId('dQw4w9WgXc!'), false);
+});
+
+// ---------------------------------------------------------------------------
+group('PWA assets');
+
+await test('manifest.webmanifest is valid and points at existing icons', () => {
+  const raw = readFileSync(join(webRoot, 'manifest.webmanifest'), 'utf8');
+  const m = JSON.parse(raw);
+  assert.match(m.name, /Nava/);
+  assert.equal(m.short_name, 'Nava');
+  assert.equal(m.display, 'standalone');
+  assert.equal(m.background_color, '#0B0C0E');
+  assert.equal(m.theme_color, '#0B0C0E');
+  assert.ok(Array.isArray(m.icons) && m.icons.length >= 3);
+  for (const icon of m.icons) {
+    const p = join(webRoot, icon.src.replace(/^\.\//, ''));
+    assert.ok(existsSync(p), `icon exists: ${icon.src}`);
+    assert.ok(icon.sizes && icon.type === 'image/png');
+  }
+  assert.equal(m.start_url, './');
+  assert.equal(m.scope, './');
+});
+
+await test('index.html wires manifest, apple meta tags, safe-area viewport and font', () => {
+  const html = readFileSync(join(webRoot, 'index.html'), 'utf8');
+  assert.match(html, /rel="manifest" href="\.\/manifest\.webmanifest"/);
+  assert.match(html, /apple-mobile-web-app-capable" content="yes"/);
+  assert.match(html, /apple-mobile-web-app-status-bar-style" content="black-translucent"/);
+  assert.match(html, /viewport-fit=cover/);
+  assert.match(html, /rel="apple-touch-icon"/);
+  assert.match(html, /Vazirmatn-Regular\.woff2/);
+  assert.match(html, /theme-color" content="#0B0C0E"/);
+});
+
+await test('sw.js precaches the app shell and skips cross-origin requests', () => {
+  const sw = readFileSync(join(webRoot, 'sw.js'), 'utf8');
+  assert.match(sw, /CACHE_NAME/);
+  for (const asset of ['./index.html', './app.css', './js/app.js', './js/nava-core.js', './manifest.webmanifest']) {
+    assert.ok(sw.includes(asset), `sw precache includes ${asset}`);
+  }
+  assert.match(sw, /request\.method !== 'GET'/);
+  assert.match(sw, /url\.origin !== self\.location\.origin/);
+});
+
+await test('all files referenced by index.html exist in web/', () => {
+  const html = readFileSync(join(webRoot, 'index.html'), 'utf8');
+  const refs = [...html.matchAll(/(?:href|src)="(\.\/[^"#?]+)"/g)].map((m) => m[1]);
+  assert.ok(refs.length >= 5);
+  for (const ref of refs) {
+    const p = join(webRoot, ref.replace(/^\.\//, ''));
+    assert.ok(existsSync(p), `missing referenced file: ${ref}`);
+  }
+});
+
+// ---------------------------------------------------------------------------
+console.log(`\n${passed} passed, ${failed} failed`);
+if (failed > 0) {
+  process.exitCode = 1;
+}
