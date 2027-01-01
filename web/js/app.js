@@ -8,6 +8,8 @@ import {
   buildSearchUrl, applyProxy, normalizeProxyUrl,
   resolveProxyUrl, isDefaultProxyUrl, normalizeProxySetting,
   parseYouTubeSearchResults, formatDurationMs, findActiveCue,
+  buildYtEmbedUrl, ytEmbedErrorMessage, buildTranscriptEntries,
+  YT_IFRAME_ALLOW, YT_REFERRER_POLICY,
   detectIOS, shouldAutoRestartSpeech, classifySpeechError, chooseSpeechEngine,
   resolveSpeechLang, speechPackForLang, resolveTranslatePair, formatModelSize,
   LOCAL_PACKS, LOCAL_PACK_BY_ID, StreamResampler
@@ -61,6 +63,7 @@ const els = {
   proxyBadge: $('proxyBadge'), proxyTag: $('proxyTag'), ytInput: $('ytInput'), ytGo: $('ytGo'), ytHint: $('ytHint'),
   ytProgress: $('ytProgress'), ytProgressFill: $('ytProgressFill'), ytProgressText: $('ytProgressText'),
   ytResults: $('ytResults'), ytPlayerWrap: $('ytPlayerWrap'), ytPlayer: $('ytPlayer'), ytCaption: $('ytCaption'),
+  ytEmbedNotice: $('ytEmbedNotice'), ytTranscript: $('ytTranscript'), ytTranscriptMeta: $('ytTranscriptMeta'),
   ytTitle: $('ytTitle'), ytOpen: $('ytOpen'), ytCopy: $('ytCopy'), ytDownload: $('ytDownload'), ytMessage: $('ytMessage'),
   dropZone: $('dropZone'), subFile: $('subFile'), subPaste: $('subPaste'), subLoadPaste: $('subLoadPaste'),
   subMeta: $('subMeta'), subTranslate: $('subTranslate'),
@@ -1455,6 +1458,10 @@ let ytPlayer = null;
 let ytWatchTimer = null;
 let ytCaptionIdx = -2;
 let ytApiPromise = null;
+let ytTranscriptEls = [];
+let ytTranscriptActive = -1;
+let ytPlayerReady = false;
+let ytEmbedError = false;
 
 function updateProxyBadge() {
   const active = state.settings.proxyUrl;
@@ -1630,9 +1637,16 @@ function destroyYtPlayer() {
   clearInterval(ytWatchTimer);
   ytWatchTimer = null;
   ytPlayer = null;
+  ytPlayerReady = false;
+  ytEmbedError = false;
   ytCaptionIdx = -2;
+  ytTranscriptEls = [];
+  ytTranscriptActive = -1;
   els.ytCaption.hidden = true;
   els.ytCaption.textContent = '';
+  els.ytEmbedNotice.hidden = true;
+  els.ytEmbedNotice.textContent = '';
+  els.ytOpen.classList.remove('is-emphasis');
   els.ytPlayer.innerHTML = '';
 }
 
@@ -1708,7 +1722,9 @@ async function startYtVideo(videoId) {
       (alreadyTarget ? ` · already in ${LANG_NAMES[target] || target}` : (providers.length ? ` · via ${providers.join(', ')}` : '')) +
       (failures ? ` · ${failures} kept original` : '');
     setYtMessage(ready, failures ? 'warn' : 'ok');
+    // mountYtPlayer resets the old player first; the transcript list is built after that.
     mountYtPlayer(videoId, token);
+    renderYtTranscript();
   } catch (e) {
     if (token !== ytOpToken) return;
     setYtProgress(false);
@@ -1746,11 +1762,22 @@ function loadYouTubeApi() {
 
 function createPlainYtIframe(videoId) {
   const frame = document.createElement('iframe');
-  frame.src = `https://www.youtube.com/embed/${encodeURIComponent(videoId)}?playsinline=1&rel=0`;
-  frame.allow = 'accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture';
+  frame.src = buildYtEmbedUrl(videoId, { origin: window.location.origin });
+  frame.setAttribute('allow', YT_IFRAME_ALLOW);
+  frame.setAttribute('referrerpolicy', YT_REFERRER_POLICY);
   frame.allowFullscreen = true;
   frame.title = 'YouTube player';
   els.ytPlayer.appendChild(frame);
+}
+
+/** The IFrame API writes its own iframe; pin the privacy/referrer attributes on it too. */
+function applyYtIframeAttrs(scope = els.ytPlayer) {
+  const frame = scope && scope.querySelector ? scope.querySelector('iframe') : null;
+  if (!frame) return;
+  frame.setAttribute('allow', YT_IFRAME_ALLOW);
+  frame.setAttribute('referrerpolicy', YT_REFERRER_POLICY);
+  frame.setAttribute('allowfullscreen', '');
+  frame.title = 'YouTube player';
 }
 
 function mountYtPlayer(videoId, token) {
@@ -1759,7 +1786,7 @@ function mountYtPlayer(videoId, token) {
   mount.id = 'ytMount';
   els.ytPlayer.appendChild(mount);
   // Plain iframe plays immediately; the IFrame API takes over when it loads so the
-  // translated caption overlay can follow the playhead.
+  // translated caption overlay and the transcript list can follow the playhead.
   loadYouTubeApi().then((YT) => {
     if (token !== ytOpToken || ytVideoId !== videoId) return;
     els.ytPlayer.innerHTML = '';
@@ -1769,12 +1796,23 @@ function mountYtPlayer(videoId, token) {
     try {
       ytPlayer = new YT.Player(holder, {
         videoId,
-        playerVars: { playsinline: 1, rel: 0, modestbranding: 1, origin: window.location.origin },
+        host: 'https://www.youtube-nocookie.com',
+        playerVars: { playsinline: 1, rel: 0, origin: window.location.origin },
         events: {
-          onReady: () => startYtCaptionWatch(),
-          onStateChange: () => startYtCaptionWatch()
+          onReady: () => {
+            if (token !== ytOpToken || ytVideoId !== videoId) return;
+            ytPlayerReady = true;
+            applyYtIframeAttrs();
+            startYtCaptionWatch();
+          },
+          onStateChange: () => startYtCaptionWatch(),
+          onError: (ev) => {
+            if (token !== ytOpToken || ytVideoId !== videoId) return;
+            showYtEmbedError(ev && ev.data);
+          }
         }
       });
+      applyYtIframeAttrs();
     } catch (e) {
       createPlainYtIframe(videoId);
     }
@@ -1783,6 +1821,109 @@ function mountYtPlayer(videoId, token) {
     els.ytPlayer.innerHTML = '';
     createPlainYtIframe(videoId);
   });
+}
+
+function showYtEmbedError(code) {
+  ytEmbedError = true;
+  ytPlayerReady = false;
+  clearInterval(ytWatchTimer);
+  ytWatchTimer = null;
+  els.ytCaption.hidden = true;
+  els.ytCaption.textContent = '';
+  setYtTranscriptActive(-1);
+  const notice = ytEmbedErrorMessage(code);
+  if (!notice) return;
+  els.ytEmbedNotice.textContent = notice;
+  els.ytEmbedNotice.hidden = false;
+  els.ytOpen.classList.add('is-emphasis');
+}
+
+function renderYtTranscript() {
+  const box = els.ytTranscript;
+  box.innerHTML = '';
+  ytTranscriptEls = [];
+  ytTranscriptActive = -1;
+  const entries = buildTranscriptEntries(ytCues, { lang: ytTrLang });
+  if (els.ytTranscriptMeta) {
+    els.ytTranscriptMeta.textContent = entries.length ? `${cueLabel(entries.length)} · tap a line to jump` : '';
+  }
+  if (!entries.length) {
+    const empty = document.createElement('div');
+    empty.className = 'empty';
+    empty.textContent = 'No translated transcript lines for this video.';
+    box.appendChild(empty);
+    return;
+  }
+  for (const entry of entries) {
+    const row = document.createElement('button');
+    row.type = 'button';
+    row.className = 'yt-cue' + (entry.rtl ? ' is-rtl' : '');
+    row.dataset.idx = String(entry.index);
+    row.dataset.seconds = String(entry.seconds);
+    row.setAttribute('aria-label', `${entry.time} ${entry.text}`);
+
+    const head = document.createElement('span');
+    head.className = 'yt-cue-head';
+    const time = document.createElement('span');
+    time.className = 'yt-cue-time';
+    time.textContent = entry.time;
+    time.dir = 'ltr';
+    head.appendChild(time);
+
+    const text = document.createElement('span');
+    text.className = 'yt-cue-text';
+    text.textContent = entry.text;
+    text.dir = 'auto';
+
+    row.appendChild(head);
+    row.appendChild(text);
+    if (entry.original) {
+      const orig = document.createElement('span');
+      orig.className = 'yt-cue-orig';
+      orig.textContent = entry.original;
+      orig.dir = 'auto';
+      row.appendChild(orig);
+    }
+    row.addEventListener('click', () => seekYtCue(entry.seconds, entry.index));
+    box.appendChild(row);
+    ytTranscriptEls.push(row);
+  }
+  box.scrollTop = 0;
+}
+
+function seekYtCue(seconds, idx) {
+  if (!ytPlayer || typeof ytPlayer.seekTo !== 'function' || ytEmbedError) return;
+  try {
+    ytPlayer.seekTo(seconds, true);
+  } catch {
+    return;
+  }
+  ytCaptionIdx = -2;
+  setYtTranscriptActive(idx);
+}
+
+function setYtTranscriptActive(idx) {
+  if (idx === ytTranscriptActive) return;
+  const prev = ytTranscriptEls[ytTranscriptActive];
+  if (prev) prev.classList.remove('is-active');
+  ytTranscriptActive = idx;
+  const row = ytTranscriptEls[idx];
+  if (!row) return;
+  row.classList.add('is-active');
+  scrollTranscriptToRow(row);
+}
+
+function scrollTranscriptToRow(row) {
+  const box = els.ytTranscript;
+  if (!box || !row) return;
+  const boxRect = box.getBoundingClientRect();
+  const rowRect = row.getBoundingClientRect();
+  const pad = 8;
+  if (rowRect.top < boxRect.top + pad) {
+    box.scrollTop -= (boxRect.top + pad) - rowRect.top;
+  } else if (rowRect.bottom > boxRect.bottom - pad) {
+    box.scrollTop += rowRect.bottom - (boxRect.bottom - pad);
+  }
 }
 
 function startYtCaptionWatch() {
@@ -1796,9 +1937,11 @@ function startYtCaptionWatch() {
 }
 
 function updateYtCaptionOverlay(t) {
+  if (ytEmbedError) return;
   const idx = findActiveCue(ytCues, t);
   if (idx === ytCaptionIdx) return;
   ytCaptionIdx = idx;
+  setYtTranscriptActive(idx);
   if (idx < 0) {
     els.ytCaption.hidden = true;
     els.ytCaption.textContent = '';

@@ -1,5 +1,5 @@
 /* Nava web service worker — caches the app shell for instant launches and offline use. */
-const CACHE_NAME = 'nava-web-v2.0.2';
+const CACHE_NAME = 'nava-web-v2.0.3';
 const MODEL_CACHE_PREFIX = 'nava-models-';
 const APP_SHELL = [
   './',

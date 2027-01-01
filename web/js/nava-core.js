@@ -3,7 +3,7 @@
  * No DOM access here so every function can be tested directly under Node.
  */
 
-export const APP_VERSION = 'web-v2.0.2';
+export const APP_VERSION = 'web-v2.0.3';
 /** Built-in YouTube CORS proxy (Aras's locked-down Cloudflare Worker) — works out of the box. */
 export const DEFAULT_PROXY_URL = 'https://nava.arasshafiei72.workers.dev/?url=';
 export const GEMINI_MODEL = 'gemini-3.5-flash-lite';
@@ -674,6 +674,49 @@ export function classifyYouTubeInput(input) {
 
 export function buildWatchUrl(videoId) {
   return `https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}&hl=en&bpctr=9999999999`;
+}
+
+// ---------------------------------------------------------------------------
+// Privacy-enhanced YouTube embed + transcript list helpers
+// ---------------------------------------------------------------------------
+
+/** Privacy-enhanced embed host (no tracking cookies until the viewer interacts). */
+export const YT_EMBED_HOST = 'https://www.youtube-nocookie.com';
+export const YT_IFRAME_ALLOW = 'accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share';
+export const YT_REFERRER_POLICY = 'strict-origin-when-cross-origin';
+
+/**
+ * Build the privacy-enhanced embed URL for a video:
+ *   https://www.youtube-nocookie.com/embed/<id>?playsinline=1&rel=0[&origin=…]
+ * Returns '' for an invalid video id. `origin` is the page origin (iframe API `origin` param).
+ */
+export function buildYtEmbedUrl(videoId, { origin = '' } = {}) {
+  const id = String(videoId ?? '').trim();
+  if (!isValidVideoId(id)) return '';
+  const params = new URLSearchParams({ playsinline: '1', rel: '0' });
+  const originStr = String(origin ?? '').trim();
+  if (originStr) params.set('origin', originStr);
+  return `${YT_EMBED_HOST}/embed/${id}?${params.toString()}`;
+}
+
+/**
+ * Calm explanation for a YouTube IFrame API error code (onError `data`).
+ * 101/150 = owner disabled embedding; 152/153 = request/referrer refused (common behind
+ * shared VPN IPs); 100 = unavailable; 2/5 = player/parameter problems. Returns '' for 0/NaN.
+ */
+export function ytEmbedErrorMessage(code) {
+  const n = Number(code);
+  if (!Number.isFinite(n) || n === 0) return '';
+  if (n === 101 || n === 150) {
+    return 'YouTube does not allow this video to play inside the app. Tap "Open in YouTube" to watch it — your translated transcript is right below.';
+  }
+  if (n === 152 || n === 153) {
+    return 'YouTube refused the in-app player on this connection (often a VPN check). Tap "Open in YouTube" to watch it — your translated transcript is right below.';
+  }
+  if (n === 100) {
+    return 'This video is not available in the in-app player. Tap "Open in YouTube" to open it — your translated transcript is right below.';
+  }
+  return 'The in-app player could not start here. Tap "Open in YouTube" to watch it — your translated transcript is right below.';
 }
 
 export function buildSearchUrl(query) {
@@ -1420,6 +1463,42 @@ export function formatDurationMs(ms) {
   return h > 0
     ? `${h}:${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`
     : `${m}:${String(r).padStart(2, '0')}`;
+}
+
+/** Compact cue clock for the transcript list: `MM:SS`, or `H:MM:SS` past an hour. */
+export function formatTranscriptTime(ms) {
+  const total = Math.max(0, Math.floor((Number(ms) || 0) / 1000));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor(total / 60) % 60;
+  const s = total % 60;
+  return h > 0
+    ? `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
+    : `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+/**
+ * Shape cues for the fixed-height translated transcript panel under the YouTube player.
+ * Each entry carries the seek seconds, a `MM:SS` timestamp, the translated text (or the
+ * cleaned original when a cue was not translated) and the subtle original line underneath.
+ */
+export function buildTranscriptEntries(cues, { lang = '' } = {}) {
+  const list = Array.isArray(cues) ? cues : [];
+  return list.map((cue, i) => {
+    const original = cleanCueText(cue.text);
+    const rawTr = cue.translation != null ? String(cue.translation).trim() : '';
+    const translated = !!rawTr && rawTr !== original;
+    const text = translated ? rawTr : original;
+    const startMs = Number(cue.startMs) || 0;
+    return {
+      index: i,
+      seconds: Math.max(0, startMs / 1000),
+      time: formatTranscriptTime(startMs),
+      text,
+      original: translated ? original : '',
+      translated,
+      rtl: translated && lang === 'fa'
+    };
+  });
 }
 
 /** Find the cue active at time `tSec` (binary search over startMs). Returns index or -1. */
