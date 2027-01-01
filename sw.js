@@ -1,11 +1,17 @@
 /* Nava web service worker — caches the app shell for instant launches and offline use. */
-const CACHE_NAME = 'nava-web-v1.0.1';
+const CACHE_NAME = 'nava-web-v2.0.0';
+const MODEL_CACHE_PREFIX = 'nava-models-';
 const APP_SHELL = [
   './',
   './index.html',
   './app.css',
   './js/app.js',
   './js/nava-core.js',
+  './js/engine-protocol.js',
+  './js/engine-worker.js',
+  './js/local-engines.js',
+  './wasm/tinyasr.wasm',
+  './wasm/tinytranslate.wasm',
   './manifest.webmanifest',
   './fonts/Vazirmatn-Regular.woff2',
   './fonts/Vazirmatn-Medium.woff2',
@@ -29,7 +35,8 @@ self.addEventListener('install', (event) => {
 self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys()
-      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k))))
+      // Keep the downloaded model packs (nava-models-*) across app updates; drop only old shells.
+      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE_NAME && !k.startsWith(MODEL_CACHE_PREFIX)).map((k) => caches.delete(k))))
       .then(() => self.clients.claim())
   );
 });
@@ -45,6 +52,10 @@ self.addEventListener('fetch', (event) => {
   try { url = new URL(request.url); } catch { return; }
   // Never touch cross-origin traffic (translation APIs, YouTube proxy, thumbnails).
   if (url.origin !== self.location.origin) return;
+
+  // Model packs under /models/ are downloaded and cached by the page itself (nava-models-v1),
+  // with byte progress and exact-size verification — keep them out of the app shell cache.
+  if (url.pathname.includes('/models/')) return;
 
   // Page navigations: network first, fall back to the cached shell when offline.
   if (request.mode === 'navigate') {

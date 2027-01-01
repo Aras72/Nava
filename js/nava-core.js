@@ -3,7 +3,7 @@
  * No DOM access here so every function can be tested directly under Node.
  */
 
-export const APP_VERSION = 'web-v1.0.1';
+export const APP_VERSION = 'web-v2.0.0';
 export const GEMINI_MODEL = 'gemini-3.5-flash-lite';
 export const LANG_NAMES = { fa: 'Persian', en: 'English', tr: 'Turkish' };
 export const MAX_RECORD_MS = 10 * 60 * 1000;
@@ -428,11 +428,22 @@ export class TranslationChain {
     this.geminiKey = String(geminiKey || '').trim();
     this.geminiCooldownUntil = 0;
     this.preferredIdx = 0;
+    this.local = null;
   }
 
   setGeminiKey(key) {
     this.geminiKey = String(key || '').trim();
     this.geminiCooldownUntil = 0;
+  }
+
+  /**
+   * Install the on-device translator tried first for every request.
+   * `provider.name` labels the result (`via Nava Local`); `provider.translate(text, {from, to})`
+   * returns the translated string, or null when its packs are not ready (falls through to the
+   * online chain), and may throw on a real failure.
+   */
+  setLocalProvider(provider) {
+    this.local = provider || null;
   }
 
   resetPreferred() {
@@ -447,6 +458,18 @@ export class TranslationChain {
     if (src && src === to) return { text: t, provider: 'same-language' };
 
     const errors = [];
+    if (this.local) {
+      try {
+        const localSrc = src || (typeof this.local.resolveSource === 'function' ? this.local.resolveSource(t, from) : null);
+        if (localSrc && localSrc === to) return { text: t, provider: 'same-language' };
+        const out = await this.local.translate(t, { from, to });
+        if (out && String(out).trim()) {
+          return { text: String(out), provider: this.local.name || 'Nava Local' };
+        }
+      } catch (e) {
+        errors.push(`${this.local.name || 'Nava Local'}: ${e && e.message ? e.message : e}`);
+      }
+    }
     if (this.geminiKey && this.now() >= this.geminiCooldownUntil) {
       try {
         const out = await translateWithGemini(this.fetchImpl, this.geminiKey, t, {
@@ -1217,12 +1240,216 @@ export function classifySpeechError(error) {
  * after a short pause and often returns empty text for Persian. `preference` is an
  * explicit choice ('speech' | 'gemini' | '') from the engine switch under the mic.
  */
-export function chooseSpeechEngine({ isIOS = false, hasSR = false, hasGeminiKey = false, preference = '' } = {}) {
+export function chooseSpeechEngine({ isIOS = false, hasSR = false, hasGeminiKey = false, hasLocal = false, preference = '' } = {}) {
   const pref = String(preference || '');
+  if (pref === 'local' && hasLocal) return 'local';
   if (pref === 'gemini' && hasGeminiKey) return 'gemini';
   if (pref === 'speech' && hasSR) return 'speech';
+  // Nava's own local engine (tinyasr in WebAssembly) is the default everywhere: it works
+  // offline, needs no key, and does not depend on Safari's flaky dictation service.
+  if (hasLocal) return 'local';
   if (isIOS && hasGeminiKey) return 'gemini';
   if (hasSR) return 'speech';
   if (hasGeminiKey) return 'gemini';
   return '';
+}
+
+
+// ---------------------------------------------------------------------------
+// Local engines (v2): model catalog, language routing and audio resampling
+// ---------------------------------------------------------------------------
+
+/** Cache Storage bucket holding downloaded model packs (kept across app updates). */
+export const MODEL_CACHE_NAME = 'nava-models-v1';
+/** Same-origin folder where the .gz packs are published (gh-pages/models/). */
+export const MODEL_BASE_URL = './models/';
+
+/** Every model file, its exact compressed size in bytes (verified after download). */
+export const MODEL_FILES = Object.freeze({
+  'en-fa.tzf.gz': 30111631,
+  'tr-az.tzf.gz': 31313496,
+  'silero_vad.onnx.gz': 1936861,
+  'core.ttpack.gz': 25417297,
+  'en.ttpack.gz': 3379341,
+  'en_in.ttpack.gz': 7045355,
+  'en_out.ttpack.gz': 7479962,
+  'fa.ttpack.gz': 3387800,
+  'fa_in.ttpack.gz': 6999241,
+  'fa_out.ttpack.gz': 7398815,
+  'tr.ttpack.gz': 3386264,
+  'tr_in.ttpack.gz': 6998549,
+  'tr_out.ttpack.gz': 7404933
+});
+
+/** "29 MB" (powers of 1024, rounded like the store listing). */
+export function formatModelSize(bytes) {
+  const mb = Number(bytes || 0) / 1048576;
+  return mb >= 9.95 || mb < 1 ? `${Math.round(mb)} MB` : `${mb.toFixed(1)} MB`;
+}
+
+function makePack(base, files) {
+  const bytes = files.reduce((sum, f) => sum + MODEL_FILES[f], 0);
+  return Object.freeze({ ...base, files: Object.freeze(files.slice()), bytes, size: formatModelSize(bytes) });
+}
+
+/** All downloadable packs, in display order. */
+export const LOCAL_PACKS = Object.freeze([
+  makePack({
+    id: 'speech-en-fa', kind: 'speech', label: 'Speech · EN / FA', note: 'English & Persian voice typing',
+    langs: ['en', 'fa'], tzf: 'en-fa.tzf.gz', vad: 'silero_vad.onnx.gz'
+  }, ['en-fa.tzf.gz', 'silero_vad.onnx.gz']),
+  makePack({
+    id: 'speech-tr-az', kind: 'speech', label: 'Speech · TR / AZ', note: 'Optional · Turkish voice typing', optional: true,
+    langs: ['tr', 'az'], tzf: 'tr-az.tzf.gz', vad: 'silero_vad.onnx.gz'
+  }, ['tr-az.tzf.gz', 'silero_vad.onnx.gz']),
+  makePack({ id: 'translate-core', kind: 'core', label: 'Translate · Core', note: 'Shared translation core' }, ['core.ttpack.gz']),
+  makePack({ id: 'translate-en', kind: 'lang', lang: 'en', label: 'Translate · EN', note: 'English pack' }, ['en.ttpack.gz', 'en_in.ttpack.gz', 'en_out.ttpack.gz']),
+  makePack({ id: 'translate-fa', kind: 'lang', lang: 'fa', label: 'Translate · FA', note: 'Persian pack' }, ['fa.ttpack.gz', 'fa_in.ttpack.gz', 'fa_out.ttpack.gz']),
+  makePack({ id: 'translate-tr', kind: 'lang', lang: 'tr', label: 'Translate · TR', note: 'Turkish pack' }, ['tr.ttpack.gz', 'tr_in.ttpack.gz', 'tr_out.ttpack.gz'])
+]);
+export const LOCAL_PACK_BY_ID = Object.freeze(Object.fromEntries(LOCAL_PACKS.map((p) => [p.id, p])));
+
+/** The language tinyasr should recognize: the explicit pick, or the device language for Auto. */
+export function resolveSpeechLang(inLang, navLang = 'en-US') {
+  const explicit = normalizeLang(inLang);
+  if (explicit) return explicit;
+  const nav = String(navLang || '').toLowerCase();
+  if (nav.startsWith('fa')) return 'fa';
+  if (nav.startsWith('tr')) return 'tr';
+  return 'en';
+}
+
+/** Speech model pack that contains `lang` (en/fa → en-fa, tr → tr-az). */
+export function speechPackForLang(lang) {
+  const l = normalizeLang(lang);
+  if (l === 'tr') return 'speech-tr-az';
+  return 'speech-en-fa';
+}
+
+/** Cheap script-based source language guess used when the user picked "Auto". */
+export function detectTextLang(text, fallback = 'en') {
+  const s = String(text || '');
+  if (/[\u0600-\u06FF]/.test(s)) return 'fa';
+  if (/[A-Za-z\u00C0-\u024F]/.test(s)) {
+    if (/[\u011E\u011F\u00DC\u00FC\u015E\u015F\u0131\u0130\u00D6\u00F6\u00C7\u00E7]/.test(s)) return 'tr';
+    return 'en';
+  }
+  return normalizeLang(fallback) || 'en';
+}
+
+/** Concrete local translation direction for a request ({src, tgt}) or null when the target is unknown. */
+export function resolveTranslatePair({ from = 'auto', to, text = '', fallback = 'en' } = {}) {
+  const tgt = normalizeLang(to);
+  if (!tgt) return null;
+  const src = normalizeLang(from) || detectTextLang(text, fallback);
+  if (!src) return null;
+  return { src, tgt };
+}
+
+/** Pack ids needed for a local translation direction (core + one pack per language). */
+export function translatePacksForPair(src, tgt) {
+  const ids = ['translate-core'];
+  const s = normalizeLang(src);
+  const t = normalizeLang(tgt);
+  if (s) ids.push(`translate-${s}`);
+  if (t && t !== s) ids.push(`translate-${t}`);
+  return ids;
+}
+
+/** The .gz files a local translation direction needs, in load order (deduplicated). */
+export function translateFilesForPair(src, tgt) {
+  const s = normalizeLang(src);
+  const t = normalizeLang(tgt);
+  const files = ['core.ttpack.gz'];
+  if (s) files.push(`${s}.ttpack.gz`, `${s}_in.ttpack.gz`);
+  if (t) {
+    if (!s || t !== s) files.push(`${t}.ttpack.gz`);
+    files.push(`${t}_out.ttpack.gz`);
+  }
+  return [...new Set(files)];
+}
+
+/** Total download size of the packs needed for one translation direction. */
+export function translatePairSize(src, tgt) {
+  return translateFilesForPair(src, tgt).reduce((sum, f) => sum + (MODEL_FILES[f] || 0), 0);
+}
+
+/**
+ * Streaming linear-interpolation resampler (chunk in → 16 kHz out, no inter-chunk clicks).
+ * Used for microphone audio: iOS commonly runs the AudioContext at 44.1/48 kHz even when
+ * 16 kHz was requested. When rates already match, `feed` returns a copy untouched.
+ */
+export class StreamResampler {
+  constructor(inRate, outRate = 16000) {
+    const i = Number(inRate) || 16000;
+    const o = Number(outRate) || 16000;
+    this.inRate = i;
+    this.outRate = o;
+    this.step = i / o;
+    this.passthrough = i === o;
+    this.tail = new Float32Array(0);
+    this.pos = 0;
+    this.inSamples = 0;
+    this.outSamples = 0;
+  }
+
+  /** Resample the next input chunk; returns the produced 16 kHz samples (possibly empty). */
+  feed(chunk) {
+    if (!chunk || !chunk.length) return new Float32Array(0);
+    if (this.passthrough) {
+      this.inSamples += chunk.length;
+      this.outSamples += chunk.length;
+      return new Float32Array(chunk);
+    }
+    const n = chunk.length;
+    const buf = new Float32Array(this.tail.length + n);
+    buf.set(this.tail, 0);
+    buf.set(chunk, this.tail.length);
+    const last = buf.length - 1;
+    const out = [];
+    let pos = this.pos;
+    while (pos < last) {
+      const i0 = Math.floor(pos);
+      const frac = pos - i0;
+      const a = buf[i0];
+      const b = buf[i0 + 1];
+      out.push(a + (b - a) * frac);
+      pos += this.step;
+    }
+    // Keep the sample at floor(pos) (and anything after it) for the next chunk's interpolation.
+    const keepFrom = Math.min(Math.floor(pos), buf.length);
+    this.tail = buf.slice(keepFrom);
+    this.pos = pos - keepFrom;
+    this.inSamples += n;
+    const res = Float32Array.from(out);
+    this.outSamples += res.length;
+    return res;
+  }
+}
+
+/** One-shot resample helper (whole buffer). */
+export function resampleFloat32(input, inRate, outRate = 16000) {
+  const src = input instanceof Float32Array ? input : Float32Array.from(input || []);
+  const r = new StreamResampler(inRate, outRate);
+  return r.feed(src);
+}
+
+/** Concatenate Float32Array chunks into one buffer. */
+export function concatFloat32(chunks) {
+  const parts = Array.from(chunks || []).filter((c) => c && c.length);
+  const total = parts.reduce((n, c) => n + c.length, 0);
+  const out = new Float32Array(total);
+  let off = 0;
+  for (const c of parts) { out.set(c, off); off += c.length; }
+  return out;
+}
+
+/** Peak of a 16 kHz f32 clip (used to detect a silent/blocked microphone recording). */
+export function pcmPeak(pcm) {
+  let max = 0;
+  for (let i = 0; i < pcm.length; i++) {
+    const v = Math.abs(pcm[i]);
+    if (v > max) max = v;
+  }
+  return max;
 }
