@@ -986,6 +986,77 @@ await test('formatElapsed, formatDurationMs and isValidVideoId', () => {
 });
 
 // ---------------------------------------------------------------------------
+group('YouTube nocookie embed + translated transcript panel helpers');
+
+await test('formatTranscriptTime prints MM:SS (and H:MM:SS past an hour)', () => {
+  assert.equal(core.formatTranscriptTime(0), '00:00');
+  assert.equal(core.formatTranscriptTime(4999), '00:04');
+  assert.equal(core.formatTranscriptTime(5000), '00:05');
+  assert.equal(core.formatTranscriptTime(65000), '01:05');
+  assert.equal(core.formatTranscriptTime(600000), '10:00');
+  assert.equal(core.formatTranscriptTime(3723000), '1:02:03');
+  assert.equal(core.formatTranscriptTime(-50), '00:00');
+  assert.equal(core.formatTranscriptTime(NaN), '00:00');
+});
+
+await test('buildYtEmbedUrl uses youtube-nocookie.com with playsinline, rel and origin', () => {
+  assert.equal(core.YT_EMBED_HOST, 'https://www.youtube-nocookie.com');
+  assert.equal(core.YT_REFERRER_POLICY, 'strict-origin-when-cross-origin');
+  assert.match(core.YT_IFRAME_ALLOW, /autoplay/);
+  assert.match(core.YT_IFRAME_ALLOW, /encrypted-media/);
+  assert.match(core.YT_IFRAME_ALLOW, /web-share/);
+  const url = core.buildYtEmbedUrl('dQw4w9WgXcQ', { origin: 'https://aras72.github.io' });
+  assert.ok(url.startsWith('https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ?'));
+  assert.doesNotMatch(url, /youtube\.com\/embed/);
+  const parsed = new URL(url);
+  assert.equal(parsed.origin, 'https://www.youtube-nocookie.com');
+  assert.equal(parsed.searchParams.get('playsinline'), '1');
+  assert.equal(parsed.searchParams.get('rel'), '0');
+  assert.equal(parsed.searchParams.get('origin'), 'https://aras72.github.io');
+  const bare = new URL(core.buildYtEmbedUrl('dQw4w9WgXcQ'));
+  assert.equal(bare.searchParams.has('origin'), false);
+  assert.equal(core.buildYtEmbedUrl('short'), '');
+  assert.equal(core.buildYtEmbedUrl(''), '');
+  assert.equal(core.buildYtEmbedUrl('dQw4w9WgXc!'), '');
+});
+
+await test('buildTranscriptEntries formats timestamps, translation and subtle original lines', () => {
+  const cues = [
+    { startMs: 1500, endMs: 3000, text: 'Hello <i>there</i>', translation: 'سلام' },
+    { startMs: 61000, endMs: 63000, text: 'Untranslated &amp; line', translation: null },
+    { startMs: 125000, endMs: 127000, text: 'Same', translation: 'Same' }
+  ];
+  const fa = core.buildTranscriptEntries(cues, { lang: 'fa' });
+  assert.equal(fa.length, 3);
+  assert.deepEqual(fa[0], {
+    index: 0, seconds: 1.5, time: '00:01', text: 'سلام', original: 'Hello there', translated: true, rtl: true
+  });
+  assert.deepEqual(fa[1], {
+    index: 1, seconds: 61, time: '01:01', text: 'Untranslated & line', original: '', translated: false, rtl: false
+  });
+  assert.equal(fa[2].text, 'Same');
+  assert.equal(fa[2].original, '');
+  assert.equal(fa[2].translated, false);
+  const en = core.buildTranscriptEntries(cues, { lang: 'en' });
+  assert.equal(en[0].rtl, false);
+  assert.deepEqual(core.buildTranscriptEntries(null), []);
+});
+
+await test('ytEmbedErrorMessage explains embed blocks calmly and points to the transcript + Open in YouTube', () => {
+  for (const code of [101, 150, 152, 153, 100, 2, 5, '150']) {
+    const msg = core.ytEmbedErrorMessage(code);
+    assert.match(msg, /Open in YouTube/);
+    assert.match(msg, /translated transcript is right below/);
+  }
+  assert.match(core.ytEmbedErrorMessage(101), /does not allow/i);
+  assert.match(core.ytEmbedErrorMessage(150), /does not allow/i);
+  assert.match(core.ytEmbedErrorMessage(152), /VPN/i);
+  assert.match(core.ytEmbedErrorMessage(153), /VPN/i);
+  assert.equal(core.ytEmbedErrorMessage(0), '');
+  assert.equal(core.ytEmbedErrorMessage(NaN), '');
+});
+
+// ---------------------------------------------------------------------------
 group('iOS-safe speech recognition');
 
 await test('detectIOS recognizes iPhone, iPad, iPod and iPadOS desktop-mode UA', () => {
@@ -1377,17 +1448,17 @@ await test('all files referenced by index.html exist in web/', () => {
   }
 });
 
-await test('web-v2.0.2 version is wired everywhere and the service worker cache is bumped', () => {
-  assert.equal(core.APP_VERSION, 'web-v2.0.2');
+await test('web-v2.0.3 version is wired everywhere and the service worker cache is bumped', () => {
+  assert.equal(core.APP_VERSION, 'web-v2.0.3');
   const pkg = JSON.parse(readFileSync(join(webRoot, 'package.json'), 'utf8'));
-  assert.equal(pkg.version, '2.0.2');
+  assert.equal(pkg.version, '2.0.3');
   const sw = readFileSync(join(webRoot, 'sw.js'), 'utf8');
-  assert.match(sw, /const CACHE_NAME = 'nava-web-v2\.0\.2';/);
-  assert.doesNotMatch(sw, /nava-web-v2\.0\.1/);
+  assert.match(sw, /const CACHE_NAME = 'nava-web-v2\.0\.3';/);
+  assert.doesNotMatch(sw, /nava-web-v2\.0\.2/);
   const html = readFileSync(join(webRoot, 'index.html'), 'utf8');
-  assert.match(html, /id="versionBadge"[^>]*>web-v2\.0\.2</);
+  assert.match(html, /id="versionBadge"[^>]*>web-v2\.0\.3</);
   const readme = readFileSync(join(webRoot, 'README.md'), 'utf8');
-  assert.match(readme, /web-v2\.0\.2/);
+  assert.match(readme, /web-v2\.0\.3/);
   assert.match(readme, /cloudflare-worker\.js/);
   // index.html exposes the engine switch and the microphone note:
   assert.match(html, /id="micEngine"/);
@@ -1410,6 +1481,49 @@ await test('app.js wires the built-in default proxy, custom override and reset t
   assert.match(app, /els\.proxyUrl\.value = state\.settings\.proxyUrl/);
   // the Subtitles badge reports Ready for the built-in proxy, not a scary No proxy
   assert.match(app, /els\.proxyBadge\.textContent = ready \? \(custom \? 'Custom proxy' : 'Ready'\) : 'No proxy'/);
+});
+
+await test('app.js mounts the privacy-enhanced nocookie player, wires onError and seeks from the transcript', () => {
+  const app = readFileSync(join(webRoot, 'js', 'app.js'), 'utf8');
+  assert.match(app, /host: 'https:\/\/www\.youtube-nocookie\.com'/);
+  assert.match(app, /playerVars: \{ playsinline: 1, rel: 0, origin: window\.location\.origin \}/);
+  assert.match(app, /frame\.setAttribute\('referrerpolicy', YT_REFERRER_POLICY\)/);
+  assert.match(app, /frame\.setAttribute\('allow', YT_IFRAME_ALLOW\)/);
+  assert.match(app, /frame\.src = buildYtEmbedUrl\(videoId, \{ origin: window\.location\.origin \}\)/);
+  assert.match(app, /onError: \(ev\) =>/);
+  assert.match(app, /showYtEmbedError\(ev && ev\.data\)/);
+  assert.match(app, /ytEmbedErrorMessage\(code\)/);
+  assert.match(app, /ytPlayer\.seekTo\(seconds, true\)/);
+  assert.match(app, /buildTranscriptEntries\(ytCues, \{ lang: ytTrLang \}\)/);
+  assert.match(app, /row\.className = 'yt-cue'/);
+  assert.match(app, /text\.dir = 'auto'/);
+  assert.match(app, /orig\.dir = 'auto'/);
+  assert.match(app, /row\.classList\.add\('is-active'\)/);
+  assert.match(app, /scrollTranscriptToRow\(row\)/);
+});
+
+await test('index.html + app.css provide the fixed-height translated transcript under the player', () => {
+  const html = readFileSync(join(webRoot, 'index.html'), 'utf8');
+  assert.match(html, /id="ytEmbedNotice" class="yt-embed-notice"/);
+  assert.match(html, /id="ytOpen"[^>]*>Open in YouTube</);
+  assert.match(html, /not a bot/);
+  assert.match(html, /full translated transcript is right here below/);
+  assert.match(html, /id="ytTranscriptMeta"/);
+  assert.match(html, /id="ytTranscript" class="yt-transcript"/);
+  assert.match(html, />Translated transcript</);
+  // the actions stay in the same wrap, before the transcript
+  const wrap = html.slice(html.indexOf('id="ytPlayerWrap"'), html.indexOf('id="ytMessage"'));
+  assert.ok(wrap.indexOf('id="ytOpen"') < wrap.indexOf('id="ytTranscript"'));
+  assert.ok(wrap.indexOf('id="ytCopy"') < wrap.indexOf('id="ytTranscript"'));
+  assert.ok(wrap.indexOf('id="ytDownload"') < wrap.indexOf('id="ytTranscript"'));
+  const css = readFileSync(join(webRoot, 'app.css'), 'utf8');
+  const transcriptCss = (css.match(/\.yt-transcript\s*\{([^}]*)\}/) || [])[1] || '';
+  assert.match(transcriptCss, /max-height: 252px/);
+  assert.match(transcriptCss, /overflow-y: auto/);
+  assert.doesNotMatch(transcriptCss, /overflow-y: visible/);
+  assert.match(css, /\.yt-cue\.is-active\s*\{/);
+  assert.match(css, /\.yt-embed-notice\s*\{/);
+  assert.match(css, /\.player-note\s*\{/);
 });
 
 await test('index.html presents the proxy as built in (Ready badge, Reset to default, self-host link)', () => {
