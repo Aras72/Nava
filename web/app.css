@@ -308,6 +308,12 @@ a {
   border-color: rgba(138, 144, 156, 0.2);
 }
 
+.tag.is-ok {
+  color: var(--green);
+  background: rgba(155, 226, 181, 0.08);
+  border-color: rgba(155, 226, 181, 0.24);
+}
+
 .tag-btn {
   font-family: inherit;
   cursor: pointer;

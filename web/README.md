@@ -1,10 +1,17 @@
-# Nava Web — iPhone PWA (`web-v2.0.1`)
+# Nava Web — iPhone PWA (`web-v2.0.2`)
 
 A static, client-side Progressive Web App version of Nava — built for iPhone / Safari and any modern browser, with **Nava's own local engines running inside the browser**. No server and no build step for the app itself: pure HTML/CSS/JS, Vazirmatn font and the Nava dark matte + silver identity.
 
 Live app: **https://aras72.github.io/Nava/** (GitHub Pages, branch `gh-pages`)
 
-## What is new in v2.0.1 — YouTube captions work again, installed icon fixed
+## What is new in v2.0.2 — YouTube proxy built in (zero setup)
+
+- **YouTube works out of the box.** The subtitle translator now has a built-in default proxy — the locked-down Cloudflare Worker `https://nava.arasshafiei72.workers.dev/?url=` (origin `https://aras72.github.io`, YouTube hosts only, `POST` only to `youtubei/v1/player`) — exported as `DEFAULT_PROXY_URL` in `js/nava-core.js`. On a fresh visit (no saved proxy in `localStorage`) `state.settings.proxyUrl` resolves to this default, so **YouTube search, caption fetching, translation and playback succeed on the very first tap with ZERO Settings edits**. No Cloudflare redeploy is needed; `web/cloudflare-worker.js` is unchanged.
+- **Custom overrides still win.** A proxy URL saved in Settings is stored under `nava.proxyUrl` and used instead of the default. The Settings field shows the active URL (prefilled with the built-in one), Save stores a custom override (or resets when blank/default), Test checks it against `youtube.com/robots.txt`, and the **Reset to default** button clears the override and restores the built-in URL.
+- **Calmer status on the Subtitles tab.** The badge reads `Ready` (green) for the built-in proxy or `Custom proxy` for an override, with a reassuring one-line hint instead of the old `No proxy` warning/setup nudge. In Settings the card is labeled **Built-in** (or **Custom**) and links to [`web/cloudflare-worker.js`](https://github.com/Aras72/Nava/blob/main/web/cloudflare-worker.js) for self-hosters who want their own quota.
+- Version `web-v2.0.2`, service-worker cache `nava-web-v2.0.2`; `js/app.js` uses the pure `resolveProxyUrl`, `isDefaultProxyUrl` and `normalizeProxySetting` helpers from `js/nava-core.js`, covered by new unit tests.
+
+## What was new in v2.0.1 — YouTube captions work again, installed icon fixed
 
 - **YouTube translate & play fixed.** Two separate causes were hitting the Subtitles tab:
   1. The watch page now returns caption links as a **site-relative path** (`/api/timedtext?...`); `buildCaptionUrl()` only handled `//host/...` and sent that relative URL to the proxy → HTTP 400. It now prefixes `https://www.youtube.com` for leading `/`.
@@ -53,13 +60,13 @@ A translation direction needs Core + one pack per language (EN↔FA = Core + EN 
 
 ### Subtitles
 - Target language selector applies to both YouTube and subtitle files.
-- **YouTube**: paste a YouTube link (or an 11-char video id) or type a search query. A CORS-enabled proxy must be configured in Settings — browser requests to YouTube are blocked by CORS. Through the proxy it POSTs the InnerTube player request as the Android client (caption tracks without the `exp=xpe` PO-token gate), picks the target-language track (else manual English → auto English → any), merges rolling fragments into ~1.8–6 s cues, translates them (local tinytranslate when its packs are ready, else online chain), shows a synced player with a translated caption overlay, and offers **Copy all** / **Download .srt**. If the proxy cannot POST it falls back to the watch page (`ytInitialPlayerResponse`) and reports a clear message when the video truly has no captions or the Worker is outdated.
+- **YouTube**: paste a YouTube link (or an 11-char video id) or type a search query — **no proxy setup needed**, the built-in default proxy is already active (a custom one can be saved in Settings). Through the proxy it POSTs the InnerTube player request as the Android client (caption tracks without the `exp=xpe` PO-token gate), picks the target-language track (else manual English → auto English → any), merges rolling fragments into ~1.8–6 s cues, translates them (local tinytranslate when its packs are ready, else online chain), shows a synced player with a translated caption overlay, and offers **Copy all** / **Download .srt**. If the proxy cannot POST it falls back to the watch page (`ytInitialPlayerResponse`) and reports a clear message when the video truly has no captions or the Worker is outdated.
 - **Subtitle file**: upload / drop a `.srt` or `.vtt`, or paste raw text. Parses cues (timestamps preserved losslessly for SRT), translates in batches with a live progress bar (cancel supported), previews original + translation in a fixed-height internally scrollable box with search/jump between matches, and offers **Copy all** / **Download .srt**.
 
 ### Settings
 - **Local models** card (same packs, statuses and Download/Delete buttons as Main).
 - Optional **Gemini API key** (not needed — only an extra online fallback; stored only in this browser's localStorage; show/hide, Save, Test, Clear).
-- Optional **YouTube proxy URL** (Save, Test against `youtube.com/robots.txt`, Clear). Supported forms:
+- **YouTube proxy** (built in by default; the field is prefilled with the active URL, Save stores a custom override, Test checks it against `youtube.com/robots.txt`, **Reset to default** restores the built-in proxy). Supported forms:
   - `https://proxy.example/?url={url}` — `{url}` is replaced with `encodeURIComponent(target)`
   - `https://proxy.example/fetch?raw={raw}` — `{raw}` is replaced with the raw target URL
   - `https://proxy.example/fetch?u=` or `https://proxy.example/` — encoded target appended
@@ -67,7 +74,7 @@ A translation direction needs Core + one pack per language (EN↔FA = Core + EN 
   - `https://<worker>.<subdomain>.workers.dev/?url=` — the Cloudflare Worker below (ends with `=`)
 - **Microphone on iPhone** note: first-tap Allow, Website Settings → Microphone → Allow (Dictation is not needed for the local engine).
 - **Add to Home Screen** guide (Safari Share → Add to Home Screen → Add) and the install prompt when the browser offers it.
-- Version badge `web-v2.0.1` and link to the [Nava repository](https://github.com/Aras72/Nava).
+- Version badge `web-v2.0.2` and link to the [Nava repository](https://github.com/Aras72/Nava).
 
 ## Building the wasm modules
 
@@ -92,21 +99,21 @@ cp <models-backup-2026-12>.gz files here   # core, en/en_in/en_out, fa/fa_in/fa_
 
 ## YouTube proxy — free Cloudflare Worker (2 minutes)
 
-`cloudflare-worker.js` in this folder is a ready-to-deploy Cloudflare Worker that lets Nava Web read YouTube pages and captions from Safari on iPhone:
+Nava Web already ships with a built-in default proxy (`https://nava.arasshafiei72.workers.dev/?url=`) — **no setup is required** to search YouTube or translate captions. The steps below are optional: deploy your own copy of `cloudflare-worker.js` (in this folder) if you want your own Cloudflare quota or your own origin. `cloudflare-worker.js` is a ready-to-deploy Cloudflare Worker that lets Nava Web read YouTube pages and captions from Safari on iPhone:
 
 1. Open **https://dash.cloudflare.com** → **Workers & Pages** → **Create** → **Create Worker**, name it (e.g. `nava-yt`), and click **Deploy**.
 2. Click **Edit code**, delete the sample, paste the **entire contents of `cloudflare-worker.js`**, and click **Deploy**.
-3. Copy your Worker URL (`https://nava-yt.<your-subdomain>.workers.dev`) and open Nava → **Settings** → **YouTube proxy URL**. Paste the URL followed by `?url=` — e.g.
+3. Copy your Worker URL (`https://nava-yt.<your-subdomain>.workers.dev`) and open Nava → **Settings** → **YouTube proxy**. Paste the URL followed by `?url=` — e.g.
    `https://nava-yt.<your-subdomain>.workers.dev/?url=`
-4. Tap **Save**, then **Test**: it should say “Reachable ✓ — YouTube responded through the proxy.” Now YouTube links and search work in the Subtitles tab.
+4. Tap **Save**, then **Test**: it should say “Reachable ✓ — YouTube responded through the proxy.” (Tap **Reset to default** at any time to go back to the built-in proxy.)
 
 The Worker is locked down, not an open proxy: it only fetches exact hosts `youtube.com`, `www.youtube.com`, `m.youtube.com`, `music.youtube.com`, `youtu.be` and `i.ytimg.com` (everything else → HTTP 403); `GET` / `HEAD` / `OPTIONS` are accepted for those hosts and `POST` only for the InnerTube `youtubei/v1/player` path (JSON body ≤ 16 KB, validated as a JSON object); it sends a realistic iPhone Safari `User-Agent` and `Accept-Language`, strips hop-by-hop headers, never forwards cookies or credentials, and grants CORS only to `https://aras72.github.io`. To test from another origin, add an `ALLOWED_ORIGIN` environment variable (comma-separated list) in the Worker's settings.
 
-**v2 (web-v2.0.1):** re-deploy the Worker once by pasting the updated `cloudflare-worker.js` over the old code (Deploy). The URL does not change. The POST relay is what lets Nava Web read caption tracks that are not PO-token gated.
+**v2 (web-v2.0.1):** the Worker gained the POST relay for `youtubei/v1/player` (the built-in default Worker already has it; **web-v2.0.2 needs no redeploy**). If you self-host from an older copy, paste the updated `cloudflare-worker.js` over the old code (Deploy) — the URL does not change. The POST relay is what lets Nava Web read caption tracks that are not PO-token gated.
 
 ## PWA details
 - `manifest.webmanifest` (standalone, `#0B0C0E` theme, 192/512 `any` icons + 192/512 `maskable` icons from the same full-bleed matte/silver artwork), `apple-touch-icon` (180×180 opaque RGB, no alpha, `sizes="180x180"`), `apple-mobile-web-app-capable`, `black-translucent` status bar, `viewport-fit=cover` with `env(safe-area-inset-*)` insets. All icon URLs carry `?v=201` so a phone that cached the old artwork picks up the new one; iOS keeps a Home Screen icon cached per URL, so an existing shortcut on the iPhone should be removed and added again once.
-- `sw.js` caches the app shell, the wasm modules and the worker scripts (`nava-web-v2.0.1` cache — bumping the version is what makes an installed iPhone PWA pick up an update); navigations are network-first with offline fallback to the cached shell. Cross-origin requests (translations, proxy, thumbnails) are never cached, `/models/` requests are left to `ModelStore`, and old `nava-models-*` caches survive app updates.
+- `sw.js` caches the app shell, the wasm modules and the worker scripts (`nava-web-v2.0.2` cache — bumping the version is what makes an installed iPhone PWA pick up an update); navigations are network-first with offline fallback to the cached shell. Cross-origin requests (translations, proxy, thumbnails) are never cached, `/models/` requests are left to `ModelStore`, and old `nava-models-*` caches survive app updates.
 - Layout is locked to `100dvh` with a fixed bottom tab bar; every tab scrolls internally and never stretches the page.
 - Vazirmatn (Regular/Medium/SemiBold) is bundled locally as WOFF2 (~50 KB each).
 
@@ -121,4 +128,4 @@ node web/tests/run_tests.mjs
 NAVA_WEB_MODELS_DIR=/path/to/models node web/tests/run_tests.mjs
 ```
 
-The suite covers SRT/VTT parsing and serialization, timestamp preservation, cue batching, line-splitting fallback, all provider parsers and the translation chain (Gemini cooldown, provider fallback/remembering, local provider first), Gemini audio requests, YouTube link classification, proxy URL forms, watch-page/search-page JSON extraction, caption parsing/merging, relative `/api/timedtext` URLs, the PO-token gate detection, the InnerTube ANDROID player request body and the caption fallback chain (InnerTube first → watch page → other tracks → clear errors), active-cue lookup, iOS-safe speech rules, the Cloudflare Worker allowlist/CORS/header rules (including the POST relay for `youtubei/v1/player`), PWA asset/version wiring (opaque 180×180 apple icon, maskable icons identical to the `any` artwork), and the v2 local engines: model catalog + sizes, speech/translation language routing, the 48k/44.1k → 16k streaming resampler, gzip decompression, wasm module ABI exports and version words, `ModelStore` download/progress/size-verification/caching/deletion, `LocalEngines` status transitions and shared-VAD handling, the worker protocol runtime/services, and (with `NAVA_WEB_MODELS_DIR`) real tinytranslate EN→FA/FA→EN/EN→TR/TR→FA translations and real tinyasr transcription of `jfk.wav` inside WebAssembly.
+The suite covers SRT/VTT parsing and serialization, timestamp preservation, cue batching, line-splitting fallback, all provider parsers and the translation chain (Gemini cooldown, provider fallback/remembering, local provider first), Gemini audio requests, YouTube link classification, proxy URL forms, the built-in `DEFAULT_PROXY_URL` and default/override/reset proxy settings, watch-page/search-page JSON extraction, caption parsing/merging, relative `/api/timedtext` URLs, the PO-token gate detection, the InnerTube ANDROID player request body and the caption fallback chain (InnerTube first → watch page → other tracks → clear errors), active-cue lookup, iOS-safe speech rules, the Cloudflare Worker allowlist/CORS/header rules (including the POST relay for `youtubei/v1/player`), PWA asset/version wiring (opaque 180×180 apple icon, maskable icons identical to the `any` artwork), and the v2 local engines: model catalog + sizes, speech/translation language routing, the 48k/44.1k → 16k streaming resampler, gzip decompression, wasm module ABI exports and version words, `ModelStore` download/progress/size-verification/caching/deletion, `LocalEngines` status transitions and shared-VAD handling, the worker protocol runtime/services, and (with `NAVA_WEB_MODELS_DIR`) real tinytranslate EN→FA/FA→EN/EN→TR/TR→FA translations and real tinyasr transcription of `jfk.wav` inside WebAssembly.

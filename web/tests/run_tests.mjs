@@ -506,6 +506,42 @@ await test('normalizeProxyUrl accepts http(s) and rejects junk', () => {
   assert.equal(core.normalizeProxyUrl('not a url').ok, false);
 });
 
+await test('DEFAULT_PROXY_URL points at the locked-down Worker and builds proxied URLs', () => {
+  assert.equal(core.DEFAULT_PROXY_URL, 'https://nava.arasshafiei72.workers.dev/?url=');
+  assert.deepEqual(core.normalizeProxyUrl(core.DEFAULT_PROXY_URL), { ok: true, value: core.DEFAULT_PROXY_URL });
+  const target = 'https://www.youtube.com/watch?v=dQw4w9WgXcQ';
+  assert.equal(core.applyProxy(core.DEFAULT_PROXY_URL, target), core.DEFAULT_PROXY_URL + encodeURIComponent(target));
+  assert.equal(core.isDefaultProxyUrl(core.DEFAULT_PROXY_URL), true);
+  assert.equal(core.isDefaultProxyUrl('  ' + core.DEFAULT_PROXY_URL + ' '), true);
+  assert.equal(core.isDefaultProxyUrl('https://custom.example/?url='), false);
+  assert.equal(core.isDefaultProxyUrl(''), false);
+});
+
+await test('resolveProxyUrl defaults to the built-in proxy for fresh visitors and keeps custom overrides', () => {
+  assert.equal(core.resolveProxyUrl(''), core.DEFAULT_PROXY_URL);
+  assert.equal(core.resolveProxyUrl('   '), core.DEFAULT_PROXY_URL);
+  assert.equal(core.resolveProxyUrl(undefined), core.DEFAULT_PROXY_URL);
+  assert.equal(core.resolveProxyUrl(null), core.DEFAULT_PROXY_URL);
+  assert.equal(core.resolveProxyUrl(' https://custom.example/?url= '), 'https://custom.example/?url=');
+  assert.notEqual(core.resolveProxyUrl('https://custom.example/?url='), core.DEFAULT_PROXY_URL);
+});
+
+await test('normalizeProxySetting implements save / custom override / reset to default', () => {
+  // blank → reset to the built-in default, no override stored
+  assert.deepEqual(core.normalizeProxySetting(''), { ok: true, stored: '', value: core.DEFAULT_PROXY_URL, custom: false });
+  assert.deepEqual(core.normalizeProxySetting('   '), { ok: true, stored: '', value: core.DEFAULT_PROXY_URL, custom: false });
+  // pasting the built-in URL itself also means "use the default" (no pointless override)
+  assert.deepEqual(core.normalizeProxySetting(' ' + core.DEFAULT_PROXY_URL + ' '), { ok: true, stored: '', value: core.DEFAULT_PROXY_URL, custom: false });
+  // custom override is normalized, stored and active
+  assert.deepEqual(core.normalizeProxySetting('  https://my-worker.example/?url= '), {
+    ok: true, stored: 'https://my-worker.example/?url=', value: 'https://my-worker.example/?url=', custom: true
+  });
+  // invalid input is rejected and changes nothing
+  const bad = core.normalizeProxySetting('not a url');
+  assert.equal(bad.ok, false);
+  assert.match(bad.error, /proxy|url/i);
+});
+
 await test('buildWatchUrl/buildSearchUrl/buildCaptionUrl are well formed', () => {
   assert.match(core.buildWatchUrl('dQw4w9WgXcQ'), /youtube\.com\/watch\?v=dQw4w9WgXcQ/);
   assert.match(core.buildSearchUrl('hello world'), /search_query=hello%20world/);
@@ -1341,23 +1377,50 @@ await test('all files referenced by index.html exist in web/', () => {
   }
 });
 
-await test('web-v2.0.1 version is wired everywhere and the service worker cache is bumped', () => {
-  assert.equal(core.APP_VERSION, 'web-v2.0.1');
+await test('web-v2.0.2 version is wired everywhere and the service worker cache is bumped', () => {
+  assert.equal(core.APP_VERSION, 'web-v2.0.2');
   const pkg = JSON.parse(readFileSync(join(webRoot, 'package.json'), 'utf8'));
-  assert.equal(pkg.version, '2.0.1');
+  assert.equal(pkg.version, '2.0.2');
   const sw = readFileSync(join(webRoot, 'sw.js'), 'utf8');
-  assert.match(sw, /const CACHE_NAME = 'nava-web-v2\.0\.1';/);
-  assert.doesNotMatch(sw, /nava-web-v2\.0\.0/);
+  assert.match(sw, /const CACHE_NAME = 'nava-web-v2\.0\.2';/);
+  assert.doesNotMatch(sw, /nava-web-v2\.0\.1/);
   const html = readFileSync(join(webRoot, 'index.html'), 'utf8');
-  assert.match(html, /id="versionBadge"[^>]*>web-v2\.0\.1</);
+  assert.match(html, /id="versionBadge"[^>]*>web-v2\.0\.2</);
   const readme = readFileSync(join(webRoot, 'README.md'), 'utf8');
-  assert.match(readme, /web-v2\.0\.1/);
+  assert.match(readme, /web-v2\.0\.2/);
   assert.match(readme, /cloudflare-worker\.js/);
   // index.html exposes the engine switch and the microphone note:
   assert.match(html, /id="micEngine"/);
   assert.match(html, /Website Settings/);
   assert.match(html, /Dictation/);
   assert.ok(existsSync(join(webRoot, 'cloudflare-worker.js')));
+});
+
+await test('app.js wires the built-in default proxy, custom override and reset to default', () => {
+  const app = readFileSync(join(webRoot, 'js', 'app.js'), 'utf8');
+  // fresh visitors (nothing stored) resolve to the built-in default; saved overrides are validated first
+  assert.match(app, /const savedProxy = normalizeProxyUrl\(store\.get\(K\.proxy, ''\)\)/);
+  assert.match(app, /state\.settings\.proxyUrl = resolveProxyUrl\(savedProxy\.ok \? savedProxy\.value : ''\)/);
+  // Settings Save uses the pure default/override/reset logic and persists custom overrides
+  assert.match(app, /const res = normalizeProxySetting\(els\.proxyUrl\.value\)/);
+  assert.match(app, /if \(res\.stored\) store\.set\(K\.proxy, res\.stored\)/);
+  assert.match(app, /else store\.remove\(K\.proxy\)/);
+  // Reset to default clears the override and restores the built-in URL
+  assert.match(app, /els\.proxyClear\.addEventListener\('click', \(\) => \{\s*const res = normalizeProxySetting\(''\);/);
+  assert.match(app, /els\.proxyUrl\.value = state\.settings\.proxyUrl/);
+  // the Subtitles badge reports Ready for the built-in proxy, not a scary No proxy
+  assert.match(app, /els\.proxyBadge\.textContent = ready \? \(custom \? 'Custom proxy' : 'Ready'\) : 'No proxy'/);
+});
+
+await test('index.html presents the proxy as built in (Ready badge, Reset to default, self-host link)', () => {
+  const html = readFileSync(join(webRoot, 'index.html'), 'utf8');
+  assert.match(html, /id="proxyBadge"[^>]*>Ready</);
+  assert.match(html, /id="proxyClear"[^>]*>Reset to default</);
+  assert.match(html, /id="proxyTag"[^>]*>Built-in</);
+  assert.match(html, /built-in proxy is ready/i);
+  assert.match(html, /web\/cloudflare-worker\.js/);
+  assert.doesNotMatch(html, /add a Proxy URL in Settings/i);
+  assert.doesNotMatch(html, /No proxy/);
 });
 
 await test('v2 local engine assets are precached, wired and models stay out of the shell cache', () => {

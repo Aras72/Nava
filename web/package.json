@@ -1,6 +1,6 @@
 {
   "name": "nava-web",
-  "version": "2.0.1",
+  "version": "2.0.2",
   "private": true,
   "type": "module",
   "description": "Nava for iPhone — client-side PWA (speech to text, translation, subtitles)",
