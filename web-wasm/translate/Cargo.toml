@@ -1,0 +1,15 @@
+[package]
+name = "nava-web-translate"
+version = "2.0.0"
+edition = "2021"
+description = "WebAssembly wrapper for Nava's local tinytranslate engine (wasm32-unknown-unknown, no wasm-bindgen)"
+license = "MIT"
+publish = false
+
+[lib]
+name = "nava_translate"
+crate-type = ["cdylib"]
+
+[dependencies]
+# Pure Rust, zero dependencies (std for wasm32-unknown-unknown: math intrinsics, single-threaded).
+tinytranslate = { path = "../../vendor/tinytranslate" }

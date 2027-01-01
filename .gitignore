@@ -2,3 +2,5 @@
 dist/
 *.part
 *.zip
+
+web-wasm/target/

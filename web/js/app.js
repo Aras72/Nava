@@ -8,8 +8,11 @@ import {
   parseCaptionsBody, mergeCaptionCues, classifyYouTubeInput,
   buildWatchUrl, buildSearchUrl, buildCaptionUrl, applyProxy, normalizeProxyUrl,
   parseYouTubeSearchResults, formatDurationMs, findActiveCue,
-  detectIOS, shouldAutoRestartSpeech, classifySpeechError, chooseSpeechEngine
+  detectIOS, shouldAutoRestartSpeech, classifySpeechError, chooseSpeechEngine,
+  resolveSpeechLang, speechPackForLang, resolveTranslatePair, formatModelSize,
+  LOCAL_PACKS, LOCAL_PACK_BY_ID, StreamResampler
 } from './nava-core.js';
+import { LocalEngines } from './local-engines.js';
 
 const $ = (id) => document.getElementById(id);
 const store = {
@@ -43,9 +46,15 @@ const els = {
   // main
   inLang: $('inLang'), outLang: $('outLang'),
   micCard: document.querySelector('.mic-card'), micBtn: $('micBtn'), micStatus: $('micStatus'), micHint: $('micHint'), micEngine: $('micEngine'),
+  micPrompt: $('micPrompt'), micPromptText: $('micPromptText'), micPromptProgress: $('micPromptProgress'), micPromptFill: $('micPromptFill'),
+  micPromptStatus: $('micPromptStatus'), micPromptBtn: $('micPromptBtn'),
   transcript: $('transcript'), copyTranscript: $('copyTranscript'),
   translation: $('translation'), trProvider: $('trProvider'), copyTranslation: $('copyTranslation'),
   translateBtn: $('translateBtn'), transStatus: $('transStatus'),
+  trPrompt: $('trPrompt'), trPromptText: $('trPromptText'), trPromptProgress: $('trPromptProgress'), trPromptFill: $('trPromptFill'),
+  trPromptStatus: $('trPromptStatus'), trPromptBtn: $('trPromptBtn'),
+  mainModelsTag: $('mainModelsTag'), mainModelList: $('mainModelList'),
+  settingsModelsTag: $('settingsModelsTag'), settingsModelList: $('settingsModelList'),
   historyList: $('historyList'), clearHistory: $('clearHistory'),
   // subtitles
   subTarget: $('subTarget'),
@@ -76,6 +85,8 @@ const state = {
 };
 
 const chain = new TranslationChain({ geminiKey: '' });
+const localEngines = new LocalEngines();
+chain.setLocalProvider(localEngines.createTranslationProvider());
 
 // ---------------------------------------------------------------------------
 // Small UI helpers
@@ -213,7 +224,7 @@ function loadSettings() {
   if (!['auto', 'fa', 'en', 'tr'].includes(state.prefs.inLang)) state.prefs.inLang = 'auto';
   if (!['none', 'fa', 'en', 'tr'].includes(state.prefs.outLang)) state.prefs.outLang = 'fa';
   if (!['fa', 'en', 'tr'].includes(state.prefs.subTarget)) state.prefs.subTarget = 'fa';
-  if (!['', 'speech', 'gemini'].includes(state.prefs.speechEngine)) state.prefs.speechEngine = '';
+  if (!['', 'local', 'speech', 'gemini'].includes(state.prefs.speechEngine)) state.prefs.speechEngine = '';
 
   els.inLang.value = state.prefs.inLang;
   els.outLang.value = state.prefs.outLang;
@@ -371,6 +382,263 @@ els.clearHistory.addEventListener('click', () => {
 });
 
 // ---------------------------------------------------------------------------
+// Local models — on-device engine packs (Cache Storage)
+// ---------------------------------------------------------------------------
+let micPromptPack = '';
+let trPromptPacks = [];
+let trPromptAutoRun = false;
+let trPromptBusy = false;
+let trPromptError = '';
+let modelRenderQueued = false;
+
+function packStatusText(st) {
+  if (st.state === 'ready') return 'Ready on device';
+  if (st.state === 'downloading') return `Downloading ${Math.round((st.progress || 0) * 100)}%`;
+  if (st.state === 'error') return 'Failed — tap Retry';
+  return 'Not downloaded';
+}
+
+function buildModelRow(pack) {
+  const st = localEngines.getStatus(pack.id);
+  const row = document.createElement('div');
+  row.className = 'model-row' + (st.state === 'ready' ? ' is-ready' : st.state === 'downloading' ? ' is-downloading' : st.state === 'error' ? ' is-error' : '');
+  row.dataset.pack = pack.id;
+
+  const info = document.createElement('div');
+  info.className = 'model-info';
+  const name = document.createElement('span');
+  name.className = 'model-name';
+  name.textContent = pack.label + (pack.optional ? ' · optional' : '');
+  const meta = document.createElement('span');
+  meta.className = 'model-meta';
+  meta.textContent = `${pack.note} · ${pack.size}`;
+  info.appendChild(name);
+  info.appendChild(meta);
+  if (st.state === 'downloading') {
+    const bar = document.createElement('div');
+    bar.className = 'progress model-progress';
+    const track = document.createElement('div');
+    track.className = 'progress-track';
+    const fill = document.createElement('span');
+    fill.className = 'progress-fill';
+    fill.style.width = `${Math.round((st.progress || 0) * 100)}%`;
+    track.appendChild(fill);
+    bar.appendChild(track);
+    info.appendChild(bar);
+  }
+
+  const side = document.createElement('div');
+  side.className = 'model-side';
+  const status = document.createElement('span');
+  status.className = 'model-status is-' + st.state;
+  status.textContent = packStatusText(st);
+  if (st.state === 'error' && st.error) status.title = st.error;
+  side.appendChild(status);
+
+  const actions = document.createElement('div');
+  actions.className = 'model-actions';
+  if (st.state === 'missing' || st.state === 'error') {
+    const dl = document.createElement('button');
+    dl.type = 'button';
+    dl.className = 'mini-btn model-btn';
+    dl.dataset.action = 'download';
+    dl.dataset.pack = pack.id;
+    dl.textContent = st.state === 'error' ? 'Retry' : 'Download';
+    actions.appendChild(dl);
+  } else if (st.state === 'ready') {
+    const del = document.createElement('button');
+    del.type = 'button';
+    del.className = 'mini-btn model-btn danger';
+    del.dataset.action = 'delete';
+    del.dataset.pack = pack.id;
+    del.textContent = 'Delete';
+    actions.appendChild(del);
+  }
+  side.appendChild(actions);
+  row.appendChild(info);
+  row.appendChild(side);
+  return row;
+}
+
+function renderModelLists() {
+  const ready = LOCAL_PACKS.filter((p) => localEngines.isReady(p.id)).length;
+  for (const [listEl, tagEl] of [[els.mainModelList, els.mainModelsTag], [els.settingsModelList, els.settingsModelsTag]]) {
+    if (!listEl) continue;
+    listEl.innerHTML = '';
+    for (const pack of LOCAL_PACKS) listEl.appendChild(buildModelRow(pack));
+    if (tagEl) tagEl.textContent = ready ? `${ready} on device` : 'On-device';
+  }
+}
+
+function scheduleModelRender() {
+  if (modelRenderQueued) return;
+  modelRenderQueued = true;
+  const run = () => {
+    modelRenderQueued = false;
+    renderModelLists();
+    updateMicPromptUI();
+    updateTranslatePromptUI();
+  };
+  if (typeof requestAnimationFrame === 'function') requestAnimationFrame(run);
+  else setTimeout(run, 50);
+}
+
+async function onModelListClick(ev) {
+  const btn = ev.target && ev.target.closest ? ev.target.closest('button[data-action]') : null;
+  if (!btn) return;
+  const packId = btn.dataset.pack;
+  const action = btn.dataset.action;
+  if (!packId || !LOCAL_PACK_BY_ID[packId]) return;
+  if (action === 'download') {
+    btn.disabled = true;
+    localEngines.downloadPack(packId).catch(() => { /* the row shows Failed — tap Retry */ });
+  } else if (action === 'delete') {
+    btn.disabled = true;
+    try { await localEngines.deletePack(packId); } catch { scheduleModelRender(); }
+  }
+}
+
+if (els.mainModelList) els.mainModelList.addEventListener('click', onModelListClick);
+if (els.settingsModelList) els.settingsModelList.addEventListener('click', onModelListClick);
+
+localEngines.onChange(scheduleModelRender);
+
+// ---------------------------------------------------------------------------
+// One-tap model prompts (mic / translate without the packs on the device)
+// ---------------------------------------------------------------------------
+function showMicPrompt(packId) {
+  const pack = LOCAL_PACK_BY_ID[packId];
+  if (!pack) return;
+  micPromptPack = packId;
+  els.micPromptText.textContent = `${pack.label} (${pack.size}) is not on this device yet. Download it once to speak with Nava's local engine — offline and without any key.`;
+  updateMicPromptUI();
+}
+
+function updateMicPromptUI() {
+  if (!micPromptPack) return;
+  const pack = LOCAL_PACK_BY_ID[micPromptPack];
+  const st = localEngines.getStatus(micPromptPack);
+  if (st.state === 'ready') {
+    micPromptPack = '';
+    els.micPrompt.hidden = true;
+    return;
+  }
+  els.micPrompt.hidden = false;
+  if (st.state === 'downloading') {
+    els.micPromptProgress.hidden = false;
+    els.micPromptFill.style.width = `${Math.round((st.progress || 0) * 100)}%`;
+    els.micPromptStatus.textContent = `Downloading ${pack.label} · ${Math.round((st.progress || 0) * 100)}%`;
+    els.micPromptBtn.hidden = true;
+  } else if (st.state === 'error') {
+    els.micPromptProgress.hidden = true;
+    els.micPromptBtn.hidden = false;
+    els.micPromptBtn.disabled = false;
+    els.micPromptBtn.textContent = 'Retry download';
+  } else {
+    els.micPromptProgress.hidden = true;
+    els.micPromptBtn.hidden = false;
+    els.micPromptBtn.disabled = false;
+    els.micPromptBtn.textContent = `Download · ${pack.size}`;
+  }
+}
+
+function shortPackLabel(id) {
+  const pack = LOCAL_PACK_BY_ID[id];
+  if (!pack) return id;
+  return pack.label.replace(/^Translate · /, '');
+}
+
+function showTranslatePrompt(missingIds, autoRun = false) {
+  trPromptError = '';
+  trPromptPacks = missingIds.slice();
+  trPromptAutoRun = !!autoRun;
+  const total = trPromptPacks.reduce((n, id) => n + (LOCAL_PACK_BY_ID[id] ? LOCAL_PACK_BY_ID[id].bytes : 0), 0);
+  els.trPromptText.textContent = `Local translation needs ${trPromptPacks.map(shortPackLabel).join(' + ')} (${formatModelSize(total)}). Download once to translate on-device — offline and private.`;
+  updateTranslatePromptUI();
+}
+
+function hideTranslatePrompt() {
+  trPromptPacks = [];
+  trPromptAutoRun = false;
+  trPromptError = '';
+  if (els.trPrompt) els.trPrompt.hidden = true;
+}
+
+function maybePromptLocalTranslation(text, from, to) {
+  const pair = resolveTranslatePair({ from, to, text });
+  if (!pair || pair.src === pair.tgt) { hideTranslatePrompt(); return; }
+  const missing = localEngines.missingTranslatePacks(pair.src, pair.tgt);
+  if (!missing.length) { hideTranslatePrompt(); return; }
+  showTranslatePrompt(missing, true);
+}
+
+function updateTranslatePromptUI() {
+  if (trPromptBusy) return;
+  if (!trPromptPacks.length) {
+    if (els.trPrompt) els.trPrompt.hidden = true;
+    return;
+  }
+  const missing = trPromptPacks.filter((id) => !localEngines.isReady(id));
+  if (missing.length === 0) {
+    const rerun = trPromptAutoRun;
+    hideTranslatePrompt();
+    if (rerun && els.transcript.value.trim()) translateCurrent();
+    return;
+  }
+  els.trPrompt.hidden = false;
+  els.trPromptProgress.hidden = true;
+  els.trPromptBtn.hidden = false;
+  els.trPromptBtn.disabled = false;
+  const total = missing.reduce((n, id) => n + LOCAL_PACK_BY_ID[id].bytes, 0);
+  els.trPromptBtn.textContent = `Download · ${formatModelSize(total)}`;
+  if (trPromptError) setStatus(els.trPromptStatus, trPromptError, 'err');
+}
+
+async function onTrPromptClick() {
+  if (trPromptBusy) return;
+  const needed = trPromptPacks.filter((id) => !localEngines.isReady(id));
+  if (!needed.length) return;
+  trPromptBusy = true;
+  trPromptError = '';
+  const totalBytes = needed.reduce((n, id) => n + LOCAL_PACK_BY_ID[id].bytes, 0);
+  let doneBytes = 0;
+  els.trPromptBtn.hidden = true;
+  els.trPromptProgress.hidden = false;
+  els.trPromptFill.style.width = '0%';
+  els.trPromptStatus.className = 'status-text';
+  els.trPromptStatus.textContent = 'Starting download…';
+  try {
+    for (const id of needed) {
+      const pack = LOCAL_PACK_BY_ID[id];
+      await localEngines.downloadPack(id, {
+        onProgress: (p) => {
+          const overall = totalBytes ? Math.min(0.999, (doneBytes + p * pack.bytes) / totalBytes) : 0;
+          els.trPromptFill.style.width = `${Math.round(overall * 100)}%`;
+          els.trPromptStatus.textContent = `Downloading ${pack.label} · ${Math.round(overall * 100)}%`;
+        }
+      });
+      doneBytes += pack.bytes;
+    }
+    els.trPromptFill.style.width = '100%';
+  } catch (e) {
+    trPromptError = `Download failed: ${e && e.message ? e.message : e}`;
+  } finally {
+    trPromptBusy = false;
+    updateTranslatePromptUI();
+    scheduleModelRender();
+  }
+}
+
+els.micPromptBtn.addEventListener('click', () => {
+  if (!micPromptPack) return;
+  if (localEngines.isReady(micPromptPack)) { els.micPrompt.hidden = true; micPromptPack = ''; return; }
+  const block = micPromptPack;
+  els.micPromptBtn.disabled = true;
+  localEngines.downloadPack(block).catch(() => { /* row shows Failed — tap Retry */ });
+});
+if (els.trPromptBtn) els.trPromptBtn.addEventListener('click', onTrPromptClick);
+
+// ---------------------------------------------------------------------------
 // Translation panel
 // ---------------------------------------------------------------------------
 function clearTranslationPanel() {
@@ -410,6 +678,7 @@ async function translateEntry(entry, { panel = false } = {}) {
   entry.translation = entry.translation || '';
   const from = entry.lang && entry.lang !== 'auto' ? entry.lang : 'auto';
   if (panel) {
+    maybePromptLocalTranslation(entry.text, from, to);
     els.translation.classList.add('is-empty');
     els.translation.textContent = 'Translating…';
     els.trProvider.hidden = true;
@@ -574,19 +843,21 @@ function currentSpeechEngine() {
     isIOS: IS_IOS,
     hasSR: !!SR,
     hasGeminiKey: !!state.settings.geminiKey,
+    hasLocal: true,
     preference: state.prefs.speechEngine
   });
 }
 
 function updateMicEngineUI() {
   if (!els.micEngine) return;
-  const both = !!SR && !!state.settings.geminiKey;
-  els.micEngine.hidden = !both;
-  if (!both) return;
+  // Nava Local is always the default; the switch only appears when a Gemini key is saved.
+  const hasKey = !!state.settings.geminiKey;
+  els.micEngine.hidden = !hasKey;
+  if (!hasKey) return;
   const engine = currentSpeechEngine();
   els.micEngine.textContent = engine === 'gemini'
-    ? 'Engine: Gemini recording · switch to Safari voice'
-    : 'Engine: Safari voice · switch to Gemini recording';
+    ? 'Engine: Gemini · switch to Nava Local'
+    : 'Engine: Nava Local · switch to Gemini';
   els.micEngine.classList.toggle('is-gemini', engine === 'gemini');
 }
 
@@ -744,7 +1015,13 @@ function tick() {
   if (!listening) return;
   const elapsed = Date.now() - listenStartedAt;
   if (elapsed >= MAX_RECORD_MS) {
-    stopListening({ note: 'Stopped at 10:00' });
+    if (listenMode === 'local') stopLocalRecording();
+    else stopListening({ note: 'Stopped at 10:00' });
+    return;
+  }
+  if (listenMode === 'local') {
+    const label = localRec && !localRec.ready ? 'Loading model' : 'Listening';
+    els.micStatus.textContent = `${label}… ${formatElapsed(elapsed / 1000)}`;
     return;
   }
   els.micStatus.textContent = `Listening… ${formatElapsed(elapsed / 1000)}`;
@@ -915,13 +1192,231 @@ async function finalizeGeminiRecording() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Local speech recognition — tinyasr in WebAssembly (getUserMedia → 16 kHz PCM)
+// ---------------------------------------------------------------------------
+let localRec = null;
+
+function captureStop(rec) {
+  if (!rec) return;
+  try { if (rec.processor) { rec.processor.onaudioprocess = null; rec.processor.disconnect(); } } catch { /* ignore */ }
+  try { if (rec.source) rec.source.disconnect(); } catch { /* ignore */ }
+  try { if (rec.ctx && rec.ctx.state !== 'closed') rec.ctx.close(); } catch { /* ignore */ }
+  try { if (rec.stream) rec.stream.getTracks().forEach((t) => t.stop()); } catch { /* ignore */ }
+}
+
+function resetLocalUI() {
+  localRec = null;
+  transcribing = false;
+  setBusyUI(false);
+  els.micStatus.textContent = 'Tap to speak';
+}
+
+function sendLocalChunk(rec, pcm) {
+  if (!pcm || !pcm.length) return;
+  localEngines.client.call('asr', 'asr.recordPush', { pcm }, [pcm.buffer])
+    .catch((e) => { rec.pushError = e; });
+}
+
+function appendLocalPcm(rec, samples) {
+  let off = 0;
+  while (off < samples.length) {
+    const take = Math.min(rec.staging.length - rec.stagingLen, samples.length - off);
+    rec.staging.set(samples.subarray(off, off + take), rec.stagingLen);
+    rec.stagingLen += take;
+    off += take;
+    if (rec.stagingLen >= rec.staging.length) {
+      const full = rec.staging;
+      rec.staging = new Float32Array(16000);
+      rec.stagingLen = 0;
+      sendLocalChunk(rec, full);
+    }
+  }
+}
+
+async function startLocalRecording() {
+  const lang = resolveSpeechLang(els.inLang.value, navigator.language || 'en-US');
+  const packId = speechPackForLang(lang);
+  if (!localEngines.isReady(packId)) {
+    showMicPrompt(packId);
+    return;
+  }
+  micPromptPack = '';
+  els.micPrompt.hidden = true;
+  showMicHint('');
+  if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
+    showMicHint('This browser cannot record the microphone. Type or paste text below.');
+    return;
+  }
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  if (!AudioCtx) {
+    showMicHint('Audio recording is not available in this browser. Type or paste text below.');
+    return;
+  }
+  // iOS Safari: create and resume the AudioContext synchronously inside the tap gesture.
+  let ctx;
+  try {
+    try { ctx = new AudioCtx({ sampleRate: 16000 }); } catch { ctx = new AudioCtx(); }
+    if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+  } catch (e) {
+    showMicHint('Could not start audio on this device. Type or paste text below.');
+    return;
+  }
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1 } });
+  } catch (e) {
+    try { ctx.close(); } catch { /* ignore */ }
+    const name = e && e.name;
+    if (name === 'NotAllowedError' || name === 'SecurityError') showMicHint(micPermissionHint());
+    else if (name === 'NotFoundError') showMicHint('No microphone was found on this device. Type or paste text below.');
+    else showMicHint('Could not open the microphone. Type or paste text below.');
+    return;
+  }
+  if (ctx.state === 'suspended') {
+    try { await ctx.resume(); } catch { /* ignore */ }
+  }
+  const rec = {
+    stream, ctx, lang, packId,
+    resampler: new StreamResampler(ctx.sampleRate || 48000, 16000),
+    processor: null, source: null,
+    queue: [],
+    staging: new Float32Array(16000), stagingLen: 0,
+    ready: false, finished: false, discard: false, samples: 0,
+    pushError: null, startError: null, startPromise: null
+  };
+  localRec = rec;
+  baseText = els.transcript.value.trim();
+  finalText = '';
+  interimText = '';
+  try {
+    rec.source = ctx.createMediaStreamSource(stream);
+    // 4096-frame ScriptProcessor works on iOS Safari; it is pulled because it reaches the destination.
+    rec.processor = ctx.createScriptProcessor(4096, 1, 1);
+    rec.processor.onaudioprocess = (ev) => {
+      if (localRec !== rec || rec.finished) return;
+      const input = ev.inputBuffer.getChannelData(0);
+      const out = rec.resampler.feed(input);
+      if (!out.length) return;
+      rec.samples += out.length;
+      if (!rec.ready) { rec.queue.push(out.slice()); return; }
+      appendLocalPcm(rec, out);
+    };
+    rec.source.connect(rec.processor);
+    rec.processor.connect(ctx.destination); // pulled by the audio graph; output stays silent (zeros)
+  } catch (e) {
+    captureStop(rec);
+    localRec = null;
+    showMicHint('Could not start recording on this device. Type or paste text below.');
+    return;
+  }
+
+  listening = true;
+  listenMode = 'local';
+  listenStartedAt = Date.now();
+  restartWindowStart = listenStartedAt;
+  restartCount = 0;
+  setListeningUI(true);
+  els.micStatus.textContent = 'Loading model… 0:00';
+  listenTimer = setInterval(tick, 250);
+
+  rec.startPromise = (async () => {
+    try {
+      const ok = await localEngines.ensureSpeech(packId);
+      if (!ok) throw new Error('the speech model is not on this device');
+      await localEngines.client.call('asr', 'asr.recordStart', { lang, beam: 0 });
+      rec.ready = true;
+      if (rec.finished) return; // stopLocalRecording() is waiting for this promise
+      for (const chunk of rec.queue) appendLocalPcm(rec, chunk);
+      rec.queue = [];
+      if (localRec === rec) els.micStatus.textContent = `Listening… ${formatElapsed((Date.now() - listenStartedAt) / 1000)}`;
+    } catch (e) {
+      rec.startError = e;
+      if (localRec === rec && !rec.finished) {
+        rec.finished = true;
+        listening = false;
+        listenMode = null;
+        clearInterval(listenTimer);
+        listenTimer = null;
+        setListeningUI(false);
+        captureStop(rec);
+        resetLocalUI();
+        showMicHint(`Could not load the speech model: ${e && e.message ? e.message : e}. Tap the mic to try again.`);
+      }
+    }
+  })();
+}
+
+async function finalizeLocalRecording(rec) {
+  try {
+    await rec.startPromise;
+    if (!rec.ready) {
+      resetLocalUI();
+      const why = rec.startError && rec.startError.message ? rec.startError.message : rec.startError;
+      showMicHint(`Could not load the speech model: ${why}. Tap the mic to try again.`);
+      return;
+    }
+    if (rec.discard) {
+      rec.queue = [];
+      try { await localEngines.client.call('asr', 'asr.recordAbort'); } catch { /* ignore */ }
+      resetLocalUI();
+      return;
+    }
+    for (const chunk of rec.queue) sendLocalChunk(rec, chunk);
+    rec.queue = [];
+    if (rec.stagingLen > 0) {
+      const last = rec.staging.slice(0, rec.stagingLen);
+      rec.stagingLen = 0;
+      sendLocalChunk(rec, last);
+    }
+    if (!rec.samples) {
+      resetLocalUI();
+      showMicHint('Nothing was recorded. Check the microphone and tap again.');
+      return;
+    }
+    const res = await localEngines.client.call('asr', 'asr.recordFinish');
+    const text = res && typeof res.text === 'string' ? res.text.trim() : '';
+    resetLocalUI();
+    if (!text) {
+      showMicHint('Nothing was heard — try speaking a little louder, closer to the microphone.');
+      return;
+    }
+    commitTranscript(joinParts(baseText, text), rec.lang);
+  } catch (e) {
+    resetLocalUI();
+    showMicHint(`Local transcription failed: ${e && e.message ? e.message : e}. Tap the mic to try again.`);
+  }
+}
+
+function stopLocalRecording({ discard = false } = {}) {
+  const rec = localRec;
+  if (!rec || rec.finished) return;
+  rec.finished = true;
+  rec.discard = discard;
+  listening = false;
+  listenMode = null;
+  clearInterval(listenTimer);
+  listenTimer = null;
+  setListeningUI(false);
+  captureStop(rec);
+  transcribing = true;
+  setBusyUI(true);
+  els.micStatus.textContent = 'Transcribing…';
+  finalizeLocalRecording(rec);
+}
+
 async function onMicClick() {
   if (listening) {
-    stopListening();
+    if (listenMode === 'local') stopLocalRecording();
+    else stopListening();
     return;
   }
   if (transcribing) return;
   const engine = currentSpeechEngine();
+  if (engine === 'local') {
+    await startLocalRecording();
+    return;
+  }
   if (engine === 'gemini') {
     await startGeminiRecording();
     return;
@@ -939,7 +1434,7 @@ if (els.micEngine) {
   els.micEngine.addEventListener('click', () => {
     if (listening || transcribing) return;
     const current = currentSpeechEngine();
-    state.prefs.speechEngine = current === 'gemini' ? 'speech' : 'gemini';
+    state.prefs.speechEngine = current === 'gemini' ? 'local' : 'gemini';
     savePrefs();
     updateMicEngineUI();
     showMicHint('');
@@ -1735,6 +2230,11 @@ function init() {
   renderCueBox();
   updateSubMeta();
   updateOnline();
+  renderModelLists();
+  localEngines.init().then(() => {
+    renderModelLists();
+    updateMicEngineUI();
+  }).catch(() => { /* Cache Storage unavailable: packs simply stay "Not downloaded" */ });
 
   const fromHash = window.location.hash.replace('#', '');
   switchTab(TAB_NAMES.includes(fromHash) ? fromHash : 'main', { writeHash: false });

@@ -9,6 +9,9 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as core from '../js/nava-core.js';
 import * as worker from '../cloudflare-worker.js';
+import * as proto from '../js/engine-protocol.js';
+import { ModelStore, LocalEngines } from '../js/local-engines.js';
+import { gzipSync } from 'node:zlib';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const webRoot = join(__dirname, '..');
@@ -1099,17 +1102,17 @@ await test('all files referenced by index.html exist in web/', () => {
   }
 });
 
-await test('web-v1.0.1 version is wired everywhere and the service worker cache is bumped', () => {
-  assert.equal(core.APP_VERSION, 'web-v1.0.1');
+await test('web-v2.0.0 version is wired everywhere and the service worker cache is bumped', () => {
+  assert.equal(core.APP_VERSION, 'web-v2.0.0');
   const pkg = JSON.parse(readFileSync(join(webRoot, 'package.json'), 'utf8'));
-  assert.equal(pkg.version, '1.0.1');
+  assert.equal(pkg.version, '2.0.0');
   const sw = readFileSync(join(webRoot, 'sw.js'), 'utf8');
-  assert.match(sw, /const CACHE_NAME = 'nava-web-v1\.0\.1';/);
-  assert.doesNotMatch(sw, /nava-web-v1\.0\.0/);
+  assert.match(sw, /const CACHE_NAME = 'nava-web-v2\.0\.0';/);
+  assert.doesNotMatch(sw, /nava-web-v1\.0\.1/);
   const html = readFileSync(join(webRoot, 'index.html'), 'utf8');
-  assert.match(html, /id="versionBadge"[^>]*>web-v1\.0\.1</);
+  assert.match(html, /id="versionBadge"[^>]*>web-v2\.0\.0</);
   const readme = readFileSync(join(webRoot, 'README.md'), 'utf8');
-  assert.match(readme, /web-v1\.0\.1/);
+  assert.match(readme, /web-v2\.0\.0/);
   assert.match(readme, /cloudflare-worker\.js/);
   // index.html exposes the engine switch and the microphone note:
   assert.match(html, /id="micEngine"/);
@@ -1117,6 +1120,470 @@ await test('web-v1.0.1 version is wired everywhere and the service worker cache 
   assert.match(html, /Dictation/);
   assert.ok(existsSync(join(webRoot, 'cloudflare-worker.js')));
 });
+
+await test('v2 local engine assets are precached, wired and models stay out of the shell cache', () => {
+  const sw = readFileSync(join(webRoot, 'sw.js'), 'utf8');
+  for (const asset of ['./js/engine-worker.js', './js/engine-protocol.js', './js/local-engines.js', './wasm/tinyasr.wasm', './wasm/tinytranslate.wasm']) {
+    assert.ok(sw.includes(asset), `sw precache includes ${asset}`);
+    assert.ok(existsSync(join(webRoot, asset.replace(/^\.\//, ''))), `asset exists: ${asset}`);
+  }
+  assert.match(sw, /MODEL_CACHE_PREFIX/);
+  assert.match(sw, /startsWith\(MODEL_CACHE_PREFIX\)/);
+  assert.match(sw, /url\.pathname\.includes\('\/models\/'\)\) return;/);
+  const html = readFileSync(join(webRoot, 'index.html'), 'utf8');
+  for (const id of ['micPrompt', 'micPromptBtn', 'trPrompt', 'trPromptBtn', 'mainModelList', 'settingsModelList']) {
+    assert.match(html, new RegExp(`id="${id}"`), `index has #${id}`);
+  }
+  const app = readFileSync(join(webRoot, 'js', 'app.js'), 'utf8');
+  assert.match(app, /new LocalEngines\(\)/);
+  assert.match(app, /chain\.setLocalProvider\(localEngines\.createTranslationProvider\(\)\)/);
+  assert.match(app, /hasLocal: true/);
+  assert.match(app, /new StreamResampler\(/);
+  assert.match(app, /localEngines\.ensureSpeech\(/);
+  assert.match(app, /asr', 'asr\.recordPush'/);
+  assert.match(app, /ctx = new AudioCtx\(\{ sampleRate: 16000 \}\)/);
+});
+
+// ---------------------------------------------------------------------------
+group('Local engines v2 — model catalog, language routing and resampling');
+
+await test('model catalog lists every pack with real sizes and needed files', () => {
+  const ids = core.LOCAL_PACKS.map((p) => p.id);
+  assert.deepEqual(ids, ['speech-en-fa', 'speech-tr-az', 'translate-core', 'translate-en', 'translate-fa', 'translate-tr']);
+  for (const pack of core.LOCAL_PACKS) {
+    assert.ok(pack.bytes > 1000000, `${pack.id} has a real byte size`);
+    assert.ok(pack.files.length >= 1);
+    for (const f of pack.files) assert.ok(core.MODEL_FILES[f] > 0, `catalog knows ${f}`);
+    assert.match(pack.size, /^\d+ MB$/);
+  }
+  assert.equal(core.LOCAL_PACK_BY_ID['speech-en-fa'].bytes, 30111631 + 1936861);
+  assert.equal(core.LOCAL_PACK_BY_ID['translate-core'].bytes, 25417297);
+  assert.equal(core.LOCAL_PACK_BY_ID['translate-fa'].bytes, 3387800 + 6999241 + 7398815);
+  assert.equal(core.formatModelSize(30111631), '29 MB');
+  assert.equal(core.formatModelSize(25417297), '24 MB');
+  // the exact files each direction needs (core first, emb shared per language)
+  assert.deepEqual(core.translateFilesForPair('en', 'fa'), ['core.ttpack.gz', 'en.ttpack.gz', 'en_in.ttpack.gz', 'fa.ttpack.gz', 'fa_out.ttpack.gz']);
+  assert.deepEqual(core.translateFilesForPair('fa', 'en'), ['core.ttpack.gz', 'fa.ttpack.gz', 'fa_in.ttpack.gz', 'en.ttpack.gz', 'en_out.ttpack.gz']);
+  assert.deepEqual(core.translateFilesForPair('en', 'tr'), ['core.ttpack.gz', 'en.ttpack.gz', 'en_in.ttpack.gz', 'tr.ttpack.gz', 'tr_out.ttpack.gz']);
+  assert.equal(core.translatePairSize('en', 'fa'), core.MODEL_FILES['core.ttpack.gz'] + core.MODEL_FILES['en.ttpack.gz'] + core.MODEL_FILES['en_in.ttpack.gz'] + core.MODEL_FILES['fa.ttpack.gz'] + core.MODEL_FILES['fa_out.ttpack.gz']);
+  assert.deepEqual(core.translatePacksForPair('en', 'fa'), ['translate-core', 'translate-en', 'translate-fa']);
+  assert.deepEqual(core.translatePacksForPair('fa', 'en'), ['translate-core', 'translate-fa', 'translate-en']);
+});
+
+await test('language routing picks speech packs, Translator sources and Auto language', () => {
+  assert.equal(core.resolveSpeechLang('en', 'fa-IR'), 'en');
+  assert.equal(core.resolveSpeechLang('fa', 'en-US'), 'fa');
+  assert.equal(core.resolveSpeechLang('auto', 'fa-IR'), 'fa');
+  assert.equal(core.resolveSpeechLang('auto', 'en-US'), 'en');
+  assert.equal(core.resolveSpeechLang('auto', 'tr-TR'), 'tr');
+  assert.equal(core.resolveSpeechLang('auto', 'de-DE'), 'en');
+  assert.equal(core.speechPackForLang('fa'), 'speech-en-fa');
+  assert.equal(core.speechPackForLang('en'), 'speech-en-fa');
+  assert.equal(core.speechPackForLang('tr'), 'speech-tr-az');
+  assert.equal(core.speechPackForLang('auto'), 'speech-en-fa');
+  assert.equal(core.detectTextLang('سلام دنیا'), 'fa');
+  assert.equal(core.detectTextLang('Günaydın dostum'), 'tr');
+  assert.equal(core.detectTextLang('Good morning'), 'en');
+  assert.deepEqual(core.resolveTranslatePair({ from: 'auto', to: 'fa', text: 'Good morning' }), { src: 'en', tgt: 'fa' });
+  assert.deepEqual(core.resolveTranslatePair({ from: 'auto', to: 'en', text: 'صبح بخیر' }), { src: 'fa', tgt: 'en' });
+  assert.deepEqual(core.resolveTranslatePair({ from: 'fa', to: 'tr', text: 'whatever' }), { src: 'fa', tgt: 'tr' });
+  assert.equal(core.resolveTranslatePair({ from: 'auto', to: 'none', text: 'x' }), null);
+});
+
+await test('StreamResampler converts 48k and 44.1k microphone audio to continuous 16k PCM', () => {
+  const rateHz = 440;
+  function sine(rate, seconds, phase0 = 0) {
+    const n = Math.round(rate * seconds);
+    const out = new Float32Array(n);
+    for (let i = 0; i < n; i++) out[i] = Math.sin(2 * Math.PI * rateHz * (i / rate) + phase0);
+    return out;
+  }
+  // 48 kHz → 16 kHz, fed in 4096-sample chunks
+  const input48 = sine(48000, 0.5);
+  const r = new core.StreamResampler(48000, 16000);
+  const parts = [];
+  for (let i = 0; i < input48.length; i += 4096) parts.push(r.feed(input48.subarray(i, Math.min(input48.length, i + 4096))));
+  const out = core.concatFloat32(parts);
+  assert.ok(Math.abs(out.length - 8000) <= 3, `48k→16k length ${out.length}`);
+  assert.ok(Math.abs(out[0]) < 0.01);
+  assert.ok(Math.abs(out[10] - Math.sin(2 * Math.PI * rateHz * (10 / 16000))) < 0.02);
+  // continuity across chunk boundaries (no clicks): every step stays close to the sine slope
+  let maxDelta = 0;
+  for (let i = 1; i < out.length; i++) maxDelta = Math.max(maxDelta, Math.abs(out[i] - out[i - 1]));
+  assert.ok(maxDelta < 0.2, `48k max sample delta ${maxDelta}`);
+  // 44.1 kHz → 16 kHz
+  const input441 = sine(44100, 0.5);
+  const r2 = new core.StreamResampler(44100, 16000);
+  const out2 = r2.feed(input441);
+  assert.ok(Math.abs(out2.length - 8000) <= 3, `44.1k→16k length ${out2.length}`);
+  assert.ok(Math.abs(out2[4000] - Math.sin(2 * Math.PI * rateHz * (4000 / 16000))) < 0.03);
+  // passthrough when already 16 kHz
+  const input16 = sine(16000, 0.1);
+  const r3 = new core.StreamResampler(16000, 16000);
+  const out3 = r3.feed(input16);
+  assert.equal(out3.length, input16.length);
+  assert.notEqual(out3.buffer, input16.buffer);
+  assert.equal(out3[123], input16[123]);
+  // pure JS one-shot helper agrees, and pcmPeak measures silence/loudness
+  assert.ok(core.resampleFloat32(input48, 48000).length >= 7997);
+  assert.equal(core.pcmPeak(new Float32Array(100)), 0);
+  assert.ok(Math.abs(core.pcmPeak(input16) - 1) < 0.01);
+  assert.equal(core.concatFloat32([new Float32Array([1, 2]), new Float32Array(0), new Float32Array([3])]).length, 3);
+});
+
+await test('decompressGzip unpacks gzip data and rejects bad input', async () => {
+  const payload = new TextEncoder().encode('Nava model pack payload — سلام ');
+  const gz = new Uint8Array(gzipSync(Buffer.from(payload)));
+  assert.equal(gz[0], 0x1f);
+  assert.equal(gz[1], 0x8b);
+  const out = await proto.decompressGzip(gz);
+  assert.deepEqual(Array.from(out), Array.from(payload));
+  // ArrayBuffer input works too
+  const out2 = await proto.decompressGzip(gz.buffer.slice(0));
+  assert.deepEqual(Array.from(out2), Array.from(payload));
+  await assert.rejects(() => proto.decompressGzip(new Uint8Array([1, 2, 3, 4])), /not gzip/);
+  await assert.rejects(() => proto.decompressGzip(new Uint8Array(0)), /empty gzip/);
+});
+
+group('Local engines v2 — wasm ABI, gzip cache and worker protocol');
+
+const ASR_EXPORTS = ['memory', 'nava_alloc', 'nava_free', 'nava_result_ptr', 'nava_result_len', 'nava_error_ptr', 'nava_error_len', 'nava_clear',
+  'asr_version', 'asr_load', 'asr_unload', 'asr_loaded', 'asr_langs', 'asr_record_start', 'asr_record_push', 'asr_record_finish', 'asr_record_abort', 'asr_transcribe'];
+const TT_EXPORTS = ['memory', 'nava_alloc', 'nava_free', 'nava_result_ptr', 'nava_result_len', 'nava_error_ptr', 'nava_error_len', 'nava_clear',
+  'tt_version', 'tt_core_load', 'tt_core_unload', 'tt_core_loaded', 'tt_translator_load', 'tt_translator_unload', 'tt_translator_loaded', 'tt_pair', 'tt_translate'];
+
+await test('compiled wasm modules are valid and export the full C ABI', async () => {
+  for (const [file, names] of [['tinyasr.wasm', ASR_EXPORTS], ['tinytranslate.wasm', TT_EXPORTS]]) {
+    const bytes = readFileSync(join(webRoot, 'wasm', file));
+    assert.deepEqual(Array.from(bytes.subarray(0, 4)), [0x00, 0x61, 0x73, 0x6d], `${file} wasm magic`);
+    const mod = await WebAssembly.compile(bytes);
+    const inst = await WebAssembly.instantiate(mod, {});
+    for (const name of names) {
+      if (name === 'memory') assert.ok(inst.exports.memory instanceof WebAssembly.Memory, `${file} exports memory`);
+      else assert.equal(typeof inst.exports[name], 'function', `${file} exports ${name}`);
+    }
+  }
+});
+
+await test('WasmAsr binds the tinyasr ABI and reports load errors cleanly', async () => {
+  const w = await proto.WasmAsr.instantiate(readFileSync(join(webRoot, 'wasm', 'tinyasr.wasm')));
+  assert.deepEqual(w.version(), { lib: 10, abi: proto.WASM_ABI_VERSION });
+  assert.equal(w.loaded(), false);
+  assert.deepEqual(w.langs(), []);
+  assert.throws(() => w.transcribe(new Float32Array([0, 0, 0]), 'en', 0), /no model loaded/);
+  assert.throws(() => w.load(new Uint8Array([1, 2, 3, 4]), new Uint8Array([5, 6])), /./);
+  assert.throws(() => w.load(new Uint8Array(0), new Uint8Array(0)), /missing model bytes/);
+  assert.equal(w.loaded(), false);
+  // allocating + freeing round-trips through wasm memory
+  const ptr = w.writeBytes(new Uint8Array([1, 2, 3, 4, 5]));
+  assert.ok(ptr > 0);
+  assert.deepEqual(Array.from(new Uint8Array(w.exp.memory.buffer, ptr, 5)), [1, 2, 3, 4, 5]);
+  w.freeWasm(ptr, 5);
+});
+
+await test('WasmTranslate binds the tinytranslate ABI and reports load errors cleanly', async () => {
+  const w = await proto.WasmTranslate.instantiate(readFileSync(join(webRoot, 'wasm', 'tinytranslate.wasm')));
+  assert.deepEqual(w.version(), { lib: 3, abi: proto.WASM_ABI_VERSION });
+  assert.equal(w.coreLoaded(), false);
+  assert.equal(w.translatorLoaded(), false);
+  assert.equal(w.pair(), '');
+  assert.throws(() => w.translate('hello'), /translator is not loaded/);
+  assert.throws(() => w.loadCore(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9])), /./);
+  assert.throws(() => w.loadTranslator({ srcEmb: new Uint8Array(0), srcIn: new Uint8Array(1), tgtEmb: new Uint8Array(1), tgtOut: new Uint8Array(1) }), /missing language pack/);
+  assert.equal(w.coreLoaded(), false);
+});
+
+await test('ModelStore downloads with byte progress, verifies gzip + size, caches and deletes', async () => {
+  const gz = new Uint8Array(gzipSync(Buffer.from('fake model file')));
+  const cacheMap = new Map();
+  const fakeCache = {
+    async match(url) { return cacheMap.get(String(url)); },
+    async put(url, res) { cacheMap.set(String(url), res); },
+    async delete(url) { return cacheMap.delete(String(url)); }
+  };
+  const requests = [];
+  const store = new ModelStore({
+    cachesImpl: { open: async () => fakeCache },
+    fetchImpl: async (url) => { requests.push(url); return new Response(gz, { status: 200, headers: { 'content-length': String(gz.length) } }); }
+  });
+  assert.equal(await store.hasFile('demo.gz'), false);
+  const progress = [];
+  const got = await store.downloadFile('demo.gz', { onProgress: (received, total) => progress.push([received, total]) });
+  assert.equal(got, gz.length);
+  assert.ok(progress.length >= 1);
+  assert.deepEqual(progress[progress.length - 1], [gz.length, gz.length]);
+  assert.equal(await store.hasFile('demo.gz'), true);
+  assert.match(requests[0], /\/models\/demo\.gz$/);
+  const back = await store.getGz('demo.gz');
+  assert.deepEqual(Array.from(back), Array.from(gz));
+  await store.deleteFile('demo.gz');
+  assert.equal(await store.hasFile('demo.gz'), false);
+  assert.equal(await store.getGz('demo.gz'), null);
+  // a truncated catalog file and non-gzip bytes are rejected, nothing cached
+  await assert.rejects(() => store.downloadFile('en-fa.tzf.gz', {}), /incomplete download/);
+  const badStore = new ModelStore({
+    cachesImpl: { open: async () => fakeCache },
+    fetchImpl: async () => new Response(new Uint8Array([0, 1, 2, 3]), { status: 200 })
+  });
+  await assert.rejects(() => badStore.downloadFile('bad.gz'), /not gzip/);
+  // missing Cache Storage gives a clear error
+  const noCache = new ModelStore({ cachesImpl: null, fetchImpl: async () => new Response(gz) });
+  await assert.rejects(() => noCache.downloadFile('demo.gz'), /not available/);
+});
+
+await test('LocalEngines tracks pack statuses, downloads, shares VAD and deletes packs', async () => {
+  const files = new Map();
+  const store = {
+    files,
+    async hasFile(n) { return files.has(n); },
+    async getGz(n) { return files.get(n) || null; },
+    async deleteFile(n) { files.delete(n); },
+    async requestPersistence() {},
+    async downloadFile(n, { onProgress } = {}) {
+      const size = core.MODEL_FILES[n] || 100;
+      if (onProgress) onProgress(Math.floor(size / 2), size);
+      if (onProgress) onProgress(size, size);
+      files.set(n, new Uint8Array(2));
+      return size;
+    }
+  };
+  const calls = [];
+  const client = { call: async (...a) => { calls.push(a); return {}; }, terminate() {}, onReset: null };
+  const engines = new LocalEngines({ store, client });
+  await engines.init();
+  assert.equal(engines.isReady('speech-en-fa'), false);
+  const seen = [];
+  engines.onChange((id, st) => seen.push([id, st.state]));
+  await engines.downloadPack('speech-en-fa');
+  assert.equal(engines.isReady('speech-en-fa'), true);
+  assert.equal(files.has('en-fa.tzf.gz'), true);
+  assert.equal(files.has('silero_vad.onnx.gz'), true);
+  assert.ok(seen.some(([id, st]) => id === 'speech-en-fa' && st === 'downloading'));
+  assert.ok(seen.some(([id, st]) => id === 'speech-en-fa' && st === 'ready'));
+  // second speech pack shares VAD: delete keeps VAD while en-fa is ready
+  await engines.downloadPack('speech-tr-az');
+  await engines.deletePack('speech-tr-az');
+  assert.equal(engines.isReady('speech-tr-az'), false);
+  assert.equal(files.has('tr-az.tzf.gz'), false);
+  assert.equal(files.has('silero_vad.onnx.gz'), true);
+  assert.equal(engines.isReady('speech-en-fa'), true);
+  await engines.deletePack('speech-en-fa');
+  assert.equal(files.has('silero_vad.onnx.gz'), false);
+  // translation pair readiness
+  assert.equal(engines.hasTranslatePair('en', 'fa'), false);
+  assert.deepEqual(engines.missingTranslatePacks('en', 'fa'), ['translate-core', 'translate-en', 'translate-fa']);
+  await engines.downloadPack('translate-core');
+  await engines.downloadPack('translate-en');
+  assert.equal(engines.hasTranslatePair('en', 'fa'), false);
+  assert.deepEqual(engines.missingTranslatePacks('en', 'fa'), ['translate-fa']);
+  assert.deepEqual(engines.missingTranslatePacks('fa', 'tr'), ['translate-fa', 'translate-tr']);
+  await engines.downloadPack('translate-fa');
+  assert.equal(engines.hasTranslatePair('en', 'fa'), true);
+  assert.equal(engines.hasTranslatePair('fa', 'en'), true);
+  assert.equal(engines.hasTranslatePair('en', 'tr'), false);
+  assert.deepEqual(engines.missingTranslatePacks('en', 'tr'), ['translate-tr']);
+});
+
+await test('worker protocol runtime answers in order, serializes work and reports errors', async () => {
+  const replies = [];
+  let loaded = 0;
+  const runtime = proto.createWorkerRuntime({
+    engine: 'asr',
+    loadService: async () => {
+      loaded++;
+      return {
+        async handle(cmd, args) {
+          if (cmd === 'echo') return { echo: args.v };
+          if (cmd === 'slow') { await new Promise((r) => setTimeout(r, 10)); return { slow: args.v }; }
+          throw new Error('boom: ' + cmd);
+        }
+      };
+    }
+  });
+  runtime.post({ id: 1, engine: 'asr', cmd: 'slow', args: { v: 'a' } }, (r) => replies.push(r));
+  runtime.post({ id: 2, engine: 'asr', cmd: 'echo', args: { v: 'b' } }, (r) => replies.push(r));
+  runtime.post({ id: 3, engine: 'asr', cmd: 'nope' }, (r) => replies.push(r));
+  runtime.post({ id: 4, engine: 'asr', cmd: 'ping' }, (r) => replies.push(r));
+  runtime.post({ cmd: 'echo', args: { v: 'no-id' } }, (r) => replies.push(r)); // ignored
+  await runtime.idle();
+  assert.deepEqual(replies.map((r) => r.id), [1, 2, 3, 4]);
+  assert.equal(replies[0].ok, true);
+  assert.deepEqual(replies[0].result, { slow: 'a' });
+  assert.deepEqual(replies[1].result, { echo: 'b' });
+  assert.equal(replies[2].ok, false);
+  assert.match(replies[2].error, /boom: nope/);
+  assert.deepEqual(replies[3].result, { engine: 'asr', pong: true });
+  assert.equal(loaded, 1);
+});
+
+await test('AsrService reuses one loaded pack, streams chunks and finishes', async () => {
+  const log = [];
+  const fake = {
+    _loaded: false,
+    version: () => ({ lib: 10, abi: 1 }),
+    memoryBytes: () => 4321,
+    loaded() { return this._loaded; },
+    load(a, v) { log.push(['load', a.length, v.length]); this._loaded = true; },
+    unload() { this._loaded = false; log.push(['unload']); },
+    recordStart(lang, beam) { log.push(['start', lang, beam]); },
+    recordPush(pcm) { log.push(['push', pcm.length]); },
+    recordFinish() { log.push(['finish']); return 'hello from tinyasr'; },
+    recordAbort() { log.push(['abort']); }
+  };
+  let instantiated = 0;
+  const svc = new proto.AsrService({
+    instantiate: async () => { instantiated++; return fake; },
+    decompress: async (b) => new Uint8Array(b.byteLength)
+  });
+  const r1 = await svc.handle('asr.load', { packId: 'speech-en-fa', asrGz: new Uint8Array([1, 2, 3]).buffer, vadGz: new Uint8Array([4, 5]).buffer });
+  assert.equal(r1.loaded, true);
+  assert.equal(r1.reused, false);
+  assert.deepEqual(log[0], ['load', 3, 2]);
+  const r2 = await svc.handle('asr.load', { packId: 'speech-en-fa', asrGz: new Uint8Array(1).buffer, vadGz: new Uint8Array(1).buffer });
+  assert.equal(r2.reused, true);
+  assert.equal(log.filter((l) => l[0] === 'load').length, 1);
+  await assert.rejects(() => svc.handle('asr.recordPush', { pcm: new Float32Array(3) }), /no active recording/);
+  await svc.handle('asr.recordStart', { lang: 'fa', beam: 0 });
+  await svc.handle('asr.recordPush', { pcm: new Float32Array(16000) });
+  await svc.handle('asr.recordPush', { pcm: new Float32Array(800) });
+  const fin = await svc.handle('asr.recordFinish');
+  assert.equal(fin.text, 'hello from tinyasr');
+  assert.deepEqual(log.slice(-4), [['start', 'fa', 0], ['push', 16000], ['push', 800], ['finish']]);
+  const st = await svc.handle('asr.status', {});
+  assert.equal(st.loaded, true);
+  assert.equal(st.packId, 'speech-en-fa');
+  await svc.handle('asr.unload', {});
+  assert.equal((await svc.handle('asr.status', {})).loaded, false);
+  assert.equal(instantiated, 1);
+  // a different pack reloads the wasm model
+  await svc.handle('asr.load', { packId: 'speech-tr-az', asrGz: new Uint8Array(7).buffer, vadGz: new Uint8Array(2).buffer });
+  assert.deepEqual(log.filter((l) => l[0] === 'load').pop(), ['load', 7, 2]);
+});
+
+await test('TranslateService loads core once, swaps directions and translates', async () => {
+  const log = [];
+  const fake = {
+    _core: false,
+    _tr: false,
+    _pair: '',
+    version: () => ({ lib: 3, abi: 1 }),
+    memoryBytes: () => 9999,
+    coreLoaded() { return this._core; },
+    translatorLoaded() { return this._tr; },
+    pair() { return this._pair; },
+    loadCore(b) { log.push(['core', b.length]); this._core = true; },
+    loadTranslator({ srcEmb, srcIn, tgtEmb, tgtOut }) {
+      log.push(['tr', srcEmb.length, srcIn.length, tgtEmb.length, tgtOut.length]);
+      this._tr = true;
+      this._pair = `${srcEmb[0]}>${tgtOut[0]}`;
+    },
+    unloadTranslator() { log.push(['unloadTr']); this._tr = false; this._pair = ''; },
+    unloadCore() { log.push(['unloadCore']); this._core = false; this._tr = false; this._pair = ''; },
+    translate(text, opts) { log.push(['translate', text, opts.beam, opts.isHtml]); return 'ترجمه: ' + text; }
+  };
+  const svc = new proto.TranslateService({
+    instantiate: async () => fake,
+    decompress: async (b) => { const a = new Uint8Array(b.byteLength); if (a.length) a[0] = (b && b.byteLength) || 1; return a; }
+  });
+  const pack = (n) => new Uint8Array(n).fill(1).buffer;
+  await assert.rejects(() => svc.handle('tt.translate', { text: 'x' }), /not loaded/);
+  await assert.rejects(() => svc.handle('tt.loadTranslator', { src: 'en', tgt: 'fa' }), /core is not loaded/);
+  const c1 = await svc.handle('tt.loadCore', { coreGz: pack(27) });
+  assert.equal(c1.coreLoaded, true);
+  assert.equal(c1.reused, false);
+  const c2 = await svc.handle('tt.loadCore', { coreGz: pack(27) });
+  assert.equal(c2.reused, true);
+  assert.equal(log.filter((l) => l[0] === 'core').length, 1);
+  const t1 = await svc.handle('tt.loadTranslator', { src: 'en', tgt: 'fa', srcEmbGz: pack(3), srcInGz: pack(7), tgtEmbGz: pack(3), tgtOutGz: pack(7) });
+  assert.equal(t1.pair, 'en>fa');
+  assert.equal(t1.reused, false);
+  const t2 = await svc.handle('tt.loadTranslator', { src: 'en', tgt: 'fa', srcEmbGz: pack(3), srcInGz: pack(7), tgtEmbGz: pack(3), tgtOutGz: pack(7) });
+  assert.equal(t2.reused, true);
+  assert.equal(log.filter((l) => l[0] === 'tr').length, 1);
+  const tr = await svc.handle('tt.translate', { text: 'Good morning', beam: 0, isHtml: false });
+  assert.equal(tr.text, 'ترجمه: Good morning');
+  assert.deepEqual(log.find((l) => l[0] === 'translate'), ['translate', 'Good morning', 0, false]);
+  const t3 = await svc.handle('tt.loadTranslator', { src: 'fa', tgt: 'en', srcEmbGz: pack(3), srcInGz: pack(7), tgtEmbGz: pack(3), tgtOutGz: pack(7) });
+  assert.equal(t3.pair, 'fa>en');
+  // the first load and the direction swap each free the previous translator slot
+  assert.equal(log.filter((l) => l[0] === 'unloadTr').length, 2);
+  assert.equal(log.filter((l) => l[0] === 'tr').length, 2);
+  const st = await svc.handle('tt.status', {});
+  assert.equal(st.coreLoaded, true);
+  await svc.handle('tt.unload', {});
+  assert.equal((await svc.handle('tt.status', {})).coreLoaded, false);
+});
+
+// ---------------------------------------------------------------------------
+// Real-model integration tests (optional): set NAVA_WEB_MODELS_DIR to a folder with
+// the .gz packs from the models-backup-2026-12 release plus jfk.wav (16 kHz mono PCM WAV).
+if (process.env.NAVA_WEB_MODELS_DIR) {
+  const modelsDir = process.env.NAVA_WEB_MODELS_DIR;
+  group('Local engines v2 — real models in wasm (NAVA_WEB_MODELS_DIR)');
+  const gz = async (f) => proto.decompressGzip(new Uint8Array(readFileSync(join(modelsDir, f))));
+
+  await test('real tinytranslate.wasm translates EN→FA, FA→EN, EN→TR and FA→TR', async () => {
+    const w = await proto.WasmTranslate.instantiate(readFileSync(join(webRoot, 'wasm', 'tinytranslate.wasm')));
+    assert.deepEqual(w.version(), { lib: 3, abi: 1 });
+    w.loadCore(await gz('core.ttpack.gz'));
+    assert.equal(w.coreLoaded(), true);
+    w.loadTranslator({ srcEmb: await gz('en.ttpack.gz'), srcIn: await gz('en_in.ttpack.gz'), tgtEmb: await gz('fa.ttpack.gz'), tgtOut: await gz('fa_out.ttpack.gz') });
+    assert.equal(w.pair(), 'en>fa');
+    const en2fa = w.translate('Good morning');
+    assert.equal(en2fa, 'صبح بخیر');
+    assert.match(w.translate('How are you today?'), /[\u0600-\u06FF]/);
+    assert.match(w.translate('Where is the nearest pharmacy?'), /[\u0600-\u06FF]/);
+    w.loadTranslator({ srcEmb: await gz('fa.ttpack.gz'), srcIn: await gz('fa_in.ttpack.gz'), tgtEmb: await gz('en.ttpack.gz'), tgtOut: await gz('en_out.ttpack.gz') });
+    assert.equal(w.pair(), 'fa>en');
+    assert.match(w.translate('صبح بخیر'), /good morning/i);
+    assert.match(w.translate('حال شما چطور است؟'), /how are you/i);
+    w.loadTranslator({ srcEmb: await gz('en.ttpack.gz'), srcIn: await gz('en_in.ttpack.gz'), tgtEmb: await gz('tr.ttpack.gz'), tgtOut: await gz('tr_out.ttpack.gz') });
+    assert.equal(w.pair(), 'en>tr');
+    const en2tr = w.translate('Good morning, my friend');
+    assert.match(en2tr, /g[üu]nayd[ıi]n/i);
+    w.loadTranslator({ srcEmb: await gz('tr.ttpack.gz'), srcIn: await gz('tr_in.ttpack.gz'), tgtEmb: await gz('fa.ttpack.gz'), tgtOut: await gz('fa_out.ttpack.gz') });
+    assert.equal(w.pair(), 'tr>fa');
+    assert.match(w.translate('Günaydın dostum'), /[\u0600-\u06FF]/);
+  });
+
+  await test('real tinyasr.wasm loads en-fa + VAD and transcribes the JFK speech sample', async () => {
+    const w = await proto.WasmAsr.instantiate(readFileSync(join(webRoot, 'wasm', 'tinyasr.wasm')));
+    assert.deepEqual(w.version(), { lib: 10, abi: 1 });
+    w.load(await gz('en-fa.tzf.gz'), await gz('silero_vad.onnx.gz'));
+    assert.equal(w.loaded(), true);
+    assert.deepEqual(w.langs(), ['en', 'fa']);
+    const wav = readFileSync(join(modelsDir, 'jfk.wav'));
+    let off = 12;
+    let data = null;
+    while (off + 8 <= wav.length) {
+      const id = wav.toString('ascii', off, off + 4);
+      const size = wav.readUInt32LE(off + 4);
+      if (id === 'data') { data = wav.subarray(off + 8, off + 8 + size); break; }
+      off += 8 + size + (size & 1);
+    }
+    assert.ok(data && data.length > 32000, 'jfk.wav has PCM data');
+    const n = Math.floor(data.length / 2);
+    const pcm = new Float32Array(n);
+    for (let i = 0; i < n; i++) pcm[i] = data.readInt16LE(i * 2) / 32768;
+    // streaming path, as the browser feeds microphone chunks
+    w.recordStart('en', 0);
+    for (let i = 0; i < pcm.length; i += 16000) w.recordPush(pcm.subarray(i, Math.min(pcm.length, i + 16000)));
+    const text = w.recordFinish();
+    assert.match(text, /my fellow americans/i);
+    assert.match(text, /ask not what your country can do for you/i);
+    assert.match(text, /what you can do for your country/i);
+    // one-shot path
+    const text2 = w.transcribe(pcm, 'en', 0);
+    assert.match(text2, /my fellow americans/i);
+    // abort leaves no active transcription
+    w.recordStart('en', 0);
+    w.recordPush(pcm.subarray(0, 3200));
+    w.recordAbort();
+    assert.throws(() => w.recordFinish(), /no active transcription/);
+    w.unload();
+    assert.equal(w.loaded(), false);
+  });
+}
 
 // ---------------------------------------------------------------------------
 console.log(`\n${passed} passed, ${failed} failed`);

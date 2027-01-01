@@ -1,0 +1,15 @@
+[package]
+name = "nava-web-asr"
+version = "2.0.0"
+edition = "2021"
+description = "WebAssembly wrapper for Nava's local tinyasr speech engine (wasm32-unknown-unknown, no wasm-bindgen)"
+license = "MIT"
+publish = false
+
+[lib]
+name = "nava_asr"
+crate-type = ["cdylib"]
+
+[dependencies]
+# Pure Rust, zero dependencies (std for wasm32-unknown-unknown: math intrinsics, single-threaded).
+tinyasr = { path = "../../vendor/tinyasr" }
