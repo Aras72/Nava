@@ -1254,9 +1254,10 @@ async function startLocalRecording() {
     return;
   }
   // iOS Safari: create and resume the AudioContext synchronously inside the tap gesture.
+  // Use the device's own rate (44.1/48 kHz on phones); StreamResampler converts it to 16 kHz.
   let ctx;
   try {
-    try { ctx = new AudioCtx({ sampleRate: 16000 }); } catch { ctx = new AudioCtx(); }
+    ctx = new AudioCtx();
     if (ctx.state === 'suspended') ctx.resume().catch(() => {});
   } catch (e) {
     showMicHint('Could not start audio on this device. Type or paste text below.');

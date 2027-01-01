@@ -1141,7 +1141,8 @@ await test('v2 local engine assets are precached, wired and models stay out of t
   assert.match(app, /new StreamResampler\(/);
   assert.match(app, /localEngines\.ensureSpeech\(/);
   assert.match(app, /asr', 'asr\.recordPush'/);
-  assert.match(app, /ctx = new AudioCtx\(\{ sampleRate: 16000 \}\)/);
+  assert.match(app, /ctx = new AudioCtx\(\)/);
+  assert.match(app, /new StreamResampler\(ctx\.sampleRate \|\| 48000, 16000\)/);
 });
 
 // ---------------------------------------------------------------------------
