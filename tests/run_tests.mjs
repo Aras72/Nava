@@ -512,6 +512,50 @@ await test('buildWatchUrl/buildSearchUrl/buildCaptionUrl are well formed', () =>
   assert.equal(core.buildCaptionUrl('https://www.youtube.com/api/timedtext?v=x'), 'https://www.youtube.com/api/timedtext?v=x&fmt=json3');
   assert.equal(core.buildCaptionUrl('https://www.youtube.com/api/timedtext?v=x&fmt=json3'), 'https://www.youtube.com/api/timedtext?v=x&fmt=json3');
   assert.equal(core.buildCaptionUrl('//www.youtube.com/api/timedtext?v=x'), 'https://www.youtube.com/api/timedtext?v=x&fmt=json3');
+  assert.equal(core.buildCaptionUrl(''), '');
+});
+
+await test('buildCaptionUrl resolves the site-relative /api/timedtext links the watch page returns', () => {
+  assert.equal(core.buildCaptionUrl('/api/timedtext?v=dQw4w9WgXcQ&lang=en'), 'https://www.youtube.com/api/timedtext?v=dQw4w9WgXcQ&lang=en&fmt=json3');
+  assert.equal(core.buildCaptionUrl('/api/timedtext?v=dQw4w9WgXcQ&exp=xpe&fmt=json3'), 'https://www.youtube.com/api/timedtext?v=dQw4w9WgXcQ&exp=xpe&fmt=json3');
+});
+
+await test('isPoTokenGated spots exp=xpe / exp=xpv caption links only', () => {
+  assert.equal(core.isPoTokenGated('/api/timedtext?v=x&exp=xpe&lang=en'), true);
+  assert.equal(core.isPoTokenGated('https://www.youtube.com/api/timedtext?v=x&exp=xpv'), true);
+  assert.equal(core.isPoTokenGated('https://www.youtube.com/api/timedtext?v=x&expire=1798841793&lang=en'), false);
+  assert.equal(core.isPoTokenGated('https://www.youtube.com/api/timedtext?v=x&lang=en'), false);
+  assert.equal(core.isPoTokenGated(''), false);
+  assert.equal(core.isPoTokenGated(null), false);
+});
+
+await test('buildInnertubePlayerBody mirrors the ANDROID app player request', () => {
+  const body = core.buildInnertubePlayerBody('dQw4w9WgXcQ');
+  assert.equal(body.videoId, 'dQw4w9WgXcQ');
+  assert.equal(body.context.client.clientName, 'ANDROID');
+  assert.equal(body.context.client.clientVersion, '20.10.38');
+  assert.equal(body.context.client.androidSdkVersion, 30);
+  assert.equal(body.context.client.osName, 'Android');
+  assert.equal(body.context.client.hl, 'en');
+  assert.equal(body.contentCheckOk, true);
+  assert.equal(body.racyCheckOk, true);
+  const web = core.buildInnertubePlayerBody('x', { clientName: 'WEB', clientVersion: '2.20241202.01.00' });
+  assert.equal(web.context.client.clientName, 'WEB');
+  assert.equal(web.context.client.androidSdkVersion, undefined);
+  assert.equal(core.INNERTUBE_PLAYER_URL, 'https://www.youtube.com/youtubei/v1/player?prettyPrint=false');
+});
+
+await test('orderCaptionCandidates tries the picked track, same language, then un-gated tracks', () => {
+  const gated = (lang, extra = {}) => ({ lang, baseUrl: `/api/timedtext?v=x&lang=${lang}&exp=xpe`, isAuto: false, name: lang, ...extra });
+  const free = (lang, extra = {}) => ({ lang, baseUrl: `https://www.youtube.com/api/timedtext?v=x&lang=${lang}`, isAuto: false, name: lang, ...extra });
+  const tracks = [gated('de'), gated('en', { isAuto: true }), free('fa'), free('en'), gated('fa')];
+  const picked = tracks[2];
+  const order = core.orderCaptionCandidates(tracks, picked);
+  assert.equal(order[0], picked);
+  assert.equal(order[1], tracks[4], 'same-language track comes right after the picked one');
+  assert.equal(order[2], tracks[3], 'un-gated English comes before the gated/other tracks');
+  assert.equal(order.length, 5);
+  assert.equal(core.orderCaptionCandidates([], null).length, 0);
 });
 
 await test('extractAssignedJson parses raw object assignment and escaped JS string form', () => {
@@ -615,6 +659,127 @@ await test('parseCaptionsXml handles timedtext <text> and srv3 <p> bodies', () =
   assert.deepEqual(core.parseCaptionsBody('{"events":[{"tStartMs":0,"dDurationMs":1000,"segs":[{"utf8":"x"}]}]}').map((c) => c.text), ['x']);
   assert.deepEqual(core.parseCaptionsBody('<text start="0" dur="1">y</text>').map((c) => c.text), ['y']);
   assert.deepEqual(core.parseCaptionsBody('garbage'), []);
+});
+
+// ---- fetchYoutubeCaptions fallback chain (injected transports) --------------
+
+const captionSrv3 = '<timedtext><body><p t="1000" d="2000"><s>Hello</s><s> world</s></p><p t="4000" d="1500">Second line</p></body></timedtext>';
+const playerResponse = (tracks, { status = 'OK', reason = '', title = 'Demo Video' } = {}) => JSON.stringify({
+  playabilityStatus: { status, reason },
+  videoDetails: { videoId: 'dQw4w9WgXcQ', title },
+  captions: tracks ? { playerCaptionsTracklistRenderer: { captionTracks: tracks } } : undefined
+});
+const watchPage = (json) => `<html><script>var ytInitialPlayerResponse = ${json};</script></html>`;
+
+await test('fetchYoutubeCaptions asks InnerTube as ANDROID, skips PO-gated tracks and returns un-gated captions', async () => {
+  const calls = [];
+  const freeUrl = 'https://www.youtube.com/api/timedtext?v=dQw4w9WgXcQ&lang=en';
+  const out = await core.fetchYoutubeCaptions('dQw4w9WgXcQ', {
+    target: 'fa',
+    post: async (url, body) => {
+      calls.push({ type: 'post', url, body });
+      assert.equal(url, core.INNERTUBE_PLAYER_URL);
+      assert.equal(body.context.client.clientName, 'ANDROID');
+      assert.equal(body.videoId, 'dQw4w9WgXcQ');
+      return { status: 200, text: playerResponse([
+        { baseUrl: '/api/timedtext?v=dQw4w9WgXcQ&lang=fa&exp=xpe', languageCode: 'fa', name: { simpleText: 'Persian' }, vssId: '.fa' },
+        { baseUrl: freeUrl, languageCode: 'en', kind: 'asr', name: { runs: [{ text: 'English (auto)' }] }, vssId: 'a.en' }
+      ]) };
+    },
+    get: async (url) => {
+      calls.push({ type: 'get', url });
+      // Simulate the PO-token gate: exp=xpe links answer 200 with an empty body.
+      if (url.includes('exp=xpe')) return { status: 200, text: '' };
+      if (url.startsWith(freeUrl)) return { status: 200, text: captionSrv3 };
+      return { status: 404, text: '' };
+    }
+  });
+  assert.equal(calls[0].type, 'post');
+  assert.ok(calls.some((c) => c.type === 'get' && c.url.startsWith('https://www.youtube.com/api/timedtext')), 'relative caption URL resolved to www.youtube.com');
+  assert.equal(calls.filter((c) => c.type === 'get' && c.url.includes('/watch')).length, 0, 'watch page not fetched when InnerTube answered');
+  assert.equal(out.source, 'innertube');
+  assert.equal(out.title, 'Demo Video');
+  assert.equal(out.track.lang, 'en');
+  assert.equal(out.alreadyTarget, false);
+  assert.equal(out.cues.length, 2);
+  assert.equal(out.cues[0].text, 'Hello world');
+});
+
+await test('fetchYoutubeCaptions returns target-language captions as alreadyTarget when the track is not gated', async () => {
+  const faUrl = 'https://www.youtube.com/api/timedtext?v=dQw4w9WgXcQ&lang=fa';
+  const out = await core.fetchYoutubeCaptions('dQw4w9WgXcQ', {
+    target: 'fa',
+    post: async () => ({ status: 200, text: playerResponse([{ baseUrl: faUrl, languageCode: 'fa', name: { simpleText: 'Persian' }, vssId: '.fa' }]) }),
+    get: async (url) => {
+      assert.ok(url.startsWith(faUrl), 'only the Persian track is fetched');
+      return { status: 200, text: captionSrv3 };
+    }
+  });
+  assert.equal(out.track.lang, 'fa');
+  assert.equal(out.alreadyTarget, true);
+  assert.equal(out.cues.length, 2);
+});
+
+await test('fetchYoutubeCaptions falls back to the watch page when the proxy cannot POST (network error)', async () => {
+  const freeUrl = 'https://www.youtube.com/api/timedtext?v=dQw4w9WgXcQ&lang=en';
+  const out = await core.fetchYoutubeCaptions('dQw4w9WgXcQ', {
+    target: 'fa',
+    post: async () => { throw new TypeError('Load failed'); },
+    get: async (url) => {
+      if (url.includes('/watch')) {
+        return { status: 200, text: watchPage(playerResponse([{ baseUrl: freeUrl, languageCode: 'en', name: { simpleText: 'English' }, vssId: '.en' }])) };
+      }
+      if (url.startsWith(freeUrl)) return { status: 200, text: captionSrv3 };
+      return { status: 404, text: '' };
+    }
+  });
+  assert.equal(out.source, 'watch');
+  assert.equal(out.cues.length, 2);
+  assert.ok(out.attempts.some((a) => a.startsWith('innerTube:')));
+});
+
+await test('fetchYoutubeCaptions explains an outdated GET-only Worker when gated tracks come back empty', async () => {
+  const gatedUrl = '/api/timedtext?v=dQw4w9WgXcQ&lang=en&exp=xpe';
+  await assert.rejects(
+    core.fetchYoutubeCaptions('dQw4w9WgXcQ', {
+      target: 'fa',
+      post: async () => ({ status: 405, text: '{"error":"Method not allowed"}' }),
+      get: async (url) => {
+        if (url.includes('/watch')) {
+          return { status: 200, text: watchPage(playerResponse([{ baseUrl: gatedUrl, languageCode: 'en', name: { simpleText: 'English (auto)' }, kind: 'asr', vssId: 'a.en' }])) };
+        }
+        return { status: 200, text: '' };
+      }
+    }),
+    (err) => err.code === 'PROXY_UPDATE_REQUIRED' && /cloudflare-worker\.js/.test(err.message)
+  );
+});
+
+await test('fetchYoutubeCaptions reports a truly caption-less video, not a fetch error', async () => {
+  await assert.rejects(
+    core.fetchYoutubeCaptions('dQw4w9WgXcQ', {
+      target: 'fa',
+      post: async () => ({ status: 200, text: playerResponse([], {}) }),
+      get: async () => { throw new Error('should not be called'); }
+    }),
+    (err) => err.code === 'NO_CAPTIONS'
+  );
+  await assert.rejects(
+    core.fetchYoutubeCaptions('dQw4w9WgXcQ', {
+      target: 'fa',
+      post: async () => ({ status: 200, text: playerResponse(null, { status: 'UNPLAYABLE', reason: 'Private video' }) }),
+      get: async () => { throw new Error('should not be called'); }
+    }),
+    (err) => err.code === 'NOT_PLAYABLE' && /Private video/.test(err.message)
+  );
+  await assert.rejects(
+    core.fetchYoutubeCaptions('dQw4w9WgXcQ', {
+      target: 'fa',
+      post: async () => ({ status: 502, text: 'bad gateway' }),
+      get: async () => ({ status: 502, text: 'bad gateway' })
+    }),
+    (err) => err.code === 'PLAYER_FAILED'
+  );
 });
 
 await test('mergeCaptionCues merges short fragments, respects limits and never overlaps', () => {
@@ -1002,6 +1167,57 @@ await test('disallowed hosts are 403 and never fetched; missing url 400; POST 40
   assert.equal(called, 0);
 });
 
+await test('POST is relayed only to YouTube InnerTube player (JSON body, CORS POST, cookies stripped)', async () => {
+  const calls = [];
+  const fetchImpl = async (url, init) => {
+    calls.push({ url, init });
+    return new Response(JSON.stringify({ playabilityStatus: { status: 'OK' } }), {
+      status: 200,
+      headers: { 'content-type': 'application/json', 'set-cookie': 'a=b' }
+    });
+  };
+  const target = 'https://www.youtube.com/youtubei/v1/player?prettyPrint=false';
+  const body = JSON.stringify({ videoId: 'dQw4w9WgXcQ', context: { client: { clientName: 'ANDROID', clientVersion: '20.10.38' } } });
+  const req = new Request(`https://nava-yt.example.workers.dev/?url=${encodeURIComponent(target)}`, {
+    method: 'POST',
+    headers: { Origin: 'https://aras72.github.io', 'Content-Type': 'text/plain' },
+    body
+  });
+  const res = await worker.handleRequest(req, {}, { fetchImpl });
+  assert.equal(res.status, 200);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, target);
+  assert.equal(calls[0].init.method, 'POST');
+  assert.equal(calls[0].init.headers.get('content-type'), 'application/json');
+  assert.equal(calls[0].init.body, body);
+  assert.equal(res.headers.get('access-control-allow-origin'), 'https://aras72.github.io');
+  assert.match(res.headers.get('access-control-allow-methods'), /POST/);
+  assert.match(res.headers.get('access-control-allow-headers'), /Content-Type/);
+  assert.equal(res.headers.get('set-cookie'), null, 'upstream cookies are stripped');
+
+  for (const other of [
+    'https://www.youtube.com/watch?v=x',
+    'https://www.youtube.com/youtubei/v1/search',
+    'https://i.ytimg.com/youtubei/v1/player'
+  ]) {
+    const r = await worker.handleRequest(new Request(`https://nava-yt.example.workers.dev/?url=${encodeURIComponent(other)}`, { method: 'POST', body: '{}' }), {}, { fetchImpl });
+    assert.equal(r.status, 405, other);
+  }
+  const bad = await worker.handleRequest(new Request(`https://nava-yt.example.workers.dev/?url=${encodeURIComponent(target)}`, { method: 'POST', body: 'not json' }), {}, { fetchImpl });
+  assert.equal(bad.status, 400);
+  const arr = await worker.handleRequest(new Request(`https://nava-yt.example.workers.dev/?url=${encodeURIComponent(target)}`, { method: 'POST', body: '[1,2]' }), {}, { fetchImpl });
+  assert.equal(arr.status, 400);
+  const big = await worker.handleRequest(new Request(`https://nava-yt.example.workers.dev/?url=${encodeURIComponent(target)}`, { method: 'POST', body: JSON.stringify({ x: 'a'.repeat(worker.MAX_POST_BODY_BYTES + 10) }) }), {}, { fetchImpl });
+  assert.equal(big.status, 413);
+  assert.equal(calls.length, 1, 'rejected POSTs never reach upstream');
+  assert.equal(worker.isPostAllowed(new URL(target)), true);
+  assert.equal(worker.isPostAllowed(new URL('https://www.youtube.com/youtubei/v1/search')), false);
+  assert.equal(worker.isPostAllowed(new URL('https://evil.com/youtubei/v1/player')), false);
+  const pre = await worker.handleRequest(new Request('https://nava-yt.example.workers.dev/?url=x', { method: 'OPTIONS', headers: { Origin: 'https://aras72.github.io' } }), {}, {});
+  assert.equal(pre.status, 204);
+  assert.match(pre.headers.get('access-control-allow-methods'), /POST/);
+});
+
 await test('HEAD returns headers without a body; upstream failures become 502', async () => {
   const calls = [];
   const headReq = new Request('https://nava-yt.example.workers.dev/?url=https%3A%2F%2Fm.youtube.com%2F', { method: 'HEAD', headers: { Origin: 'https://aras72.github.io' } });
@@ -1063,9 +1279,10 @@ await test('manifest.webmanifest is valid and points at existing icons', () => {
   assert.equal(m.theme_color, '#0B0C0E');
   assert.ok(Array.isArray(m.icons) && m.icons.length >= 3);
   for (const icon of m.icons) {
-    const p = join(webRoot, icon.src.replace(/^\.\//, ''));
+    const p = join(webRoot, icon.src.replace(/^\.\//, '').split('?')[0]);
     assert.ok(existsSync(p), `icon exists: ${icon.src}`);
     assert.ok(icon.sizes && icon.type === 'image/png');
+    assert.equal(icon.purpose, icon.purpose === 'maskable' ? 'maskable' : 'any', 'purpose is a single keyword, not "any maskable"');
   }
   assert.equal(m.start_url, './');
   assert.equal(m.scope, './');
@@ -1073,13 +1290,35 @@ await test('manifest.webmanifest is valid and points at existing icons', () => {
 
 await test('index.html wires manifest, apple meta tags, safe-area viewport and font', () => {
   const html = readFileSync(join(webRoot, 'index.html'), 'utf8');
-  assert.match(html, /rel="manifest" href="\.\/manifest\.webmanifest"/);
+  assert.match(html, /rel="manifest" href="\.\/manifest\.webmanifest(\?v=\d+)?"/);
   assert.match(html, /apple-mobile-web-app-capable" content="yes"/);
   assert.match(html, /apple-mobile-web-app-status-bar-style" content="black-translucent"/);
   assert.match(html, /viewport-fit=cover/);
-  assert.match(html, /rel="apple-touch-icon"/);
+  assert.match(html, /rel="apple-touch-icon" sizes="180x180" href="\.\/icons\/apple-touch-icon\.png\?v=\d+"/);
   assert.match(html, /Vazirmatn-Regular\.woff2/);
   assert.match(html, /theme-color" content="#0B0C0E"/);
+});
+
+await test('PWA icons are one opaque artwork set so the installed icon matches the browser icon', () => {
+  const png = (name) => readFileSync(join(webRoot, 'icons', name));
+  const ihdr = (buf) => ({ width: buf.readUInt32BE(16), height: buf.readUInt32BE(20), colorType: buf[25] });
+  const apple = ihdr(png('apple-touch-icon.png'));
+  assert.equal(apple.width, 180);
+  assert.equal(apple.height, 180);
+  assert.equal(apple.colorType, 2, 'apple-touch-icon is opaque RGB PNG with no alpha channel');
+  for (const [file, size] of [['icon-192.png', 192], ['icon-512.png', 512], ['icon-maskable-192.png', 192], ['icon-maskable-512.png', 512]]) {
+    const h = ihdr(png(file));
+    assert.equal(h.width, size, file);
+    assert.equal(h.height, size, file);
+    assert.equal(h.colorType, 2, `${file} is opaque RGB (no transparency)`);
+  }
+  assert.ok(png('icon-512.png').equals(png('icon-maskable-512.png')), 'maskable 512 uses the same artwork as any 512');
+  assert.ok(png('icon-192.png').equals(png('icon-maskable-192.png')), 'maskable 192 uses the same artwork as any 192');
+  const manifest = JSON.parse(readFileSync(join(webRoot, 'manifest.webmanifest'), 'utf8'));
+  assert.ok(manifest.icons.some((i) => i.purpose === 'any' && i.sizes === '512x512'));
+  assert.ok(manifest.icons.some((i) => i.purpose === 'maskable' && i.sizes === '512x512'));
+  assert.ok(manifest.icons.some((i) => i.purpose === 'maskable' && i.sizes === '192x192'));
+  for (const icon of manifest.icons) assert.match(icon.src, /\?v=\d+$/, `cache-busted icon URL: ${icon.src}`);
 });
 
 await test('sw.js precaches the app shell and skips cross-origin requests', () => {
@@ -1094,7 +1333,7 @@ await test('sw.js precaches the app shell and skips cross-origin requests', () =
 
 await test('all files referenced by index.html exist in web/', () => {
   const html = readFileSync(join(webRoot, 'index.html'), 'utf8');
-  const refs = [...html.matchAll(/(?:href|src)="(\.\/[^"#?]+)"/g)].map((m) => m[1]);
+  const refs = [...html.matchAll(/(?:href|src)="(\.\/[^"#?]+)(?:\?[^"#]*)?"/g)].map((m) => m[1]);
   assert.ok(refs.length >= 5);
   for (const ref of refs) {
     const p = join(webRoot, ref.replace(/^\.\//, ''));
@@ -1102,17 +1341,17 @@ await test('all files referenced by index.html exist in web/', () => {
   }
 });
 
-await test('web-v2.0.0 version is wired everywhere and the service worker cache is bumped', () => {
-  assert.equal(core.APP_VERSION, 'web-v2.0.0');
+await test('web-v2.0.1 version is wired everywhere and the service worker cache is bumped', () => {
+  assert.equal(core.APP_VERSION, 'web-v2.0.1');
   const pkg = JSON.parse(readFileSync(join(webRoot, 'package.json'), 'utf8'));
-  assert.equal(pkg.version, '2.0.0');
+  assert.equal(pkg.version, '2.0.1');
   const sw = readFileSync(join(webRoot, 'sw.js'), 'utf8');
-  assert.match(sw, /const CACHE_NAME = 'nava-web-v2\.0\.0';/);
-  assert.doesNotMatch(sw, /nava-web-v1\.0\.1/);
+  assert.match(sw, /const CACHE_NAME = 'nava-web-v2\.0\.1';/);
+  assert.doesNotMatch(sw, /nava-web-v2\.0\.0/);
   const html = readFileSync(join(webRoot, 'index.html'), 'utf8');
-  assert.match(html, /id="versionBadge"[^>]*>web-v2\.0\.0</);
+  assert.match(html, /id="versionBadge"[^>]*>web-v2\.0\.1</);
   const readme = readFileSync(join(webRoot, 'README.md'), 'utf8');
-  assert.match(readme, /web-v2\.0\.0/);
+  assert.match(readme, /web-v2\.0\.1/);
   assert.match(readme, /cloudflare-worker\.js/);
   // index.html exposes the engine switch and the microphone note:
   assert.match(html, /id="micEngine"/);
@@ -1123,7 +1362,7 @@ await test('web-v2.0.0 version is wired everywhere and the service worker cache 
 
 await test('v2 local engine assets are precached, wired and models stay out of the shell cache', () => {
   const sw = readFileSync(join(webRoot, 'sw.js'), 'utf8');
-  for (const asset of ['./js/engine-worker.js', './js/engine-protocol.js', './js/local-engines.js', './wasm/tinyasr.wasm', './wasm/tinytranslate.wasm']) {
+  for (const asset of ['./js/engine-worker.js', './js/engine-protocol.js', './js/local-engines.js', './wasm/tinyasr.wasm', './wasm/tinytranslate.wasm', './icons/icon-maskable-192.png']) {
     assert.ok(sw.includes(asset), `sw precache includes ${asset}`);
     assert.ok(existsSync(join(webRoot, asset.replace(/^\.\//, ''))), `asset exists: ${asset}`);
   }

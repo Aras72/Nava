@@ -4,9 +4,8 @@ import {
   normalizeLang, formatElapsed, cleanCueText,
   parseSubtitles, serializeSrt, formatSrtTime, translateLines,
   TranslationChain, translateWithGemini, transcribeWithGemini,
-  extractYtInitialPlayerResponse, parsePlayerInfo, pickCaptionTrack, langMatches,
-  parseCaptionsBody, mergeCaptionCues, classifyYouTubeInput,
-  buildWatchUrl, buildSearchUrl, buildCaptionUrl, applyProxy, normalizeProxyUrl,
+  classifyYouTubeInput, fetchYoutubeCaptions,
+  buildSearchUrl, applyProxy, normalizeProxyUrl,
   parseYouTubeSearchResults, formatDurationMs, findActiveCue,
   detectIOS, shouldAutoRestartSpeech, classifySpeechError, chooseSpeechEngine,
   resolveSpeechLang, speechPackForLang, resolveTranslatePair, formatModelSize,
@@ -1481,7 +1480,7 @@ function setYtProgress(show, pct = 0, text = '') {
   }
 }
 
-async function proxyFetchText(target) {
+async function proxyRequest(target, options = {}) {
   const proxy = state.settings.proxyUrl;
   if (!proxy) {
     const err = new Error('NO_PROXY');
@@ -1492,16 +1491,28 @@ async function proxyFetchText(target) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 25000);
   try {
-    const res = await fetch(url, { method: 'GET', signal: ctrl.signal, credentials: 'omit', cache: 'no-store' });
-    if (!res.ok) {
-      const err = new Error(`Proxy returned HTTP ${res.status}`);
-      err.status = res.status;
-      throw err;
-    }
-    return await res.text();
+    const res = await fetch(url, {
+      method: options.method || 'GET',
+      headers: options.headers,
+      body: options.body,
+      signal: ctrl.signal,
+      credentials: 'omit',
+      cache: 'no-store'
+    });
+    return { status: res.status, ok: res.ok, text: await res.text() };
   } finally {
     clearTimeout(timer);
   }
+}
+
+async function proxyFetchText(target) {
+  const res = await proxyRequest(target);
+  if (!res.ok) {
+    const err = new Error(`Proxy returned HTTP ${res.status}`);
+    err.status = res.status;
+    throw err;
+  }
+  return res.text;
 }
 
 function renderYtResults(results) {
@@ -1590,6 +1601,8 @@ function handleYtError(e) {
     setYtMessage('Add a Proxy URL in Settings first.', 'warn');
   } else if (e && e.name === 'AbortError') {
     setYtMessage('The request timed out — check the proxy URL in Settings and try again.', 'err');
+  } else if (e && e.code && ['NO_CAPTIONS', 'NOT_PLAYABLE', 'CAPTIONS_EMPTY', 'PROXY_UPDATE_REQUIRED', 'PLAYER_FAILED'].includes(e.code)) {
+    setYtMessage(e.message, 'err');
   } else {
     setYtMessage(`YouTube request failed: ${e && e.message ? e.message : e}. Check the proxy URL in Settings.`, 'err');
   }
@@ -1617,36 +1630,29 @@ async function startYtVideo(videoId) {
   ytVideoId = videoId;
   setYtProgress(true, 8, 'Fetching captions…');
   try {
-    const html = await proxyFetchText(buildWatchUrl(videoId));
-    if (token !== ytOpToken) return;
-    const info = parsePlayerInfo(extractYtInitialPlayerResponse(html));
-    if (!info) throw new Error('could not read the video page');
-    if (!info.tracks.length) {
-      if (info.reason) throw new Error(`no captions available (${info.reason})`);
-      if (info.status && info.status !== 'OK') throw new Error(`YouTube returned ${info.status}`);
-      throw new Error('this video has no captions');
-    }
-    const title = info.title || videoId;
     const target = els.subTarget.value;
-    const picked = pickCaptionTrack(info.tracks, target);
-    if (!picked) throw new Error('no caption track found');
-
-    const captionBody = await proxyFetchText(buildCaptionUrl(picked.track.baseUrl));
+    const found = await fetchYoutubeCaptions(videoId, {
+      target,
+      get: (url) => proxyRequest(url),
+      post: (url, body) => proxyRequest(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+      })
+    });
     if (token !== ytOpToken) return;
-    const rawCues = parseCaptionsBody(captionBody);
-    if (!rawCues.length) throw new Error(`the caption track "${picked.track.name}" is empty`);
-    const cues = mergeCaptionCues(rawCues);
+    const title = found.title || videoId;
+    const cues = found.cues;
     if (!cues.length) throw new Error('no readable captions found');
 
     let providers = [];
     let failures = 0;
-    let alreadyTarget = false;
-    if (picked.alreadyTarget && langMatches(picked.track.lang, target)) {
-      alreadyTarget = true;
+    const alreadyTarget = found.alreadyTarget;
+    if (alreadyTarget) {
       for (const cue of cues) cue.translation = null;
     } else {
       const lines = cues.map((c) => cleanCueText(c.text));
-      const from = normalizeLang(picked.track.lang) || 'auto';
+      const from = normalizeLang(found.track.lang) || 'auto';
       setYtProgress(true, 12, `Translating 0% (0 / ${lines.length} lines)…`);
       const res = await translateLines(chain, lines, {
         from,

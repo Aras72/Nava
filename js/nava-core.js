@@ -3,7 +3,7 @@
  * No DOM access here so every function can be tested directly under Node.
  */
 
-export const APP_VERSION = 'web-v2.0.0';
+export const APP_VERSION = 'web-v2.0.1';
 export const GEMINI_MODEL = 'gemini-3.5-flash-lite';
 export const LANG_NAMES = { fa: 'Persian', en: 'English', tr: 'Turkish' };
 export const MAX_RECORD_MS = 10 * 60 * 1000;
@@ -680,10 +680,69 @@ export function buildSearchUrl(query) {
 
 export function buildCaptionUrl(baseUrl) {
   let url = String(baseUrl ?? '').trim();
-  if (url.startsWith('//')) url = 'https:' + url;
   if (!url) return url;
+  // YouTube returns caption links in three shapes: absolute, protocol-relative (`//...`) and,
+  // since the 2025 player response, a site-relative path (`/api/timedtext?...`).
+  if (url.startsWith('//')) url = 'https:' + url;
+  else if (url.startsWith('/')) url = 'https://www.youtube.com' + url;
   if (!/[?&]fmt=/.test(url)) url += (url.includes('?') ? '&' : '?') + 'fmt=json3';
   return url;
+}
+
+/**
+ * True when a caption track URL is PO-token gated: YouTube tags those links with `exp=xpe`
+ * (or `exp=xpv`) and answers them with HTTP 200 and an EMPTY body unless the request also
+ * carries a `pot` proof-of-origin token minted by the player. The web watch page's caption
+ * tracks are gated; the InnerTube player's ANDROID-client tracks are not.
+ */
+export function isPoTokenGated(baseUrl) {
+  return /[?&]exp=xp[ev](?:[&#]|$)/.test(String(baseUrl ?? ''));
+}
+
+export const INNERTUBE_PLAYER_URL = 'https://www.youtube.com/youtubei/v1/player?prettyPrint=false';
+export const ANDROID_CLIENT_VERSION = '20.10.38';
+
+/**
+ * InnerTube `player` request body for the ANDROID app client (mirrors Nava Android/Windows and
+ * the official app). Caption tracks returned to this client do not carry `exp=xpe`, so their
+ * baseUrl can be fetched with a plain GET through the CORS proxy.
+ */
+export function buildInnertubePlayerBody(videoId, {
+  clientName = 'ANDROID',
+  clientVersion = ANDROID_CLIENT_VERSION,
+  hl = 'en',
+  gl = 'US'
+} = {}) {
+  const client = { clientName, clientVersion, hl, gl };
+  if (clientName === 'ANDROID') {
+    client.androidSdkVersion = 30;
+    client.osName = 'Android';
+    client.osVersion = '11';
+  }
+  return { context: { client }, videoId, contentCheckOk: true, racyCheckOk: true };
+}
+
+/** Track candidates in the order they should be tried: the picked track, other tracks of the
+ *  same language, then un-gated tracks (English first, manual before auto) and the rest. */
+export function orderCaptionCandidates(tracks, first) {
+  const list = Array.isArray(tracks) ? tracks.slice() : [];
+  const out = [];
+  const push = (t) => { if (t && !out.includes(t)) out.push(t); };
+  push(first);
+  if (first) for (const t of list) if (langMatches(t.lang, first.lang)) push(t);
+  const rest = list.filter((t) => !out.includes(t));
+  rest.sort((a, b) => {
+    const ga = isPoTokenGated(a.baseUrl) ? 1 : 0;
+    const gb = isPoTokenGated(b.baseUrl) ? 1 : 0;
+    if (ga !== gb) return ga - gb;
+    const ea = langMatches(a.lang, 'en') ? 0 : 1;
+    const eb = langMatches(b.lang, 'en') ? 0 : 1;
+    if (ea !== eb) return ea - eb;
+    if (!!a.isAuto !== !!b.isAuto) return a.isAuto ? 1 : -1;
+    return 0;
+  });
+  for (const t of rest) push(t);
+  return out.slice(0, 6);
 }
 
 export function normalizeProxyUrl(raw) {
@@ -1034,6 +1093,164 @@ export function mergeCaptionCues(raw) {
     original: c.original,
     translation: null
   }));
+}
+
+// ---- YouTube caption fetch (InnerTube first, watch page fallback) ---------
+
+function parseJsonSafe(text) {
+  try { return JSON.parse(String(text ?? '')); } catch { return null; }
+}
+
+function captionError(message, code, extra = {}) {
+  const err = new Error(message);
+  err.code = code;
+  return Object.assign(err, extra);
+}
+
+const PROXY_UPDATE_MESSAGE =
+  'YouTube now blocks plain caption links (it needs a proof-of-origin token), so captions only work through the updated Cloudflare Worker. Open cloudflare-worker.js from the Nava repository, paste it over the old code in your Cloudflare Worker and click Deploy once — then try again.';
+
+/**
+ * Fetch and parse a YouTube video's captions through a CORS proxy.
+ *
+ * `get(url)` and `post(url, bodyObject)` resolve to `{ status, text }` (status 0 when the
+ * network failed) and are injected by the caller, so the whole chain is testable under Node.
+ *
+ * Flow:
+ *   1. POST the InnerTube player request as the ANDROID app client. Its caption tracks are
+ *      NOT PO-token gated, so a plain GET of baseUrl returns the real captions. (Requires the
+ *      v2 Cloudflare Worker that relays POST to youtubei/v1/player.)
+ *   2. Otherwise (or when the proxy cannot POST) GET the watch page HTML and read
+ *      `ytInitialPlayerResponse`. Those tracks normally carry `exp=xpe` and answer an empty body.
+ *   3. Pick the track (target → manual English → auto English → any), fetch its caption URL
+ *      (fmt=json3 first, then the raw baseUrl), and on an empty/gated body fall through to the
+ *      other tracks of that language and then to un-gated tracks.
+ *
+ * Resolves to `{ videoId, title, track, alreadyTarget, cues, source, attempts }`.
+ */
+export async function fetchYoutubeCaptions(videoId, { target = 'fa', get, post = null } = {}) {
+  const attempts = [];
+  let info = null;
+  let blocked = null;
+  let source = '';
+  let postStatus = 0;
+
+  if (typeof post === 'function') {
+    try {
+      const res = await post(INNERTUBE_PLAYER_URL, buildInnertubePlayerBody(videoId));
+      postStatus = (res && Number(res.status)) || 0;
+      if (postStatus >= 200 && postStatus < 300) {
+        const pi = parsePlayerInfo(parseJsonSafe(res.text));
+        if (pi && pi.status === 'OK') {
+          info = pi;
+          source = 'innertube';
+          if (!pi.tracks.length) attempts.push('innerTube: no caption tracks');
+        } else if (pi && pi.status) {
+          blocked = blocked || pi;
+          attempts.push(`innerTube: ${pi.status}${pi.reason ? ' — ' + pi.reason : ''}`);
+        } else {
+          attempts.push('innerTube: unreadable response');
+        }
+      } else {
+        attempts.push(`innerTube HTTP ${postStatus}`);
+      }
+    } catch (e) {
+      attempts.push(`innerTube: ${e && e.message ? e.message : e}`);
+    }
+  }
+
+  // InnerTube answered with status OK (even with zero tracks) is authoritative about whether
+  // the video has captions; only fall back to the watch page when it gave no usable answer.
+  if (!info && typeof get === 'function') {
+    try {
+      const res = await get(buildWatchUrl(videoId));
+      const st = (res && Number(res.status)) || 0;
+      if (st >= 200 && st < 300) {
+        const pi = parsePlayerInfo(extractYtInitialPlayerResponse(res.text));
+        if (pi && pi.status === 'OK') {
+          info = pi;
+          source = 'watch';
+          if (!pi.tracks.length) attempts.push('watch: no caption tracks');
+        } else if (pi && pi.status) {
+          blocked = blocked || pi;
+          attempts.push(`watch: ${pi.status}${pi.reason ? ' — ' + pi.reason : ''}`);
+        } else {
+          attempts.push('watch: could not read the video page');
+        }
+      } else {
+        attempts.push(`watch HTTP ${st}`);
+      }
+    } catch (e) {
+      attempts.push(`watch: ${e && e.message ? e.message : e}`);
+    }
+  }
+
+  if (!info) {
+    if (blocked) {
+      throw captionError(`YouTube says this video is not playable — ${blocked.reason || blocked.status}.`, 'NOT_PLAYABLE', { attempts });
+    }
+    throw captionError(
+      `Could not read this video on YouTube (${attempts.join(' · ') || 'no response'}). Check the proxy URL in Settings.`,
+      'PLAYER_FAILED', { attempts }
+    );
+  }
+  if (info.status && info.status !== 'OK') {
+    throw captionError(`YouTube says this video is not playable — ${info.reason || info.status}.`, 'NOT_PLAYABLE', { attempts });
+  }
+  if (!info.tracks.length) {
+    throw captionError('This video has no captions (or the owner turned them off).', 'NO_CAPTIONS', { attempts });
+  }
+
+  const picked = pickCaptionTrack(info.tracks, target);
+  if (!picked) throw captionError('This video has no captions (or the owner turned them off).', 'NO_CAPTIONS', { attempts });
+
+  let empties = 0;
+  let gatedTried = false;
+  let lastTrack = picked.track;
+  for (const track of orderCaptionCandidates(info.tracks, picked.track)) {
+    lastTrack = track;
+    if (isPoTokenGated(track.baseUrl)) gatedTried = true;
+    const urls = [...new Set([buildCaptionUrl(track.baseUrl), String(track.baseUrl ?? '').trim()].filter(Boolean))];
+    for (const url of urls) {
+      let res;
+      try {
+        res = await get(url);
+      } catch (e) {
+        attempts.push(`caption fetch: ${e && e.message ? e.message : e}`);
+        continue;
+      }
+      const st = (res && Number(res.status)) || 0;
+      if (st < 200 || st >= 300) { attempts.push(`caption HTTP ${st}`); continue; }
+      const text = String((res && res.text) ?? '');
+      if (!text.trim()) { empties++; continue; }
+      const raw = parseCaptionsBody(text);
+      if (!raw.length) continue;
+      const cues = mergeCaptionCues(raw);
+      if (!cues.length) continue;
+      return {
+        videoId,
+        title: info.title || videoId,
+        track,
+        alreadyTarget: langMatches(track.lang, target),
+        cues,
+        source,
+        attempts
+      };
+    }
+  }
+
+  if (gatedTried && (postStatus < 200 || postStatus >= 300)) {
+    // The proxy could not fetch the ANDROID-client player response (a v1 GET-only Worker
+    // answers 405, and the browser blocks the preflight so `post` throws with status 0).
+    throw captionError(PROXY_UPDATE_MESSAGE, 'PROXY_UPDATE_REQUIRED', { attempts });
+  }
+  if (empties > 0) {
+    throw captionError(
+      `YouTube returned an empty caption track for “${lastTrack.name || lastTrack.lang}”. ${PROXY_UPDATE_MESSAGE}`,
+      'CAPTIONS_EMPTY', { attempts }
+    );
+  }
+  throw captionError('YouTube returned no readable caption text for this video.', 'CAPTIONS_EMPTY', { attempts });
 }
 
 // ---- YouTube search page ------------------------------------------------
