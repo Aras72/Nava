@@ -12,10 +12,10 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <meta name="apple-mobile-web-app-title" content="Nava">
   <meta name="format-detection" content="telephone=no">
-  <link rel="manifest" href="./manifest.webmanifest">
-  <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png">
-  <link rel="icon" type="image/png" sizes="32x32" href="./icons/favicon-32.png">
-  <link rel="icon" type="image/png" sizes="64x64" href="./icons/favicon-64.png">
+  <link rel="manifest" href="./manifest.webmanifest?v=201">
+  <link rel="apple-touch-icon" sizes="180x180" href="./icons/apple-touch-icon.png?v=201">
+  <link rel="icon" type="image/png" sizes="32x32" href="./icons/favicon-32.png?v=201">
+  <link rel="icon" type="image/png" sizes="64x64" href="./icons/favicon-64.png?v=201">
   <link rel="preload" href="./fonts/Vazirmatn-Regular.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="./app.css">
 </head>
@@ -23,7 +23,7 @@
   <div id="app" class="app">
     <header class="topbar">
       <div class="brand">
-        <img class="brand-icon" src="./icons/favicon-64.png" width="30" height="30" alt="">
+        <img class="brand-icon" src="./icons/favicon-64.png?v=201" width="30" height="30" alt="">
         <span class="brand-name">Nava</span>
         <span class="brand-fa" lang="fa" dir="rtl">نوا</span>
       </div>
@@ -259,7 +259,7 @@
             <div class="card-head">
               <h2>YouTube proxy URL <span class="tag">optional</span></h2>
             </div>
-            <p class="hint">A CORS-enabled GET proxy for YouTube pages. Put <code>{url}</code> where the target URL goes — e.g. <code>https://proxy.example/?url={url}</code>, or paste <code>https://your-worker.workers.dev/?url=</code> (ready-to-deploy free Cloudflare Worker: <code>web/cloudflare-worker.js</code>).</p>
+            <p class="hint">A CORS-enabled proxy for YouTube pages and captions. Put <code>{url}</code> where the target URL goes — e.g. <code>https://proxy.example/?url={url}</code>, or paste <code>https://your-worker.workers.dev/?url=</code> (ready-to-deploy free Cloudflare Worker: <code>web/cloudflare-worker.js</code> — re-deploy it after updating to web-v2.0.1).</p>
             <div class="input-row">
               <input id="proxyUrl" class="input" type="url" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="https://proxy.example/?url={url}" aria-label="YouTube proxy URL">
             </div>
@@ -289,7 +289,7 @@
           </div>
 
           <div class="card about-card">
-            <span id="versionBadge" class="version">web-v2.0.0</span>
+            <span id="versionBadge" class="version">web-v2.0.1</span>
             <a class="about-link" href="https://github.com/Aras72/Nava" target="_blank" rel="noopener">github.com/Aras72/Nava</a>
           </div>
 

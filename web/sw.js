@@ -1,5 +1,5 @@
 /* Nava web service worker — caches the app shell for instant launches and offline use. */
-const CACHE_NAME = 'nava-web-v2.0.0';
+const CACHE_NAME = 'nava-web-v2.0.1';
 const MODEL_CACHE_PREFIX = 'nava-models-';
 const APP_SHELL = [
   './',
@@ -19,6 +19,7 @@ const APP_SHELL = [
   './icons/apple-touch-icon.png',
   './icons/icon-192.png',
   './icons/icon-512.png',
+  './icons/icon-maskable-192.png',
   './icons/icon-maskable-512.png',
   './icons/favicon-32.png',
   './icons/favicon-64.png'
