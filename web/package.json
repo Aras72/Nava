@@ -1,0 +1,10 @@
+{
+  "name": "nava-web",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Nava for iPhone — client-side PWA (speech to text, translation, subtitles)",
+  "scripts": {
+    "test": "node tests/run_tests.mjs"
+  }
+}

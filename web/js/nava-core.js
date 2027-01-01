@@ -1,0 +1,1171 @@
+/*
+ * Nava web core — pure, dependency-free logic shared by the web app and the Node test suite.
+ * No DOM access here so every function can be tested directly under Node.
+ */
+
+export const APP_VERSION = 'web-v1.0.0';
+export const GEMINI_MODEL = 'gemini-3.5-flash-lite';
+export const LANG_NAMES = { fa: 'Persian', en: 'English', tr: 'Turkish' };
+export const MAX_RECORD_MS = 10 * 60 * 1000;
+
+// ---------------------------------------------------------------------------
+// Small text helpers
+// ---------------------------------------------------------------------------
+
+const HTML_ENTITIES = {
+  amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ', ndash: '–', mdash: '—',
+  hellip: '…', laquo: '«', raquo: '»', lsquo: '‘', rsquo: '’', ldquo: '“', rdquo: '”'
+};
+
+export function decodeEntities(s) {
+  const str = String(s ?? '');
+  if (str.indexOf('&') < 0) return str;
+  return str.replace(/&(#x?[0-9a-fA-F]+|[a-zA-Z]+);/g, (m, e) => {
+    if (e[0] === '#') {
+      const hex = e[1] === 'x' || e[1] === 'X';
+      const cp = parseInt(e.slice(hex ? 2 : 1), hex ? 16 : 10);
+      if (!Number.isFinite(cp) || cp < 0 || cp > 0x10ffff) return m;
+      try { return String.fromCodePoint(cp); } catch { return m; }
+    }
+    const key = e.toLowerCase();
+    return Object.prototype.hasOwnProperty.call(HTML_ENTITIES, key) ? HTML_ENTITIES[key] : m;
+  });
+}
+
+/** Remove subtitle markup (HTML-ish tags, VTT timestamps, ASS alignment tags) and decode entities. */
+export function cleanCueText(text) {
+  let s = String(text ?? '').replace(/\r\n?/g, '\n');
+  s = s.replace(/\{\\[^}]*\}/g, '');
+  s = s.replace(/<\d+:\d{1,2}(?::\d{2})?[.,]\d+>/g, '');
+  s = s.replace(/<\/?[a-zA-Z][^>]*>/g, '');
+  s = decodeEntities(s);
+  s = s.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n');
+  return s.trim();
+}
+
+export function normalizeLang(code) {
+  const base = String(code ?? '').trim().toLowerCase().split(/[-_]/)[0];
+  return base === 'en' || base === 'fa' || base === 'tr' ? base : null;
+}
+
+export function formatElapsed(totalSeconds) {
+  const s = Math.max(0, Math.floor(Number(totalSeconds) || 0));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return `${m}:${String(r).padStart(2, '0')}`;
+}
+
+// ---------------------------------------------------------------------------
+// Subtitle timestamps / SRT / VTT
+// ---------------------------------------------------------------------------
+
+/** Parse `HH:MM:SS,mmm`, `MM:SS.mmm` or `HH:MM:SS.mmm` into milliseconds. Returns null if invalid. */
+export function parseTimestamp(str) {
+  const m = String(str ?? '').trim().match(/^(?:(\d+):)?(\d{1,2}):(\d{2})(?:[.,](\d{1,3}))?$/);
+  if (!m) return null;
+  const h = m[1] ? parseInt(m[1], 10) : 0;
+  const mi = parseInt(m[2], 10);
+  const sec = parseInt(m[3], 10);
+  const frac = (m[4] || '0').padEnd(3, '0').slice(0, 3);
+  if (mi > 59 || sec > 59) return null;
+  return ((h * 3600 + mi * 60 + sec) * 1000) + parseInt(frac, 10);
+}
+
+export function formatSrtTime(ms) {
+  const t = Math.max(0, Math.round(Number(ms) || 0));
+  const h = Math.floor(t / 3600000);
+  const m = Math.floor(t / 60000) % 60;
+  const s = Math.floor(t / 1000) % 60;
+  const r = t % 1000;
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')},${String(r).padStart(3, '0')}`;
+}
+
+const SRT_TIME_RE = /^\d{2,}:\d{2}:\d{2},\d{3}$/;
+
+function normalizeInput(text) {
+  return String(text ?? '').replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
+}
+
+/** Parse SRT text. Keeps the original timestamp strings in `startRaw`/`endRaw` for lossless output. */
+export function parseSrt(input) {
+  const text = normalizeInput(input);
+  const blocks = text.split(/\n{2,}/);
+  const cues = [];
+  let skipped = 0;
+  for (const block of blocks) {
+    if (!block.trim()) continue;
+    const lines = block.split('\n').map((l) => l.replace(/\s+$/, ''));
+    const tl = lines.findIndex((l) => l.includes('-->'));
+    if (tl < 0) { skipped++; continue; }
+    const tm = lines[tl].match(/^\s*([0-9:.,]+)\s*-->\s*([0-9:.,]+)(?:\s+.*)?$/);
+    if (!tm) { skipped++; continue; }
+    const startMs = parseTimestamp(tm[1]);
+    const endMs = parseTimestamp(tm[2]);
+    if (startMs == null || endMs == null) { skipped++; continue; }
+    let index = cues.length + 1;
+    if (tl > 0 && /^\d+$/.test(lines[0].trim())) index = parseInt(lines[0].trim(), 10);
+    const body = lines.slice(tl + 1).join('\n').trim();
+    cues.push({
+      index,
+      startMs,
+      endMs,
+      startRaw: tm[1].trim(),
+      endRaw: tm[2].trim(),
+      text: body,
+      translation: null
+    });
+  }
+  return { format: 'srt', cues, skipped };
+}
+
+/** Parse WebVTT text into the same cue shape. VTT timestamps are normalized to SRT form. */
+export function parseVtt(input) {
+  const text = normalizeInput(input);
+  const blocks = text.split(/\n{2,}/);
+  const cues = [];
+  let skipped = 0;
+  for (const block of blocks) {
+    if (!block.trim()) continue;
+    const lines = block.split('\n').map((l) => l.replace(/\s+$/, ''));
+    const first = lines[0].trim();
+    if (/^(WEBVTT|NOTE|STYLE|REGION)\b/.test(first)) continue;
+    const tl = lines.findIndex((l) => l.includes('-->'));
+    if (tl < 0) { skipped++; continue; }
+    const tm = lines[tl].match(/^\s*([0-9:.,]+)\s*-->\s*([0-9:.,]+)(?:\s+.*)?$/);
+    if (!tm) { skipped++; continue; }
+    const startMs = parseTimestamp(tm[1]);
+    const endMs = parseTimestamp(tm[2]);
+    if (startMs == null || endMs == null) { skipped++; continue; }
+    const body = lines.slice(tl + 1).join('\n').trim();
+    cues.push({
+      index: cues.length + 1,
+      startMs,
+      endMs,
+      startRaw: formatSrtTime(startMs),
+      endRaw: formatSrtTime(endMs),
+      text: body,
+      translation: null
+    });
+  }
+  return { format: 'vtt', cues, skipped };
+}
+
+/** Auto-detect SRT vs WebVTT. */
+export function parseSubtitles(input, hint = '') {
+  const text = normalizeInput(input);
+  const head = text.trimStart().slice(0, 64);
+  const isVtt = /^WEBVTT/i.test(head) || /\.vtt$/i.test(String(hint || ''));
+  return isVtt ? parseVtt(text) : parseSrt(text);
+}
+
+/**
+ * Serialize cues to SRT. Uses `cue.translation` when present and `useTranslation` is true,
+ * otherwise the cleaned original text. Timestamps are preserved from the source file.
+ */
+export function serializeSrt(cues, { useTranslation = true } = {}) {
+  const out = [];
+  const list = Array.isArray(cues) ? cues : [];
+  list.forEach((c, i) => {
+    const start = SRT_TIME_RE.test(String(c.startRaw || '')) ? c.startRaw : formatSrtTime(c.startMs);
+    const end = SRT_TIME_RE.test(String(c.endRaw || '')) ? c.endRaw : formatSrtTime(c.endMs);
+    const translated = useTranslation && typeof c.translation === 'string' && c.translation.trim() !== ''
+      ? c.translation.trim()
+      : null;
+    const body = translated != null ? translated : cleanCueText(c.text);
+    out.push(`${i + 1}\n${start} --> ${end}\n${body}\n`);
+  });
+  return out.join('\n');
+}
+
+/** Group cue indices into translation batches. */
+export function batchCues(cues, { maxCues = 24, maxChars = 1500 } = {}) {
+  const batches = [];
+  let cur = [];
+  let chars = 0;
+  for (let i = 0; i < cues.length; i++) {
+    const len = String(cues[i].text ?? '').length + 1;
+    if (cur.length && (cur.length >= maxCues || chars + len > maxChars)) {
+      batches.push(cur);
+      cur = [];
+      chars = 0;
+    }
+    cur.push(i);
+    chars += len;
+  }
+  if (cur.length) batches.push(cur);
+  return batches;
+}
+
+/**
+ * Split a block translation back into individual lines.
+ * Returns an array of exactly `expected` strings, or null when the line count doesn't match.
+ */
+export function splitTranslatedBlock(translated, expected) {
+  const raw = String(translated ?? '').replace(/\r\n?/g, '\n').trim();
+  if (expected <= 0) return [];
+  if (expected === 1) return [raw];
+  const lines = raw.split('\n').map((l) => l.trim());
+  while (lines.length && lines[0] === '') lines.shift();
+  while (lines.length && lines[lines.length - 1] === '') lines.pop();
+  if (lines.length !== expected) return null;
+  return lines;
+}
+
+// ---------------------------------------------------------------------------
+// Translation providers (all called with an injectable fetch for tests)
+// ---------------------------------------------------------------------------
+
+function fetchWithTimeout(fetchImpl, url, options = {}, timeoutMs = 8000) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  return Promise.resolve()
+    .then(() => fetchImpl(url, { ...options, signal: ctrl.signal }))
+    .finally(() => clearTimeout(timer));
+}
+
+async function readJson(res) {
+  if (res && typeof res.json === 'function') return res.json();
+  if (res && typeof res.text === 'function') return JSON.parse(await res.text());
+  throw new Error('Invalid response');
+}
+
+export function parseGtx(json) {
+  if (!Array.isArray(json) || !Array.isArray(json[0])) return null;
+  let out = '';
+  for (const seg of json[0]) {
+    if (Array.isArray(seg) && typeof seg[0] === 'string') out += seg[0];
+  }
+  return out.trim() ? out : null;
+}
+
+export function parseDict(json) {
+  if (typeof json === 'string') return json.trim() || null;
+  if (Array.isArray(json)) {
+    const parts = [];
+    for (const item of json) {
+      if (typeof item === 'string') parts.push(item);
+      else if (Array.isArray(item) && typeof item[0] === 'string') parts.push(item[0]);
+    }
+    const out = parts.join('');
+    return out.trim() || null;
+  }
+  if (json && typeof json === 'object' && Array.isArray(json.sentences)) {
+    const out = json.sentences.map((s) => (s && typeof s.trans === 'string' ? s.trans : '')).join('');
+    return out.trim() || null;
+  }
+  return null;
+}
+
+export function parseMyMemory(json) {
+  if (!json || typeof json !== 'object') return null;
+  const status = Number(json.responseStatus ?? 200);
+  const t = json.responseData && json.responseData.translatedText;
+  if (typeof t !== 'string' || !t.trim()) return null;
+  if (Number.isFinite(status) && status !== 200) return null;
+  const out = decodeEntities(t);
+  // MyMemory sometimes returns its own quota / error sentences as the translation.
+  if (/^(MYMEMORY WARNING|QUERY LENGTH LIMIT|INVALID LANGUAGE PAIR)/i.test(out)) return null;
+  return out;
+}
+
+export function extractGeminiText(json) {
+  const parts = json && json.candidates && json.candidates[0] && json.candidates[0].content
+    ? json.candidates[0].content.parts : null;
+  if (!Array.isArray(parts)) return null;
+  const out = parts.map((p) => (p && typeof p.text === 'string' ? p.text : '')).join('');
+  return out.trim() || null;
+}
+
+export async function translateWithGoogleGtx(fetchImpl, text, { from = 'auto', to, timeoutMs = 6000 } = {}) {
+  const src = normalizeLang(from) || 'auto';
+  const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=${src}&tl=${encodeURIComponent(to)}&dt=t&q=${encodeURIComponent(text)}`;
+  const res = await fetchWithTimeout(fetchImpl, url, { method: 'GET' }, timeoutMs);
+  if (!res.ok) throw new Error(`Google HTTP ${res.status}`);
+  const out = parseGtx(await readJson(res));
+  if (!out) throw new Error('Google: unexpected response');
+  return out;
+}
+
+export async function translateWithGoogleDict(fetchImpl, text, { from = 'auto', to, timeoutMs = 6000 } = {}) {
+  const src = normalizeLang(from) || 'auto';
+  const url = `https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=${src}&tl=${encodeURIComponent(to)}&q=${encodeURIComponent(text)}`;
+  const res = await fetchWithTimeout(fetchImpl, url, { method: 'GET' }, timeoutMs);
+  if (!res.ok) throw new Error(`Google dict HTTP ${res.status}`);
+  const out = parseDict(await readJson(res));
+  if (!out) throw new Error('Google dict: unexpected response');
+  return out;
+}
+
+export async function translateWithMyMemory(fetchImpl, text, { from = 'auto', to, timeoutMs = 6000 } = {}) {
+  const src = normalizeLang(from) || 'autodetect';
+  if (src === to) return text;
+  const url = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(text)}&langpair=${encodeURIComponent(`${src}|${to}`)}`;
+  const res = await fetchWithTimeout(fetchImpl, url, { method: 'GET' }, timeoutMs);
+  if (!res.ok) throw new Error(`MyMemory HTTP ${res.status}`);
+  const out = parseMyMemory(await readJson(res));
+  if (!out) throw new Error('MyMemory: unexpected response');
+  return out;
+}
+
+export const LINGVA_INSTANCES = [
+  'lingva.ml',
+  'lingva.garudalinux.org',
+  'translate.plausibility.cloud',
+  'lingva.lunar.icu',
+  'lingva.thedaviddelta.com'
+];
+
+export async function translateWithLingva(fetchImpl, text, { from = 'auto', to, timeoutMs = 5000, instances = LINGVA_INSTANCES } = {}) {
+  const src = normalizeLang(from) || 'auto';
+  let lastErr = 'Lingva: no instance answered';
+  for (const host of instances) {
+    try {
+      const url = `https://${host}/api/v1/${src}/${encodeURIComponent(to)}/${encodeURIComponent(text)}`;
+      const res = await fetchWithTimeout(fetchImpl, url, { method: 'GET' }, Math.min(timeoutMs, 4000));
+      if (!res.ok) { lastErr = `Lingva(${host}) HTTP ${res.status}`; continue; }
+      const json = await readJson(res);
+      const out = json && typeof json.translation === 'string' ? json.translation.trim() : '';
+      if (out) return out;
+      lastErr = `Lingva(${host}): empty response`;
+    } catch (e) {
+      lastErr = `Lingva(${host}): ${e && e.message ? e.message : e}`;
+    }
+  }
+  throw new Error(lastErr);
+}
+
+export async function translateWithGemini(fetchImpl, key, text, {
+  from = 'auto', to, model = GEMINI_MODEL, timeoutMs = 20000, context = ''
+} = {}) {
+  if (!key || !String(key).trim()) throw new Error('Missing Gemini key');
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(key.trim())}`;
+  const src = normalizeLang(from);
+  const target = LANG_NAMES[to] || to;
+  const prompts = [];
+  prompts.push(`You are the translation engine inside Nava, a speech-to-text app. Translate the user's text${src ? ` from ${LANG_NAMES[src] || src}` : ' from its detected language'} into ${target}.`);
+  prompts.push('Preserve line breaks and the exact number of lines. Translate each line in order on its own line. Do not add explanations, numbering, quotes or notes. Output only the translated text.');
+  if (context) prompts.push(`Recent context (do not translate): ${context}`);
+  prompts.push('');
+  prompts.push(String(text));
+  const body = {
+    contents: [{ role: 'user', parts: [{ text: prompts.join('\n') }] }],
+    generationConfig: { temperature: 0.2 }
+  };
+  const res = await fetchWithTimeout(fetchImpl, url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body)
+  }, timeoutMs);
+  if (!res.ok) {
+    const err = new Error(`Gemini HTTP ${res.status}`);
+    err.status = res.status;
+    throw err;
+  }
+  const out = extractGeminiText(await readJson(res));
+  if (!out) throw new Error('Gemini: empty response');
+  return out;
+}
+
+/** Transcribe an audio clip with Gemini (used only when Web Speech API is unavailable). */
+export async function transcribeWithGemini(fetchImpl, key, base64Audio, mimeType, {
+  model = GEMINI_MODEL, timeoutMs = 90000, hintLang = ''
+} = {}) {
+  if (!key || !String(key).trim()) throw new Error('Missing Gemini key');
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(key.trim())}`;
+  const langHint = hintLang && LANG_NAMES[hintLang] ? ` The speech is in ${LANG_NAMES[hintLang]}.` : '';
+  const prompt = `Transcribe the speech in this audio clip accurately.${langHint} Write only the transcript in the spoken language with normal punctuation. Do not translate and do not add notes.`;
+  const body = {
+    contents: [{
+      role: 'user',
+      parts: [
+        { text: prompt },
+        { inline_data: { mime_type: mimeType || 'audio/webm', data: base64Audio } }
+      ]
+    }],
+    generationConfig: { temperature: 0 }
+  };
+  const res = await fetchWithTimeout(fetchImpl, url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body)
+  }, timeoutMs);
+  if (!res.ok) {
+    const err = new Error(`Gemini HTTP ${res.status}`);
+    err.status = res.status;
+    throw err;
+  }
+  const out = extractGeminiText(await readJson(res));
+  if (!out) throw new Error('Gemini: empty transcript');
+  return out;
+}
+
+const FREE_PROVIDERS = [
+  { id: 'google', name: 'Google', fn: translateWithGoogleGtx },
+  { id: 'google-dict', name: 'Google dict', fn: translateWithGoogleDict },
+  { id: 'mymemory', name: 'MyMemory', fn: translateWithMyMemory },
+  { id: 'lingva', name: 'Lingva', fn: translateWithLingva }
+];
+
+/**
+ * Translation chain: optional Gemini key first, then the free CORS-friendly providers
+ * (Google gtx → Google dict → MyMemory → Lingva). Remembers the last working provider
+ * and backs off from Gemini after failures, mirroring Nava desktop/TV.
+ */
+export class TranslationChain {
+  constructor({
+    geminiKey = '',
+    model = GEMINI_MODEL,
+    fetchImpl = (...args) => globalThis.fetch(...args),
+    timeoutMs = 6000,
+    geminiTimeoutMs = 20000,
+    now = () => Date.now()
+  } = {}) {
+    this.fetchImpl = fetchImpl;
+    this.model = model;
+    this.timeoutMs = timeoutMs;
+    this.geminiTimeoutMs = geminiTimeoutMs;
+    this.now = now;
+    this.geminiKey = String(geminiKey || '').trim();
+    this.geminiCooldownUntil = 0;
+    this.preferredIdx = 0;
+  }
+
+  setGeminiKey(key) {
+    this.geminiKey = String(key || '').trim();
+    this.geminiCooldownUntil = 0;
+  }
+
+  resetPreferred() {
+    this.preferredIdx = 0;
+  }
+
+  async translate(text, { from = 'auto', to, context = '' } = {}) {
+    const t = String(text ?? '');
+    if (!t.trim()) return { text: '', provider: 'none' };
+    if (!to) throw new Error('Missing target language');
+    const src = normalizeLang(from);
+    if (src && src === to) return { text: t, provider: 'same-language' };
+
+    const errors = [];
+    if (this.geminiKey && this.now() >= this.geminiCooldownUntil) {
+      try {
+        const out = await translateWithGemini(this.fetchImpl, this.geminiKey, t, {
+          from, to, model: this.model, timeoutMs: this.geminiTimeoutMs, context
+        });
+        return { text: out, provider: 'Gemini' };
+      } catch (e) {
+        this._coolDownGemini(e);
+        errors.push(`Gemini: ${e && e.message ? e.message : e}`);
+      }
+    }
+
+    const n = FREE_PROVIDERS.length;
+    const start = this.preferredIdx;
+    for (let step = 0; step < n; step++) {
+      const idx = (start + step) % n;
+      const p = FREE_PROVIDERS[idx];
+      try {
+        const out = await p.fn(this.fetchImpl, t, { from, to, timeoutMs: this.timeoutMs });
+        if (out && out.trim()) {
+          this.preferredIdx = idx;
+          return { text: out, provider: p.name };
+        }
+        errors.push(`${p.name}: empty response`);
+      } catch (e) {
+        errors.push(`${p.name}: ${e && e.message ? e.message : e}`);
+      }
+    }
+    const err = new Error(errors.length ? errors.join(' | ') : 'No translation provider available');
+    err.attempts = errors;
+    throw err;
+  }
+
+  _coolDownGemini(e) {
+    const s = e && e.status;
+    const secs = s === 429 ? 60 : (s === 400 || s === 401 || s === 403 || s === 404 ? 180 : 20);
+    this.geminiCooldownUntil = this.now() + secs * 1000;
+  }
+}
+
+/**
+ * Translate an array of cue strings in batches. Falls back to per-line translation when a
+ * batch's translated line count doesn't match. Never throws for individual line failures:
+ * failed lines keep their original text and are listed in `failures`.
+ */
+export async function translateLines(chain, lines, {
+  from = 'auto', to, maxCues = 24, maxChars = 1500, onProgress = null, shouldCancel = null
+} = {}) {
+  const texts = lines.map((l) => String(l ?? ''));
+  const results = texts.slice();
+  const completed = texts.map((t) => !t.trim());
+  const failures = [];
+  const providers = new Set();
+  const total = texts.length;
+  let done = 0;
+  let cancelled = false;
+  const batches = batchCues(texts.map((t) => ({ text: t })), { maxCues, maxChars });
+
+  for (const batch of batches) {
+    if (shouldCancel && shouldCancel()) { cancelled = true; break; }
+    const group = batch.map((i) => texts[i]);
+    let translated = null;
+    let batchOk = false;
+    if (group.every((g) => !g.trim())) {
+      translated = group;
+      batchOk = true;
+    } else {
+      try {
+        const res = await chain.translate(group.join('\n'), { from, to });
+        translated = splitTranslatedBlock(res.text, group.length);
+        if (translated) { providers.add(res.provider); batchOk = true; }
+      } catch (e) {
+        translated = null;
+      }
+    }
+    if (!batchOk) {
+      // Batch failed or line count mismatch → translate one by one.
+      translated = group.slice();
+      for (let k = 0; k < group.length; k++) {
+        if (shouldCancel && shouldCancel()) { cancelled = true; break; }
+        const srcLine = group[k];
+        if (!srcLine.trim()) { done++; continue; }
+        try {
+          const res = await chain.translate(srcLine, { from, to });
+          translated[k] = res.text;
+          results[batch[k]] = String(res.text).trim();
+          completed[batch[k]] = true;
+          providers.add(res.provider);
+        } catch (e) {
+          failures.push({ index: batch[k], error: e && e.message ? e.message : String(e) });
+        }
+        done++;
+        if (onProgress) onProgress({ done: Math.min(done, total), total, providers: [...providers] });
+      }
+      if (cancelled) break;
+    } else {
+      for (let k = 0; k < batch.length; k++) {
+        const srcLine = group[k];
+        const out = translated[k];
+        if (!srcLine.trim()) continue;
+        if (typeof out === 'string' && out.trim()) {
+          results[batch[k]] = out.trim();
+          completed[batch[k]] = true;
+        }
+      }
+      done = batch[batch.length - 1] + 1;
+      if (onProgress) onProgress({ done: Math.min(done, total), total, providers: [...providers] });
+    }
+  }
+  return { results, completed, failures, providers: [...providers], cancelled };
+}
+
+// ---------------------------------------------------------------------------
+// YouTube link parsing, proxy and caption parsing
+// ---------------------------------------------------------------------------
+
+const VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;
+
+export function isValidVideoId(id) {
+  return typeof id === 'string' && VIDEO_ID_RE.test(id);
+}
+
+/** Extract the 11-character video id from any YouTube link shape, raw id, or shared text. */
+export function extractVideoId(input) {
+  const s = String(input ?? '').trim();
+  if (!s) return null;
+  if (isValidVideoId(s)) return s;
+  let start = s.indexOf('https://');
+  if (start < 0) start = s.indexOf('http://');
+  if (start < 0) return null;
+  const candidate = s.slice(start);
+  const url = candidate.split(/\s+/)[0].replace(/^["'<(,.\]]+|["'>(,.\]]+$/g, '');
+  const afterScheme = url.includes('://') ? url.slice(url.indexOf('://') + 3) : url;
+  const noFrag = afterScheme.split('#')[0];
+  const slash = noFrag.indexOf('/');
+  const host = (slash >= 0 ? noFrag.slice(0, slash) : noFrag).toLowerCase();
+  const pathQuery = slash >= 0 ? noFrag.slice(slash) : '';
+  const qIdx = pathQuery.indexOf('?');
+  const path = qIdx >= 0 ? pathQuery.slice(0, qIdx) : pathQuery;
+  const query = qIdx >= 0 ? pathQuery.slice(qIdx + 1) : '';
+  let h = host;
+  if (h.startsWith('www.')) h = h.slice(4);
+  if (h.startsWith('m.')) h = h.slice(2);
+  if (h === 'youtu.be') {
+    const id = path.replace(/^\/+/, '').split('/')[0];
+    return isValidVideoId(id) ? id : null;
+  }
+  if (h !== 'youtube.com' && h !== 'music.youtube.com' && h !== 'youtube-nocookie.com') return null;
+  if (path === '/watch') {
+    for (const pair of query.split('&')) {
+      const eq = pair.indexOf('=');
+      if (eq > 0 && pair.slice(0, eq) === 'v') {
+        const id = pair.slice(eq + 1).split('&')[0];
+        if (isValidVideoId(id)) return id;
+      }
+    }
+    return null;
+  }
+  for (const prefix of ['/shorts/', '/live/', '/embed/', '/v/']) {
+    if (path.startsWith(prefix)) {
+      const id = path.slice(prefix.length).split('/')[0];
+      if (isValidVideoId(id)) return id;
+    }
+  }
+  return null;
+}
+
+/** First YouTube URL inside shared text (e.g. a share sheet message with extra words). */
+export function extractVideoIdFromText(input) {
+  const direct = extractVideoId(input);
+  if (direct) return direct;
+  const re = /https?:\/\/\S+/g;
+  let m;
+  while ((m = re.exec(String(input ?? ''))) !== null) {
+    const u = m[0].replace(/^["'<(,.\]]+|["'>(,.\]]+$/g, '');
+    const id = extractVideoId(u);
+    if (id) return id;
+  }
+  return null;
+}
+
+function looksLikeUrl(s) {
+  const t = s.trim();
+  if (/^https?:\/\//i.test(t)) return true;
+  return /^[a-z0-9-]+(\.[a-z0-9-]+)+([/?#:]|$)/i.test(t);
+}
+
+/**
+ * Decide what the YouTube box contains:
+ *   { type:'video', videoId } | { type:'search', query } | { type:'invalid-url' } | { type:'empty' }
+ */
+export function classifyYouTubeInput(input) {
+  const s = String(input ?? '').trim();
+  if (!s) return { type: 'empty' };
+  const id = extractVideoIdFromText(s);
+  if (id) return { type: 'video', videoId: id };
+  if (looksLikeUrl(s)) return { type: 'invalid-url' };
+  return { type: 'search', query: s };
+}
+
+export function buildWatchUrl(videoId) {
+  return `https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}&hl=en&bpctr=9999999999`;
+}
+
+export function buildSearchUrl(query) {
+  return `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}&hl=en`;
+}
+
+export function buildCaptionUrl(baseUrl) {
+  let url = String(baseUrl ?? '').trim();
+  if (url.startsWith('//')) url = 'https:' + url;
+  if (!url) return url;
+  if (!/[?&]fmt=/.test(url)) url += (url.includes('?') ? '&' : '?') + 'fmt=json3';
+  return url;
+}
+
+export function normalizeProxyUrl(raw) {
+  const s = String(raw ?? '').trim();
+  if (!s) return { ok: true, value: '' };
+  const probe = s.replaceAll('{url}', 'https%3A%2F%2Fexample.com').replaceAll('{raw}', 'https://example.com');
+  try {
+    const u = new URL(probe);
+    if (u.protocol !== 'https:' && u.protocol !== 'http:') {
+      return { ok: false, error: 'Proxy must start with http:// or https://' };
+    }
+    return { ok: true, value: s };
+  } catch {
+    return { ok: false, error: 'Invalid proxy URL' };
+  }
+}
+
+/**
+ * Build the proxied URL for a target. Supported forms:
+ *   https://proxy.example/?url={url}   → {url} replaced with encodeURIComponent(target)
+ *   https://proxy.example/?u={raw}     → {raw} replaced with the raw target URL
+ *   https://proxy.example/fetch?u=     → encoded target appended after '='
+ *   https://proxy.example/             → encoded target appended after '/'
+ *   https://proxy.example              → ?url=<encoded target> appended
+ */
+export function applyProxy(proxyUrl, targetUrl) {
+  const p = String(proxyUrl ?? '').trim();
+  if (!p) return targetUrl;
+  if (p.includes('{url}')) return p.replaceAll('{url}', encodeURIComponent(targetUrl));
+  if (p.includes('{raw}')) return p.replaceAll('{raw}', targetUrl);
+  if (p.endsWith('=') || p.endsWith('/')) return p + encodeURIComponent(targetUrl);
+  return p + (p.includes('?') ? '&' : '?') + 'url=' + encodeURIComponent(targetUrl);
+}
+
+// ---- embedded JSON extraction ------------------------------------------------
+
+function findMatchingBrace(s, openIdx) {
+  let depth = 0;
+  let inStr = false;
+  let quote = '';
+  let esc = false;
+  for (let i = openIdx; i < s.length; i++) {
+    const c = s[i];
+    if (inStr) {
+      if (esc) { esc = false; continue; }
+      if (c === '\\') { esc = true; continue; }
+      if (c === quote) inStr = false;
+      continue;
+    }
+    if (c === '"' || c === "'") { inStr = true; quote = c; continue; }
+    if (c === '{') depth++;
+    else if (c === '}') {
+      depth--;
+      if (depth === 0) return i + 1;
+    }
+  }
+  return -1;
+}
+
+function readJsString(s, startIdx) {
+  const quote = s[startIdx];
+  if (quote !== "'" && quote !== '"') return null;
+  let out = '';
+  for (let i = startIdx + 1; i < s.length; i++) {
+    const c = s[i];
+    if (c === quote) return out;
+    if (c !== '\\') { out += c; continue; }
+    const n = s[++i];
+    if (n === undefined) return null;
+    if (n === 'x') { out += String.fromCharCode(parseInt(s.slice(i + 1, i + 3), 16)); i += 2; }
+    else if (n === 'u') {
+      if (s[i + 1] === '{') {
+        const close = s.indexOf('}', i + 2);
+        out += String.fromCodePoint(parseInt(s.slice(i + 2, close), 16));
+        i = close;
+      } else {
+        out += String.fromCharCode(parseInt(s.slice(i + 1, i + 5), 16));
+        i += 4;
+      }
+    } else {
+      const map = { n: '\n', r: '\r', t: '\t', b: '\b', f: '\f', v: '\v', '0': '\0' };
+      out += Object.prototype.hasOwnProperty.call(map, n) ? map[n] : n;
+    }
+  }
+  return null;
+}
+
+/**
+ * Extract a JSON object assigned in an HTML page, e.g. `var ytInitialData = {...};`.
+ * Also handles the single/double-quoted escaped JSON string form some YouTube pages use.
+ */
+export function extractAssignedJson(html, marker) {
+  const s = String(html ?? '');
+  if (!s) return null;
+  let from = 0;
+  while (from < s.length) {
+    const pos = s.indexOf(marker, from);
+    if (pos < 0) return null;
+    from = pos + marker.length;
+    let i = from;
+    const limit = Math.min(s.length, from + 96);
+    while (i < limit && /[\s:=]/.test(s[i])) i++;
+    if (i >= limit) continue;
+    const ch = s[i];
+    if (ch === '{') {
+      const end = findMatchingBrace(s, i);
+      if (end > i) {
+        try { return JSON.parse(s.slice(i, end)); } catch { /* try next occurrence */ }
+      }
+    } else if (ch === "'" || ch === '"') {
+      const lit = readJsString(s, i);
+      if (lit) {
+        try { return JSON.parse(lit); } catch { /* try next occurrence */ }
+      }
+    }
+  }
+  return null;
+}
+
+export function extractYtInitialPlayerResponse(html) {
+  const s = String(html ?? '').trim();
+  if (s.startsWith('{')) {
+    try {
+      const j = JSON.parse(s);
+      if (j && (j.captions || j.videoDetails || j.playabilityStatus)) return j;
+    } catch { /* fall through */ }
+  }
+  return extractAssignedJson(s, 'ytInitialPlayerResponse');
+}
+
+export function textOf(node) {
+  if (!node) return '';
+  if (typeof node === 'string') return node;
+  if (typeof node.simpleText === 'string') return node.simpleText;
+  if (Array.isArray(node.runs)) return node.runs.map((r) => (r && typeof r.text === 'string' ? r.text : '')).join('');
+  if (typeof node.content === 'string') return node.content;
+  if (node.text && typeof node.text === 'object') return textOf(node.text);
+  if (typeof node.text === 'string') return node.text;
+  return '';
+}
+
+export function parsePlayerInfo(obj) {
+  if (!obj || typeof obj !== 'object') return null;
+  const vd = obj.videoDetails || {};
+  const ps = obj.playabilityStatus || {};
+  const tracks = [];
+  const arr = obj.captions && obj.captions.playerCaptionsTracklistRenderer
+    ? obj.captions.playerCaptionsTracklistRenderer.captionTracks : null;
+  if (Array.isArray(arr)) {
+    for (const t of arr) {
+      if (!t || typeof t !== 'object') continue;
+      const baseUrl = typeof t.baseUrl === 'string' ? t.baseUrl : '';
+      const lang = typeof t.languageCode === 'string' ? t.languageCode : '';
+      if (!baseUrl || !lang) continue;
+      const kind = typeof t.kind === 'string' ? t.kind : '';
+      const vssId = typeof t.vssId === 'string' ? t.vssId : '';
+      tracks.push({
+        baseUrl,
+        lang,
+        kind,
+        vssId,
+        isAuto: kind.toLowerCase() === 'asr' || vssId.startsWith('a.'),
+        name: textOf(t.name) || lang
+      });
+    }
+  }
+  return {
+    videoId: typeof vd.videoId === 'string' ? vd.videoId : '',
+    title: typeof vd.title === 'string' ? vd.title : '',
+    status: typeof ps.status === 'string' ? ps.status : '',
+    reason: typeof ps.reason === 'string' ? ps.reason : '',
+    tracks
+  };
+}
+
+export function langMatches(code, lang) {
+  const a = String(code ?? '').toLowerCase().split(/[-_]/)[0];
+  const b = String(lang ?? '').toLowerCase().split(/[-_]/)[0];
+  return !!a && a === b;
+}
+
+/** Choose the caption track like Nava desktop/TV: target language first, then English, then any. */
+export function pickCaptionTrack(tracks, target) {
+  const list = Array.isArray(tracks) ? tracks : [];
+  if (!list.length) return null;
+  const t = normalizeLang(target) || String(target ?? '').toLowerCase();
+  let i = list.findIndex((x) => langMatches(x.lang, t) && !x.isAuto);
+  if (i >= 0) return { track: list[i], alreadyTarget: true };
+  i = list.findIndex((x) => langMatches(x.lang, t));
+  if (i >= 0) return { track: list[i], alreadyTarget: true };
+  i = list.findIndex((x) => langMatches(x.lang, 'en') && !x.isAuto);
+  if (i >= 0) return { track: list[i], alreadyTarget: false };
+  i = list.findIndex((x) => langMatches(x.lang, 'en'));
+  if (i >= 0) return { track: list[i], alreadyTarget: false };
+  i = list.findIndex((x) => !x.isAuto);
+  if (i >= 0) return { track: list[i], alreadyTarget: false };
+  return { track: list[0], alreadyTarget: false };
+}
+
+export function parseJson3(body) {
+  const out = [];
+  let root;
+  try { root = typeof body === 'string' ? JSON.parse(body) : body; } catch { return out; }
+  const events = root && Array.isArray(root.events) ? root.events : [];
+  for (const ev of events) {
+    if (!ev) continue;
+    const start = Number(ev.tStartMs) || 0;
+    const dur = Number(ev.dDurationMs) || 0;
+    let raw = '';
+    if (Array.isArray(ev.segs)) {
+      for (const seg of ev.segs) raw += seg && typeof seg.utf8 === 'string' ? seg.utf8 : '';
+    } else if (typeof ev.utf8 === 'string') raw = ev.utf8;
+    const text = cleanCaptionText(raw);
+    if (!text) continue;
+    let end = start + dur;
+    if (end <= start) end = start + 1500;
+    out.push({ startMs: start, endMs: end, text });
+  }
+  out.sort((a, b) => a.startMs - b.startMs);
+  return out;
+}
+
+function attrOf(attrs, name) {
+  const re = new RegExp(`(?:^|\\s)${name}="([^"]*)"`);
+  const m = attrs.match(re);
+  return m ? m[1] : null;
+}
+
+export function parseCaptionsXml(body) {
+  const out = [];
+  const textTag = /<text\b([^>]*)>([\s\S]*?)<\/text>/g;
+  let m;
+  while ((m = textTag.exec(body)) !== null) {
+    const text = cleanCaptionText(m[2]);
+    if (!text) continue;
+    const start = parseFloat(attrOf(m[1], 'start') || '0') || 0;
+    const dur = parseFloat(attrOf(m[1], 'dur') || '2') || 2;
+    const sm = Math.round(start * 1000);
+    let em = Math.round((start + dur) * 1000);
+    if (em <= sm) em = sm + 1500;
+    out.push({ startMs: sm, endMs: em, text });
+  }
+  if (out.length) return out.sort((a, b) => a.startMs - b.startMs);
+  const pTag = /<p\s([^>]*)>([\s\S]*?)<\/p>/g;
+  while ((m = pTag.exec(body)) !== null) {
+    const text = cleanCaptionText(m[2].replace(/<[^>]*>/g, ''));
+    if (!text) continue;
+    const sm = Math.round(parseFloat(attrOf(m[1], 't') || '0') || 0);
+    const dur = parseFloat(attrOf(m[1], 'd') || '1500') || 1500;
+    let em = Math.round(sm + dur);
+    if (em <= sm) em = sm + 1500;
+    out.push({ startMs: sm, endMs: em, text });
+  }
+  return out.sort((a, b) => a.startMs - b.startMs);
+}
+
+/** Clean a YouTube caption fragment (strips <c>/<00:00:00.000> tags and normalizes spaces). */
+export function cleanCaptionText(raw) {
+  let s = String(raw ?? '');
+  s = s.replace(/<[^>]*>/g, '');
+  s = decodeEntities(s);
+  s = s.replace(/\u00a0/g, ' ');
+  s = s.replace(/[ \t]+/g, ' ').replace(/\s*\n\s*/g, ' ').trim();
+  return s;
+}
+
+export function parseCaptionsBody(body) {
+  const t = String(body ?? '').replace(/^\uFEFF/, '').trimStart();
+  if (!t) return [];
+  if (t.startsWith('{')) return parseJson3(t);
+  if (t.startsWith('<')) return parseCaptionsXml(t);
+  return [];
+}
+
+const MERGE_MIN_MS = 1800;
+const MERGE_MAX_MS = 6000;
+const MERGE_MAX_CHARS = 85;
+const MERGE_MAX_GAP_MS = 1200;
+const MERGE_TIGHT_GAP_MS = 400;
+
+function endsSentence(text) {
+  const t = String(text ?? '').trimEnd();
+  if (!t) return false;
+  return '.?!…。？！؟'.includes(t[t.length - 1]);
+}
+
+function isCjk(code) {
+  return (code >= 0x3040 && code <= 0x30ff) || (code >= 0x3400 && code <= 0x4dbf) ||
+    (code >= 0x4e00 && code <= 0x9fff) || (code >= 0xac00 && code <= 0xd7af);
+}
+
+function joinText(a, b) {
+  const x = String(a ?? '').trimEnd();
+  const y = String(b ?? '').trimStart();
+  if (!x) return y;
+  if (!y) return x;
+  const last = x.charCodeAt(x.length - 1);
+  const first = y.charCodeAt(0);
+  return isCjk(last) || isCjk(first) ? x + y : `${x} ${y}`;
+}
+
+/**
+ * Merge short adjacent caption fragments into readable ~1.8–6 s lines, mirroring Nava TV:
+ * merge when the previous line is under 1.8 s (or the gap is under 400 ms), never past 6 s or
+ * 85 characters, break on sentence punctuation, never bridge a gap over 1.2 s, never overlap.
+ */
+export function mergeCaptionCues(raw) {
+  const out = [];
+  for (const c of raw) {
+    const text = String(c.text ?? '').trim();
+    if (!text) continue;
+    const cStart = Math.max(0, c.startMs);
+    let cEnd = c.endMs;
+    if (cEnd <= cStart) cEnd = cStart + 1500;
+    const last = out[out.length - 1];
+    if (last) {
+      if (cStart < last.startMs) continue;
+      const gap = cStart - last.endMs;
+      const lastDur = last.endMs - last.startMs;
+      const combinedEnd = Math.max(cEnd, last.endMs);
+      const combinedDur = combinedEnd - last.startMs;
+      const combinedLen = last.text.length + 1 + text.length;
+      const canMerge = gap <= MERGE_MAX_GAP_MS && combinedDur <= MERGE_MAX_MS &&
+        combinedLen <= MERGE_MAX_CHARS && !endsSentence(last.text) &&
+        (lastDur < MERGE_MIN_MS || gap <= MERGE_TIGHT_GAP_MS);
+      if (canMerge) {
+        last.endMs = combinedEnd;
+        last.text = joinText(last.text, text);
+        last.original = last.text;
+        continue;
+      }
+      if (last.endMs > cStart) last.endMs = Math.max(cStart, last.startMs + 200);
+    }
+    out.push({ startMs: cStart, endMs: cEnd, text, original: text });
+  }
+  for (let i = 0; i < out.length - 1; i++) {
+    const a = out[i];
+    const b = out[i + 1];
+    if (a.endMs > b.startMs) a.endMs = Math.max(b.startMs, a.startMs + 1);
+  }
+  return out.map((c, i) => ({
+    index: i + 1,
+    startMs: c.startMs,
+    endMs: c.endMs,
+    startRaw: formatSrtTime(c.startMs),
+    endRaw: formatSrtTime(c.endMs),
+    text: c.text,
+    original: c.original,
+    translation: null
+  }));
+}
+
+// ---- YouTube search page ------------------------------------------------
+
+function walkObjects(node, visit) {
+  if (!node || typeof node !== 'object') return;
+  if (Array.isArray(node)) {
+    for (const x of node) walkObjects(x, visit);
+    return;
+  }
+  visit(node);
+  for (const k of Object.keys(node)) walkObjects(node[k], visit);
+}
+
+function findVideoIdDeep(node) {
+  let found = null;
+  walkObjects(node, (o) => {
+    if (found) return;
+    if (o.watchEndpoint && isValidVideoId(o.watchEndpoint.videoId)) { found = o.watchEndpoint.videoId; return; }
+    if (o.reelWatchEndpoint && isValidVideoId(o.reelWatchEndpoint.videoId)) { found = o.reelWatchEndpoint.videoId; return; }
+    if (typeof o.contentId === 'string' && isValidVideoId(o.contentId)) { found = o.contentId; }
+  });
+  return found;
+}
+
+function lastThumbUrl(thumb) {
+  if (!thumb) return '';
+  const list = Array.isArray(thumb.thumbnails) ? thumb.thumbnails : [];
+  if (list.length) return list[list.length - 1].url || '';
+  if (thumb.thumbnailViewModel && thumb.thumbnailViewModel.image && Array.isArray(thumb.thumbnailViewModel.image.sources)) {
+    const s = thumb.thumbnailViewModel.image.sources;
+    return s.length ? s[s.length - 1].url || '' : '';
+  }
+  if (thumb.thumbnails && thumb.thumbnails.thumbnails) return lastThumbUrl(thumb.thumbnails);
+  return '';
+}
+
+function normalizeSearchItem(item) {
+  const title = String(item.title || '').trim();
+  const videoId = String(item.videoId || '');
+  if (!title || !isValidVideoId(videoId)) return null;
+  return {
+    videoId,
+    title,
+    channel: String(item.channel || '').trim(),
+    duration: String(item.duration || '').trim(),
+    views: String(item.views || '').trim(),
+    thumbnail: String(item.thumbnail || '')
+  };
+}
+
+/**
+ * Parse a YouTube results page (desktop, mobile or lockup view models) into up to `limit` results.
+ * Accepts the full HTML document or a raw ytInitialData JSON string.
+ */
+export function parseYouTubeSearchResults(html, { limit = 30 } = {}) {
+  const src = String(html ?? '');
+  let data = null;
+  const trimmed = src.trim();
+  if (trimmed.startsWith('{')) {
+    try { data = JSON.parse(trimmed); } catch { data = null; }
+  }
+  if (!data) data = extractAssignedJson(src, 'ytInitialData');
+  if (!data) return [];
+
+  const items = [];
+  walkObjects(data, (o) => {
+    if (o.videoRenderer) {
+      const v = o.videoRenderer;
+      const item = normalizeSearchItem({
+        videoId: v.videoId,
+        title: textOf(v.title),
+        channel: textOf(v.ownerText) || textOf(v.longBylineText),
+        duration: textOf(v.lengthText),
+        views: textOf(v.viewCountText) || textOf(v.shortViewCountText),
+        thumbnail: lastThumbUrl(v.thumbnail)
+      });
+      if (item) items.push(item);
+    } else if (o.videoWithContextRenderer) {
+      const v = o.videoWithContextRenderer;
+      const item = normalizeSearchItem({
+        videoId: v.navigationEndpoint && v.navigationEndpoint.watchEndpoint ? v.navigationEndpoint.watchEndpoint.videoId : '',
+        title: textOf(v.headline),
+        channel: textOf(v.shortBylineText),
+        duration: textOf(v.lengthText),
+        views: textOf(v.shortViewCountText),
+        thumbnail: lastThumbUrl(v.thumbnail)
+      });
+      if (item) items.push(item);
+    } else if (o.lockupViewModel) {
+      const lv = o.lockupViewModel;
+      const meta = (lv.metadata && lv.metadata.lockupMetadataViewModel) || {};
+      const parts = [];
+      walkObjects(meta, (x) => {
+        if (x.metadataParts && Array.isArray(x.metadataParts)) {
+          for (const p of x.metadataParts) {
+            const t = textOf(p);
+            if (t) parts.push(t);
+          }
+        }
+      });
+      const channel = parts[0] || '';
+      const extra = parts.slice(1).join(' · ');
+      const overlay = lv.contentImage && lv.contentImage.thumbnailViewModel &&
+        lv.contentImage.thumbnailViewModel.overlays ? lv.contentImage.thumbnailViewModel.overlays : [];
+      const badge = overlay.length ? textOf(overlay[0]) : '';
+      const item = normalizeSearchItem({
+        videoId: findVideoIdDeep(lv),
+        title: textOf(meta.title),
+        channel,
+        duration: badge || extra,
+        views: extra,
+        thumbnail: lastThumbUrl(lv.contentImage && lv.contentImage.thumbnailViewModel ? lv.contentImage.thumbnailViewModel.image : null)
+      });
+      if (item) items.push(item);
+    }
+  });
+
+  const seen = new Set();
+  const unique = [];
+  for (const it of items) {
+    if (seen.has(it.videoId)) continue;
+    seen.add(it.videoId);
+    unique.push(it);
+    if (unique.length >= limit) break;
+  }
+  return unique;
+}
+
+/** Human-friendly duration mm:ss for subtitles metadata. */
+export function formatDurationMs(ms) {
+  const s = Math.max(0, Math.round((Number(ms) || 0) / 1000));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor(s / 60) % 60;
+  const r = s % 60;
+  return h > 0
+    ? `${h}:${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`
+    : `${m}:${String(r).padStart(2, '0')}`;
+}
+
+/** Find the cue active at time `tSec` (binary search over startMs). Returns index or -1. */
+export function findActiveCue(cues, tSec) {
+  const list = Array.isArray(cues) ? cues : [];
+  const ms = tSec * 1000;
+  let lo = 0;
+  let hi = list.length - 1;
+  let ans = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (list[mid].startMs <= ms) { ans = mid; lo = mid + 1; } else hi = mid - 1;
+  }
+  if (ans < 0) return -1;
+  for (let i = ans; i >= 0; i--) {
+    if (ms >= list[i].startMs && ms < list[i].endMs) return i;
+    if (i < ans && ms - list[i].endMs > 4000) break;
+  }
+  return -1;
+}
