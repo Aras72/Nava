@@ -20,8 +20,20 @@
  *   - CORS is granted only to https://aras72.github.io (set the ALLOWED_ORIGIN
  *     environment variable in the Worker settings to a comma-separated list to test
  *     from another origin, e.g. http://localhost:8080).
- *   - Only GET, HEAD and OPTIONS are accepted; request cookies and credentials are
- *     never forwarded.
+ *   - GET, HEAD and OPTIONS are accepted for every allowlisted host. POST is accepted
+ *     only for the InnerTube paths in ALLOWED_POST_PATHS (youtubei/v1/player), with a
+ *     small JSON body; request cookies and credentials are never forwarded.
+ *
+ * v2 (Nava Web web-v2.0.1) — why POST is needed:
+ *   YouTube's web watch page now returns caption track URLs carrying `&exp=xpe`, which
+ *   answer HTTP 200 with an EMPTY body unless a player-minted proof-of-origin token
+ *   (`&pot=`) is attached. The same caption tracks requested through the InnerTube
+ *   `youtubei/v1/player` endpoint as the ANDROID app client do NOT carry `exp=xpe`, so a
+ *   plain GET of those URLs returns the real captions. Nava Web therefore POSTs the tiny
+ *   player request to https://www.youtube.com/youtubei/v1/player through this Worker.
+ *   If your Worker was deployed from the v1 file (GET only), captions will fail with
+ *   “proxy returned HTTP 405” — paste this file over the old code in the Cloudflare
+ *   dashboard and click Deploy once; the proxy URL stays the same.
  */
 
 export const DEFAULT_ALLOWED_ORIGIN = 'https://aras72.github.io';
@@ -37,6 +49,16 @@ export const ALLOWED_HOSTS = Object.freeze([
 ]);
 
 const ALLOWED_HOST_SET = new Set(ALLOWED_HOSTS);
+
+/**
+ * InnerTube JSON paths that additionally accept POST (method override allowed).
+ * Everything else stays GET/HEAD only, and the host must still be in ALLOWED_HOSTS.
+ */
+export const ALLOWED_POST_HOSTS = Object.freeze(['youtube.com', 'www.youtube.com', 'm.youtube.com', 'music.youtube.com']);
+const ALLOWED_POST_HOST_SET = new Set(ALLOWED_POST_HOSTS);
+export const ALLOWED_POST_PATHS = Object.freeze(['/youtubei/v1/player']);
+/** Largest POST body relayed upstream (the InnerTube player request is ~300 bytes). */
+export const MAX_POST_BODY_BYTES = 16 * 1024;
 
 /** A realistic iPhone Safari User-Agent so YouTube serves its normal HTML pages. */
 export const BROWSER_USER_AGENT = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1';
@@ -73,7 +95,7 @@ export function corsHeaders(request, env = {}) {
   const allow = origin && list.includes(origin) ? origin : list[0];
   return {
     'Access-Control-Allow-Origin': allow,
-    'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
+    'Access-Control-Allow-Methods': 'GET, HEAD, POST, OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type, Range',
     'Access-Control-Expose-Headers': 'Content-Type, Content-Range, Accept-Ranges, Content-Disposition',
     'Access-Control-Max-Age': '86400',
@@ -128,6 +150,14 @@ export function buildUpstreamHeaders(request, env = {}) {
   return headers;
 }
 
+/** True when this method + validated target may be relayed as a POST. */
+export function isPostAllowed(target) {
+  if (!target) return false;
+  const host = String(target.hostname || '').toLowerCase().replace(/\.$/, '');
+  if (!ALLOWED_POST_HOST_SET.has(host)) return false;
+  return ALLOWED_POST_PATHS.includes(String(target.pathname || ''));
+}
+
 /** Response headers relayed from upstream, minus hop-by-hop/cookie headers, plus CORS. */
 export function buildResponseHeaders(upstream, request, env = {}) {
   const headers = new Headers();
@@ -169,8 +199,10 @@ export async function handleRequest(request, env = {}, deps = {}) {
   if (method === 'OPTIONS') {
     return new Response(null, { status: 204, headers: cors });
   }
-  if (method !== 'GET' && method !== 'HEAD') {
-    return errorResponse(405, 'Method not allowed', cors, { Allow: 'GET, HEAD, OPTIONS' });
+  const isGet = method === 'GET' || method === 'HEAD';
+  const isPost = method === 'POST';
+  if (!isGet && !isPost) {
+    return errorResponse(405, 'Method not allowed', cors, { Allow: 'GET, HEAD, POST, OPTIONS' });
   }
 
   let requestUrl;
@@ -183,6 +215,27 @@ export async function handleRequest(request, env = {}, deps = {}) {
   const check = validateTarget(requestUrl.searchParams.get('url'));
   if (!check.ok) return errorResponse(check.status, check.error, cors);
 
+  if (isPost && !isPostAllowed(check.target)) {
+    return errorResponse(405, 'POST is only allowed for YouTube InnerTube player requests', cors, { Allow: 'GET, HEAD, OPTIONS' });
+  }
+
+  let postBody = null;
+  if (isPost) {
+    let raw = '';
+    try {
+      raw = await request.text();
+    } catch {
+      return errorResponse(400, 'Unreadable request body', cors);
+    }
+    if (raw.length > MAX_POST_BODY_BYTES) return errorResponse(413, 'Request body too large', cors);
+    let parsed;
+    try { parsed = JSON.parse(raw); } catch { parsed = null; }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return errorResponse(400, 'POST body must be a JSON object', cors);
+    }
+    postBody = raw;
+  }
+
   const fetchImpl = deps.fetchImpl || globalThis.fetch;
   if (typeof fetchImpl !== 'function') return errorResponse(500, 'No fetch implementation', cors);
 
@@ -191,6 +244,10 @@ export async function handleRequest(request, env = {}, deps = {}) {
     headers: buildUpstreamHeaders(request, env),
     redirect: 'follow'
   };
+  if (postBody != null) {
+    init.headers.set('Content-Type', 'application/json');
+    init.body = postBody;
+  }
   if (env && env.CACHE_TTL) {
     const ttl = Number(env.CACHE_TTL);
     if (Number.isFinite(ttl) && ttl >= 0) init.cf = { cacheTtl: ttl, cacheEverything: true };
