@@ -8,6 +8,7 @@ import { readFileSync, existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as core from '../js/nava-core.js';
+import * as worker from '../cloudflare-worker.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const webRoot = join(__dirname, '..');
@@ -781,6 +782,272 @@ await test('formatElapsed, formatDurationMs and isValidVideoId', () => {
 });
 
 // ---------------------------------------------------------------------------
+group('iOS-safe speech recognition');
+
+await test('detectIOS recognizes iPhone, iPad, iPod and iPadOS desktop-mode UA', () => {
+  assert.equal(core.detectIOS({ userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1', platform: 'iPhone', maxTouchPoints: 5 }), true);
+  assert.equal(core.detectIOS({ userAgent: 'Mozilla/5.0 (iPad; CPU OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1', platform: 'iPad', maxTouchPoints: 5 }), true);
+  assert.equal(core.detectIOS({ userAgent: 'Mozilla/5.0 (iPod touch; CPU iPhone OS 15_0 like Mac OS X)', platform: 'iPod', maxTouchPoints: 5 }), true);
+  assert.equal(core.detectIOS({ userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15', platform: 'MacIntel', maxTouchPoints: 5 }), true);
+  assert.equal(core.detectIOS({ userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36', platform: 'Win32', maxTouchPoints: 0 }), false);
+  assert.equal(core.detectIOS({ userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Safari/605.1.15', platform: 'MacIntel', maxTouchPoints: 0 }), false);
+  assert.equal(core.detectIOS({}), false);
+});
+
+await test('shouldAutoRestartSpeech never restarts on iOS and never after permission errors', () => {
+  assert.equal(core.shouldAutoRestartSpeech({ isIOS: true, listening: true, mode: 'speech', error: '' }), false);
+  assert.equal(core.shouldAutoRestartSpeech({ isIOS: true, listening: true, mode: 'speech', error: 'no-speech' }), false);
+  assert.equal(core.shouldAutoRestartSpeech({ isIOS: true, listening: true, mode: 'speech', error: 'aborted' }), false);
+  assert.equal(core.shouldAutoRestartSpeech({ isIOS: true, listening: true, mode: 'speech', error: 'not-allowed' }), false);
+  assert.equal(core.shouldAutoRestartSpeech({ isIOS: true, listening: true, mode: 'speech', error: 'service-not-allowed' }), false);
+  assert.equal(core.shouldAutoRestartSpeech({ isIOS: false, listening: true, mode: 'speech', error: 'not-allowed' }), false);
+  assert.equal(core.shouldAutoRestartSpeech({ isIOS: false, listening: true, mode: 'speech', error: 'service-not-allowed' }), false);
+  assert.equal(core.shouldAutoRestartSpeech({ isIOS: false, listening: true, mode: 'speech', error: 'aborted' }), false);
+  // Desktop continuous dictation still restarts across ordinary pauses:
+  assert.equal(core.shouldAutoRestartSpeech({ isIOS: false, listening: true, mode: 'speech', error: '' }), true);
+  assert.equal(core.shouldAutoRestartSpeech({ isIOS: false, listening: true, mode: 'speech', error: 'no-speech' }), true);
+  // Stopped sessions and the Gemini recorder never restart speech recognition:
+  assert.equal(core.shouldAutoRestartSpeech({ isIOS: false, listening: false, mode: 'speech', error: '' }), false);
+  assert.equal(core.shouldAutoRestartSpeech({ isIOS: false, listening: true, mode: 'gemini', error: '' }), false);
+});
+
+await test('classifySpeechError distinguishes permission, network and silence', () => {
+  assert.equal(core.classifySpeechError('not-allowed'), 'permission');
+  assert.equal(core.classifySpeechError('service-not-allowed'), 'permission');
+  assert.equal(core.classifySpeechError('network'), 'network');
+  assert.equal(core.classifySpeechError('no-speech'), 'silent');
+  assert.equal(core.classifySpeechError('aborted'), 'silent');
+  assert.equal(core.classifySpeechError('language-not-supported'), 'other');
+  assert.equal(core.classifySpeechError(''), 'other');
+});
+
+await test('chooseSpeechEngine prefers Gemini on iOS when a key is saved', () => {
+  assert.equal(core.chooseSpeechEngine({ isIOS: true, hasSR: true, hasGeminiKey: true }), 'gemini');
+  assert.equal(core.chooseSpeechEngine({ isIOS: true, hasSR: true, hasGeminiKey: false }), 'speech');
+  assert.equal(core.chooseSpeechEngine({ isIOS: true, hasSR: false, hasGeminiKey: true }), 'gemini');
+  assert.equal(core.chooseSpeechEngine({ isIOS: true, hasSR: false, hasGeminiKey: false }), '');
+  assert.equal(core.chooseSpeechEngine({ isIOS: false, hasSR: true, hasGeminiKey: true }), 'speech');
+  assert.equal(core.chooseSpeechEngine({ isIOS: false, hasSR: false, hasGeminiKey: true }), 'gemini');
+  // Explicit one-tap switch wins when that engine is available:
+  assert.equal(core.chooseSpeechEngine({ isIOS: true, hasSR: true, hasGeminiKey: true, preference: 'speech' }), 'speech');
+  assert.equal(core.chooseSpeechEngine({ isIOS: false, hasSR: true, hasGeminiKey: true, preference: 'gemini' }), 'gemini');
+  // A preference for an unavailable engine falls back to automatic choice:
+  assert.equal(core.chooseSpeechEngine({ isIOS: true, hasSR: true, hasGeminiKey: false, preference: 'gemini' }), 'speech');
+  assert.equal(core.chooseSpeechEngine({ isIOS: false, hasSR: false, hasGeminiKey: true, preference: 'speech' }), 'gemini');
+});
+
+await test('app.js wires the iOS-safe speech rules and permission wording', () => {
+  const app = readFileSync(join(webRoot, 'js', 'app.js'), 'utf8');
+  assert.match(app, /const IS_IOS = detectIOS\(navigator\)/);
+  assert.match(app, /r\.continuous = !IS_IOS;/);
+  assert.match(app, /shouldAutoRestartSpeech\(\{ isIOS: IS_IOS/);
+  assert.match(app, /Website Settings → Microphone → Allow/);
+  assert.match(app, /General → Keyboard → Enable Dictation/);
+  assert.match(app, /chooseSpeechEngine\(/);
+  // The old unconditional restart loop must be gone:
+  assert.doesNotMatch(app, /r\.onend = \(\) => \{\s*if \(!listening \|\| listenMode !== 'speech'\) return;\s*restartRecognition\(\);/);
+  // restartRecognition itself is guarded against iOS:
+  assert.match(app, /function restartRecognition\(\) \{\s*if \(!listening \|\| listenMode !== 'speech' \|\| IS_IOS\) return;/);
+  // Silence / abort just end the session; permission errors stop in onerror:
+  assert.match(app, /if \(err === 'no-speech' \|\| err === 'aborted'\) return;/);
+  assert.match(app, /if \(kind === 'permission'\)/);
+});
+
+// ---------------------------------------------------------------------------
+group('Cloudflare YouTube proxy worker');
+
+await test('validateTarget allows only exact YouTube hosts over http(s)', () => {
+  for (const host of worker.ALLOWED_HOSTS) {
+    const res = worker.validateTarget(`https://${host}/watch?v=dQw4w9WgXcQ`);
+    assert.equal(res.ok, true, `should allow ${host}`);
+    assert.equal(res.target.hostname, host);
+  }
+  for (const host of ['youtube.com', 'www.youtube.com', 'm.youtube.com', 'music.youtube.com', 'youtu.be', 'i.ytimg.com']) {
+    assert.equal(worker.validateTarget(`https://${host}/`).ok, true, `allowlisted host ${host}`);
+  }
+  const http = worker.validateTarget('http://www.youtube.com/results?search_query=test');
+  assert.equal(http.ok, true);
+  assert.equal(http.target.protocol, 'https:');
+});
+
+await test('validateTarget rejects foreign hosts, loopback, lookalikes, credentials and bad URLs', () => {
+  for (const url of [
+    'https://example.com/',
+    'http://localhost:8080/',
+    'http://127.0.0.1/',
+    'https://evil-youtube.com/',
+    'https://youtube.com.evil.com/',
+    'https://sub.youtube.com/',
+    'https://www.youtube.com@evil.com/',
+    'https://www.youtube.com:8443/',
+    'ftp://www.youtube.com/',
+    'javascript:alert(1)',
+    'not a url'
+  ]) {
+    assert.equal(worker.validateTarget(url).ok, false, `should reject ${url}`);
+  }
+  assert.equal(worker.validateTarget('https://example.com/').status, 403);
+  assert.equal(worker.validateTarget('http://localhost/').status, 403);
+  assert.equal(worker.validateTarget('http://127.0.0.1/').status, 403);
+  assert.equal(worker.validateTarget('').status, 400);
+  assert.equal(worker.validateTarget('not a url').status, 400);
+  assert.equal(worker.validateTarget('ftp://www.youtube.com/').status, 400);
+});
+
+await test('OPTIONS preflight answers 204 with CORS locked to https://aras72.github.io', async () => {
+  const req = new Request('https://nava-yt.example.workers.dev/?url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3DdQw4w9WgXcQ', {
+    method: 'OPTIONS',
+    headers: { Origin: 'https://aras72.github.io', 'Access-Control-Request-Method': 'GET' }
+  });
+  let calls = 0;
+  const res = await worker.handleRequest(req, {}, { fetchImpl: () => { calls++; return new Response('x'); } });
+  assert.equal(res.status, 204);
+  assert.equal(calls, 0);
+  assert.equal(res.headers.get('access-control-allow-origin'), 'https://aras72.github.io');
+  assert.match(res.headers.get('access-control-allow-methods'), /GET/);
+  assert.match(res.headers.get('access-control-allow-methods'), /OPTIONS/);
+  assert.match(res.headers.get('access-control-allow-headers'), /Range/);
+  assert.equal(res.headers.get('vary'), 'Origin');
+  assert.equal(res.body, null);
+});
+
+await test('CORS never grants an unknown origin; ALLOWED_ORIGIN env can override', async () => {
+  const fetchImpl = () => { throw new Error('must not fetch'); };
+  const evil = new Request('https://nava-yt.example.workers.dev/?url=https%3A%2F%2Fexample.com%2F', { headers: { Origin: 'https://evil.example' } });
+  const res = await worker.handleRequest(evil, {}, { fetchImpl });
+  assert.equal(res.status, 403);
+  assert.notEqual(res.headers.get('access-control-allow-origin'), 'https://evil.example');
+  assert.equal(res.headers.get('access-control-allow-origin'), 'https://aras72.github.io');
+
+  const local = new Request('https://nava-yt.example.workers.dev/?url=https%3A%2F%2Fexample.com%2F', { headers: { Origin: 'http://localhost:8080' } });
+  const res2 = await worker.handleRequest(local, { ALLOWED_ORIGIN: 'http://localhost:8080, https://aras72.github.io' }, { fetchImpl });
+  assert.equal(res2.status, 403);
+  assert.equal(res2.headers.get('access-control-allow-origin'), 'http://localhost:8080');
+});
+
+await test('GET proxies an allowed YouTube target with browser-like headers and clean response headers', async () => {
+  const calls = [];
+  const target = 'https://www.youtube.com/watch?v=dQw4w9WgXcQ&hl=en';
+  const req = new Request(`https://nava-yt.example.workers.dev/?url=${encodeURIComponent(target)}`, {
+    headers: {
+      Origin: 'https://aras72.github.io',
+      Range: 'bytes=0-99',
+      Cookie: 'secret=1',
+      Authorization: 'Bearer nope',
+      'X-Forwarded-For': '1.2.3.4'
+    }
+  });
+  const fetchImpl = async (url, init) => {
+    calls.push({ url, init });
+    return new Response('<!doctype html><html>ytInitialPlayerResponse</html>', {
+      status: 200,
+      headers: {
+        'content-type': 'text/html; charset=utf-8',
+        'content-length': '999',
+        'content-encoding': 'gzip',
+        'connection': 'keep-alive',
+        'set-cookie': 'PREF=abc; Path=/',
+        'access-control-allow-origin': '*',
+        'cache-control': 'private, max-age=0',
+        'x-yt-extra': 'keep-me'
+      }
+    });
+  };
+  const res = await worker.handleRequest(req, {}, { fetchImpl });
+  assert.equal(res.status, 200);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, target);
+  assert.equal(calls[0].init.method, 'GET');
+  assert.equal(calls[0].init.redirect, 'follow');
+  const sent = calls[0].init.headers;
+  assert.match(sent.get('user-agent'), /Mozilla\/5\.0 .*iPhone.*Safari/);
+  assert.match(sent.get('accept-language'), /en-US/);
+  assert.equal(sent.get('range'), 'bytes=0-99');
+  assert.equal(sent.get('cookie'), null);
+  assert.equal(sent.get('authorization'), null);
+  assert.equal(sent.get('x-forwarded-for'), null);
+
+  assert.equal(res.headers.get('content-type'), 'text/html; charset=utf-8');
+  assert.equal(res.headers.get('access-control-allow-origin'), 'https://aras72.github.io');
+  assert.equal(res.headers.get('cache-control'), 'private, max-age=0');
+  assert.equal(res.headers.get('x-yt-extra'), 'keep-me');
+  // Hop-by-hop headers, cookies and stale encoding/length headers are stripped:
+  assert.equal(res.headers.get('connection'), null);
+  assert.equal(res.headers.get('set-cookie'), null);
+  assert.equal(res.headers.get('content-encoding'), null);
+  assert.equal(res.headers.get('content-length'), null);
+  assert.equal(await res.text(), '<!doctype html><html>ytInitialPlayerResponse</html>');
+});
+
+await test('disallowed hosts are 403 and never fetched; missing url 400; POST 405', async () => {
+  let called = 0;
+  const fetchImpl = () => { called++; return new Response('x'); };
+  for (const target of ['https://example.com/', 'http://localhost/', 'http://127.0.0.1/', 'https://evil.com/youtube.com']) {
+    const req = new Request(`https://nava-yt.example.workers.dev/?url=${encodeURIComponent(target)}`, { headers: { Origin: 'https://aras72.github.io' } });
+    const res = await worker.handleRequest(req, {}, { fetchImpl });
+    assert.equal(res.status, 403, target);
+    assert.equal(res.headers.get('access-control-allow-origin'), 'https://aras72.github.io');
+  }
+  assert.equal(called, 0);
+
+  const noUrl = await worker.handleRequest(new Request('https://nava-yt.example.workers.dev/'), {}, { fetchImpl });
+  assert.equal(noUrl.status, 400);
+
+  const post = await worker.handleRequest(new Request('https://nava-yt.example.workers.dev/?url=https%3A%2F%2Fwww.youtube.com%2F', { method: 'POST' }), {}, { fetchImpl });
+  assert.equal(post.status, 405);
+  assert.equal(post.headers.get('allow'), 'GET, HEAD, OPTIONS');
+  assert.equal(called, 0);
+});
+
+await test('HEAD returns headers without a body; upstream failures become 502', async () => {
+  const calls = [];
+  const headReq = new Request('https://nava-yt.example.workers.dev/?url=https%3A%2F%2Fm.youtube.com%2F', { method: 'HEAD', headers: { Origin: 'https://aras72.github.io' } });
+  const headRes = await worker.handleRequest(headReq, {}, {
+    fetchImpl: async (url, init) => {
+      calls.push({ url, init });
+      return new Response('ignored', { status: 200, headers: { 'content-type': 'text/html' } });
+    }
+  });
+  assert.equal(headRes.status, 200);
+  assert.equal(calls[0].init.method, 'HEAD');
+  assert.equal(headRes.body, null);
+  assert.equal(headRes.headers.get('access-control-allow-origin'), 'https://aras72.github.io');
+
+  const badReq = new Request('https://nava-yt.example.workers.dev/?url=https%3A%2F%2Fwww.youtube.com%2F', { headers: { Origin: 'https://aras72.github.io' } });
+  const badRes = await worker.handleRequest(badReq, {}, { fetchImpl: async () => { throw new Error('network down'); } });
+  assert.equal(badRes.status, 502);
+  assert.equal(badRes.headers.get('access-control-allow-origin'), 'https://aras72.github.io');
+});
+
+await test('default export is a Cloudflare Worker fetch handler and applyProxy round-trips ?url=', async () => {
+  assert.equal(typeof worker.default.fetch, 'function');
+  const proxy = 'https://nava-yt.me.workers.dev/?url=';
+  const target = 'https://www.youtube.com/results?search_query=poem&hl=en';
+  const proxied = core.applyProxy(proxy, target);
+  const parsed = new URL(proxied);
+  assert.equal(parsed.origin, 'https://nava-yt.me.workers.dev');
+  const check = worker.validateTarget(parsed.searchParams.get('url'));
+  assert.equal(check.ok, true);
+  assert.equal(check.target.toString(), new URL(target).toString());
+
+  const calls = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url, init });
+    return new Response('ok', { status: 200, headers: { 'content-type': 'text/html' } });
+  };
+  try {
+    const res = await worker.default.fetch(new Request(proxied, { headers: { Origin: 'https://aras72.github.io' } }), {});
+    assert.equal(res.status, 200);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, target);
+    assert.equal(res.headers.get('access-control-allow-origin'), 'https://aras72.github.io');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+// ---------------------------------------------------------------------------
 group('PWA assets');
 
 await test('manifest.webmanifest is valid and points at existing icons', () => {
@@ -830,6 +1097,25 @@ await test('all files referenced by index.html exist in web/', () => {
     const p = join(webRoot, ref.replace(/^\.\//, ''));
     assert.ok(existsSync(p), `missing referenced file: ${ref}`);
   }
+});
+
+await test('web-v1.0.1 version is wired everywhere and the service worker cache is bumped', () => {
+  assert.equal(core.APP_VERSION, 'web-v1.0.1');
+  const pkg = JSON.parse(readFileSync(join(webRoot, 'package.json'), 'utf8'));
+  assert.equal(pkg.version, '1.0.1');
+  const sw = readFileSync(join(webRoot, 'sw.js'), 'utf8');
+  assert.match(sw, /const CACHE_NAME = 'nava-web-v1\.0\.1';/);
+  assert.doesNotMatch(sw, /nava-web-v1\.0\.0/);
+  const html = readFileSync(join(webRoot, 'index.html'), 'utf8');
+  assert.match(html, /id="versionBadge"[^>]*>web-v1\.0\.1</);
+  const readme = readFileSync(join(webRoot, 'README.md'), 'utf8');
+  assert.match(readme, /web-v1\.0\.1/);
+  assert.match(readme, /cloudflare-worker\.js/);
+  // index.html exposes the engine switch and the microphone note:
+  assert.match(html, /id="micEngine"/);
+  assert.match(html, /Website Settings/);
+  assert.match(html, /Dictation/);
+  assert.ok(existsSync(join(webRoot, 'cloudflare-worker.js')));
 });
 
 // ---------------------------------------------------------------------------

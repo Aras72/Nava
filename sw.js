@@ -1,5 +1,5 @@
 /* Nava web service worker — caches the app shell for instant launches and offline use. */
-const CACHE_NAME = 'nava-web-v1.0.0';
+const CACHE_NAME = 'nava-web-v1.0.1';
 const APP_SHELL = [
   './',
   './index.html',

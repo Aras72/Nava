@@ -68,6 +68,7 @@
               </button>
             </div>
             <div id="micStatus" class="mic-status">Tap to speak</div>
+            <button id="micEngine" class="mini-btn mic-engine" type="button" hidden></button>
             <div id="micHint" class="mic-hint" hidden></div>
           </div>
 
@@ -200,7 +201,7 @@
             <div class="card-head">
               <h2>Gemini API key <span class="tag">optional</span></h2>
             </div>
-            <p class="hint">Used first for translation, and for audio transcription when speech recognition isn't available. Stored only in this browser.</p>
+            <p class="hint">Used first for translation and audio transcription (recording → Gemini on iPhone). Stored only in this browser.</p>
             <div class="input-row">
               <input id="geminiKey" class="input" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="AIza…" aria-label="Gemini API key">
               <button id="geminiToggle" class="mini-btn wide" type="button">Show</button>
@@ -216,9 +217,17 @@
 
           <div class="card">
             <div class="card-head">
+              <h2>Microphone on iPhone</h2>
+            </div>
+            <p class="hint">The first tap on the mic asks for Microphone — tap <b>Allow</b>. If Safari never asks again: tap the <b>aA</b> (or <b>•••</b>) menu on this page → <b>Website Settings</b> → <b>Microphone</b> → <b>Allow</b>. Safari voice typing also needs <b>Dictation</b> on: Settings → General → Keyboard → Enable Dictation.</p>
+            <p class="hint">With a Gemini key saved above, Nava records your voice and transcribes it — longer and more reliable for Persian on iPhone.</p>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
               <h2>YouTube proxy URL <span class="tag">optional</span></h2>
             </div>
-            <p class="hint">A CORS-enabled GET proxy for YouTube pages. Put <code>{url}</code> where the target URL goes — e.g. <code>https://proxy.example/?url={url}</code></p>
+            <p class="hint">A CORS-enabled GET proxy for YouTube pages. Put <code>{url}</code> where the target URL goes — e.g. <code>https://proxy.example/?url={url}</code>, or paste <code>https://your-worker.workers.dev/?url=</code> (ready-to-deploy free Cloudflare Worker: <code>web/cloudflare-worker.js</code>).</p>
             <div class="input-row">
               <input id="proxyUrl" class="input" type="url" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="https://proxy.example/?url={url}" aria-label="YouTube proxy URL">
             </div>
@@ -248,7 +257,7 @@
           </div>
 
           <div class="card about-card">
-            <span id="versionBadge" class="version">web-v1.0.0</span>
+            <span id="versionBadge" class="version">web-v1.0.1</span>
             <a class="about-link" href="https://github.com/Aras72/Nava" target="_blank" rel="noopener">github.com/Aras72/Nava</a>
           </div>
 
